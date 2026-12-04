@@ -46,6 +46,7 @@ import {
   normalizeCharacter,
   normalizeEvent,
   normalizeThread,
+  summaryGuard,
   upsertCharacter,
   upsertThread,
 } from './lib/memory.js'
@@ -1179,6 +1180,10 @@ export function apply(ctx, rawConfig) {
       // A chapter recap replaces the previous one and covers everything recorded
       // so far: those events stay on disk for a full read but stop riding in every
       // prompt. This is the only write that shrinks the digest instead of growing it.
+      const guard = summaryGuard(state.summary, now)
+      if (!guard.ok) {
+        return { ok: false, reason: '上一段前情刚写过，' + Math.ceil(guard.waitMs / 1000) + ' 秒后再写；这段时间用 kind=event 逐条记' }
+      }
       const next = nextSummary(state.summary, { text: input.text !== undefined ? input.text : input.summary }, now, state.events.length)
       if (!next || next === state.summary) return { ok: false, reason: 'summary needs text' }
       state.summary = next

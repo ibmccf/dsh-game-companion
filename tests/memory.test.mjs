@@ -12,11 +12,13 @@ import test from 'node:test'
 
 import {
   DIGEST_BUDGET,
+  SUMMARY_MIN_GAP_MS,
   appendEvent,
   formatDigest,
   nextSummary,
   normalizeCharacter,
   sameEvent,
+  summaryGuard,
   upsertCharacter,
   upsertThread,
 } from '../lib/memory.js'
@@ -173,4 +175,22 @@ test('chapter numbers are assigned by the plugin, not the model', () => {
   assert.equal(second.chapter, 2)
   assert.equal(second.text, '第二章的事')
   assert.equal(nextSummary(second, { text: '' }, 300).chapter, 2)
+})
+
+test('the first summary is never blocked', () => {
+  assert.deepEqual(summaryGuard(null, 1000), { ok: true, waitMs: 0 })
+  assert.deepEqual(summaryGuard({ text: '' }, 1000), { ok: true, waitMs: 0 })
+})
+
+test('a rewrite has to wait out the floor', () => {
+  const previous = { text: '第一章', at: 1000 }
+  const blocked = summaryGuard(previous, 1000 + 60_000)
+  assert.equal(blocked.ok, false)
+  assert.equal(blocked.waitMs, 120_000)
+  const allowed = summaryGuard(previous, 1000 + SUMMARY_MIN_GAP_MS)
+  assert.equal(allowed.ok, true)
+})
+
+test('a summary without a timestamp is not blocked', () => {
+  assert.deepEqual(summaryGuard({ text: '旧文件手改的' }, 5000), { ok: true, waitMs: 0 })
 })
