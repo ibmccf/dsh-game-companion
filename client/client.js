@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'autoNotify', 'wakeWithImage', 'useCustomWakePrompt', 'wakePrompt', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min']
+    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'autoNotify', 'wakeWithImage', 'useCustomWakePrompt', 'wakePrompt', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'useCustomBanterPrompt', 'banterPrompt', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min']
 
     const text = {
       primary: 'var(--dsw-alias-text-primary, #1f2328)',
@@ -1170,7 +1170,32 @@ window.__ModuleLoader__.load({
                     disabled,
                     onChange: (event) => update('banterWindowSec', Number(event.target.value)),
                     style: inputStyle(disabled),
-                  })))
+                  })),
+
+                h(Row, { label: '自定义吐槽指令', hint: '替掉内置的那句：内置要求「优先吐反差、40 字以内、别复述、别剧透」。台词素材和「不要重复刚说过的梗」由插件自动附上；🐟 标记规则也一直自动追加，不用自己写。' },
+                  h(Toggle, {
+                    label: '使用自定义指令',
+                    checked: draft.values.useCustomBanterPrompt === true,
+                    disabled,
+                    onChange: (event) => update('useCustomBanterPrompt', event.target.checked),
+                  })),
+
+                draft.values.useCustomBanterPrompt === true
+                  ? h(Row, { label: '吐槽指令', hint: '只写「怎么吐槽」，最多 300 字；留空继续用默认。' },
+                    h('textarea', {
+                      value: String(draft.values.banterPrompt || ''),
+                      placeholder: '例如：用两三句更损一点的口吻吐槽，允许调侃我操作，不要引用原文，二十到六十字。',
+                      rows: 3,
+                      disabled,
+                      onChange: (event) => update('banterPrompt', event.target.value),
+                      style: {
+                        ...inputStyle(disabled),
+                        resize: 'vertical',
+                        fontFamily: 'inherit',
+                        lineHeight: 1.5,
+                      },
+                    }))
+                  : null)
               : null,
 
             h(Row, { label: '附带画面', hint: '默认关：你本来就看着那一帧，气泡再贴一张只是重复。想让它带图时再打开。' },
@@ -1322,6 +1347,8 @@ window.__ModuleLoader__.load({
       if (next.banterMode === undefined) next.banterMode = 'off'
       if (!Number.isFinite(next.banterEverySec)) next.banterEverySec = 90
       if (!Number.isFinite(next.banterWindowSec)) next.banterWindowSec = 30
+      if (next.useCustomBanterPrompt === undefined) next.useCustomBanterPrompt = false
+      if (next.banterPrompt === undefined) next.banterPrompt = ''
       return { values: next, dirty: false }
     }
 
@@ -1377,6 +1404,8 @@ window.__ModuleLoader__.load({
         if (key === 'banterMode') value = value === 'lines' ? 'lines' : 'off'
         if (key === 'banterEverySec') value = clamp(Number(value), 30, 600, 90)
         if (key === 'banterWindowSec') value = clamp(Number(value), 10, 120, 30)
+        if (key === 'useCustomBanterPrompt') value = value === true
+        if (key === 'banterPrompt') value = String(value ?? '').slice(0, 300)
         if (key === 'notifyMinGapMs') value = Math.max(0, Math.min(3600000, Number(value) || 0))
         if (key === 'notifyUnlimited') value = value === true
         if (key === 'notifyMaxPer10Min') value = Math.max(0, Math.min(1000, Number(value) || 0))

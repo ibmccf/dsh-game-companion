@@ -37,6 +37,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { CaptureAgent } from './lib/agent-client.js'
+import { composeBanterMessage } from './lib/banter.js'
 import { isSelfEcho } from './lib/echo.js'
 import { createEventQueue } from './lib/event-queue.js'
 import { createPetBackend } from './lib/pet-backend.js'
@@ -161,6 +162,9 @@ export const Config = z === undefined
     banterMode: z.string().default('off').volatile(),
     banterEverySec: z.number().default(90).volatile(),
     banterWindowSec: z.number().default(30).volatile(),
+    /** Banter instruction: empty means the built-in one; the 🐟 rule is always appended. */
+    useCustomBanterPrompt: z.boolean().default(false).volatile(),
+    banterPrompt: z.string().default('').volatile(),
     useCustomWakePrompt: z.boolean().default(false).volatile(),
     wakePrompt: z.string().default('').volatile(),
     notifyMinGapMs: z.number().default(45000).volatile(),
@@ -363,6 +367,8 @@ const CONFIG_PARAMETERS = {
     banterMode: { type: 'string', enum: ['off', 'lines'], description: 'Banter mode: off, or lines to react to the dialogue itself one beat at a time (independent of the worth-telling gate).' },
     banterEverySec: { type: 'number', description: 'Minimum gap between two banter beats, in seconds (30–600).' },
     banterWindowSec: { type: 'number', description: 'How much recent dialogue a beat is built from, in seconds (10–120).' },
+    useCustomBanterPrompt: { type: 'boolean', description: 'Replace the default banter instruction with banterPrompt. The 🐟 marker rule is appended either way.' },
+    banterPrompt: { type: 'string', description: 'Custom banter instruction, up to 300 characters. Empty falls back to the default. Write only the instruction: the stamped dialogue and the "do not repeat" note are supplied by the plugin.' },
     notifyMinGapMs: { type: 'number', description: 'Minimum gap between two proactive reminders, in milliseconds (0–3600000). 0 means no minimum: every qualifying change may wake the model.' },
     notifyUnlimited: { type: 'boolean', description: 'Drop the per-window reminder cap entirely: real-time mode, one wake per change.' },
     notifyMaxPer10Min: { type: 'number', description: 'Reminder cap per ten-minute window while notifyUnlimited is off; 0 also means unlimited.' },
@@ -1052,6 +1058,9 @@ export function apply(ctx, rawConfig) {
   const banterMode = () => (String(readOption(config, 'banterMode', 'off')).toLowerCase() === 'lines' ? 'lines' : 'off')
   const banterEverySec = () => Math.round(numberOption(readOption(config, 'banterEverySec', 90), 30, 600, 90))
   const banterWindowSec = () => Math.round(numberOption(readOption(config, 'banterWindowSec', 30), 10, 120, 30))
+  /** Replace the default banter instruction with the player's own wording. */
+  const useCustomBanterPrompt = () => readOption(config, 'useCustomBanterPrompt', false) === true
+  const banterPrompt = () => String(readOption(config, 'banterPrompt', '')).trim().slice(0, 300)
   const petWithFrame = () => readOption(config, 'petWithFrame', false) === true
 
   /** The Host's web port, which is where our own routes (and the pet) live. */
@@ -1165,15 +1174,15 @@ export function apply(ctx, rawConfig) {
     const material = lines.slice(-8)
       .map((line) => (line.at > 0 ? '[' + clockOf(line.at) + '] ' : '') + line.text)
       .join(' / ')
-      .slice(0, 320)
-    const earlier = watcher.recentBanter.slice(-5).map((line) => line.slice(0, 40))
-    const avoid = earlier.length > 0
-      ? '你刚说过：' + earlier.join(' / ') + '，不要重复这些梗或句式。'
-      : ''
-    const text = '[肥鱼实况·吐槽] 最近 ' + banterWindowSec() + ' 秒的台词（带时间码）：' + material
-      + '。' + avoid
-      + '前后若出现矛盾、预期落空或吹牛被打脸，优先吐这个反差。'
-      + '用一句吐槽回应，' + PET_MARKER + '开头，40 字以内，别复述原文，别剧透。'
+    const earlier = watcher.recentBanter.slice(-5)
+    const instruction = useCustomBanterPrompt() ? banterPrompt() : ''
+    const text = composeBanterMessage({
+      windowSec: banterWindowSec(),
+      material,
+      avoided: earlier,
+      instruction,
+      marker: PET_MARKER,
+    })
     watcher.linesSinceBanter = 0
     if (await sendNotice(text)) {
       watcher.lastBanterAt = now
@@ -1981,7 +1990,11 @@ export function apply(ctx, rawConfig) {
         said: watcher.petSaid,
         ...(watcher.petError ? { error: watcher.petError } : {}),
       },
-      banter: { mode: banterMode(), count: watcher.banterCount },
+      banter: {
+        mode: banterMode(),
+        count: watcher.banterCount,
+        customPrompt: useCustomBanterPrompt() && banterPrompt() !== '',
+      },
       ...(lastChangeAge === null ? {} : { lastChangeAgeSeconds: Math.round(lastChangeAge / 1000) }),
       ...(watcher.error ? { error: watcher.error } : {}),
     }
@@ -2123,7 +2136,7 @@ export function apply(ctx, rawConfig) {
           ? `\n宠物：${value.pet.backend}${value.pet.said ? ` · 已说 ${value.pet.said} 句` : ''}${value.pet.error ? ` · 失败：${value.pet.error}` : ''}`
           : ''
         const banterNote = value.banter && value.banter.mode !== 'off'
-          ? `\n吐槽：开（按台词${value.banter.count ? ` · 已说 ${value.banter.count} 次` : ''}）`
+          ? `\n吐槽：开（按台词${value.banter.count ? ` · 已说 ${value.banter.count} 次` : ''}）· ${value.banter.customPrompt ? '自定义指令' : '默认指令'}`
           : ''
         const backlog = queued > 0
           ? `\n排队：本轮 ${inbound.nextTurn ?? 0} 条、下一步 ${inbound.nextStep ?? 0} 条（其中插件提醒 ${inbound.plugin ?? 0} 条）${value.skipped ? `；已跳过 ${value.skipped} 次唤醒` : ''}`
@@ -2474,6 +2487,8 @@ export function apply(ctx, rawConfig) {
         banterMode: banterMode(),
         banterEverySec: banterEverySec(),
         banterWindowSec: banterWindowSec(),
+        useCustomBanterPrompt: useCustomBanterPrompt(),
+        banterPrompt: banterPrompt(),
         notifyMinGapMs: notifyMinGapMs(),
         notifyUnlimited: notifyUnlimited(),
         notifyMaxPer10Min: notifyMaxPer10Min(),
@@ -2535,11 +2550,13 @@ export function apply(ctx, rawConfig) {
       if (args.banterMode === 'off' || args.banterMode === 'lines') patch.banterMode = args.banterMode
       if (typeof args.banterEverySec === 'number') patch.banterEverySec = Math.round(numberOption(args.banterEverySec, 30, 600, 90))
       if (typeof args.banterWindowSec === 'number') patch.banterWindowSec = Math.round(numberOption(args.banterWindowSec, 10, 120, 30))
+      if (typeof args.useCustomBanterPrompt === 'boolean') patch.useCustomBanterPrompt = args.useCustomBanterPrompt
+      if (typeof args.banterPrompt === 'string') patch.banterPrompt = args.banterPrompt.slice(0, 300)
       if (typeof args.notifyMinGapMs === 'number') patch.notifyMinGapMs = Math.round(numberOption(args.notifyMinGapMs, 0, 3600000, 45000))
       if (typeof args.notifyUnlimited === 'boolean') patch.notifyUnlimited = args.notifyUnlimited
       if (typeof args.notifyMaxPer10Min === 'number') patch.notifyMaxPer10Min = Math.round(numberOption(args.notifyMaxPer10Min, 0, 1000, 10))
       if (Object.keys(patch).length === 0) {
-        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, useCustomWakePrompt, wakePrompt, notifyMinGapMs, notifyUnlimited or notifyMaxPer10Min')
+        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, useCustomBanterPrompt, banterPrompt, notifyMinGapMs, notifyUnlimited or notifyMaxPer10Min')
       }
 
       const editor = ctx.get('configEditor')

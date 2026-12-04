@@ -49,6 +49,10 @@
         banterMode: off
         banterEverySec: 90
         banterWindowSec: 30
+        # Banter instruction: empty keeps the built-in one. The stamped dialogue,
+        # the "do not repeat" note and the 🐟 marker rule are appended by the plugin.
+        useCustomBanterPrompt: false
+        banterPrompt: ''
         useCustomWakePrompt: false
         wakePrompt: ''
         notifyMinGapMs: 45000
