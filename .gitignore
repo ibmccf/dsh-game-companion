@@ -29,6 +29,9 @@ npm-debug.log*
 frames/
 out/
 
+# Story memory written at runtime (one folder per game)
+memory/
+
 # OS / editor
 .DS_Store
 Thumbs.db

@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'autoNotify', 'wakeWithImage', 'useCustomWakePrompt', 'wakePrompt', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min']
+    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'autoNotify', 'wakeWithImage', 'useCustomWakePrompt', 'wakePrompt', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memorySpace', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min']
 
     const text = {
       primary: 'var(--dsw-alias-text-primary, #1f2328)',
@@ -993,6 +993,48 @@ window.__ModuleLoader__.load({
             marginTop: '10px', paddingBottom: '6px',
             borderBottom: surface.border,
           },
+        }, h('span', { style: { fontSize: '13px', fontWeight: 600, color: text.primary, letterSpacing: '0.02em' } }, '剧情记忆')),
+
+        h(Row, { label: '记住剧情', hint: '一个游戏一个空间：谁是谁、发生了什么、还有什么没解开。每条唤醒前都会带上这段摘要，所以它不用每次从一张截图重新认人。记住的内容会写成本地文件。' },
+          h(Toggle, {
+            label: '为这个游戏保留剧情记忆',
+            checked: draft.values.memoryEnabled !== false,
+            disabled,
+            onChange: (on) => update('memoryEnabled', on),
+          })),
+
+        draft.values.memoryEnabled !== false
+          ? [
+            h(Row, { label: '记忆空间', hint: '一个游戏一个文件夹。留空就从进程名/窗口标题自动取，例如 YourGame。换游戏时改这里，记忆不会串。' },
+              h('input', {
+                type: 'text',
+                value: String(draft.values.memorySpace || ''),
+                placeholder: '留空自动（取进程名，例如 yourgame）',
+                disabled,
+                onChange: (event) => update('memorySpace', event.target.value),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '写入上限', hint: '每 10 分钟最多新增几条记忆，默认 3。改动已有条目、关闭已解开的伏笔不受这个限制。' },
+              h('input', {
+                type: 'number',
+                min: 1,
+                max: 20,
+                step: 1,
+                value: String(draft.values.memoryWritesPer10Min ?? 3),
+                disabled,
+                onChange: (event) => update('memoryWritesPer10Min', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+          ]
+          : null,
+
+        h('div', {
+          style: {
+            display: 'flex', alignItems: 'center', gap: '10px',
+            marginTop: '10px', paddingBottom: '6px',
+            borderBottom: surface.border,
+          },
         }, h('span', { style: { fontSize: '13px', fontWeight: 600, color: text.primary, letterSpacing: '0.02em' } }, '记忆参数')),
 
         h(Row, { label: '记忆参数调整', hint: '磁盘保留、事件队列和文字历史属于调参项，平时不用管；打开后才显示具体数值。' },
@@ -1376,6 +1418,9 @@ window.__ModuleLoader__.load({
       if (!Number.isFinite(next.banterMinScore)) next.banterMinScore = 50
       if (next.useCustomBanterPrompt === undefined) next.useCustomBanterPrompt = false
       if (next.banterPrompt === undefined) next.banterPrompt = ''
+      if (next.memoryEnabled === undefined) next.memoryEnabled = true
+      if (next.memorySpace === undefined) next.memorySpace = ''
+      if (!Number.isFinite(next.memoryWritesPer10Min)) next.memoryWritesPer10Min = 3
       return { values: next, dirty: false }
     }
 
@@ -1435,6 +1480,9 @@ window.__ModuleLoader__.load({
         if (key === 'banterMinScore') value = clamp(Number(value), 20, 100, 50)
         if (key === 'useCustomBanterPrompt') value = value === true
         if (key === 'banterPrompt') value = String(value ?? '').slice(0, 300)
+        if (key === 'memoryEnabled') value = value !== false
+        if (key === 'memorySpace') value = String(value ?? '').trim().slice(0, 40)
+        if (key === 'memoryWritesPer10Min') value = clamp(Number(value), 1, 20, 3)
         if (key === 'notifyMinGapMs') value = Math.max(0, Math.min(3600000, Number(value) || 0))
         if (key === 'notifyUnlimited') value = value === true
         if (key === 'notifyMaxPer10Min') value = Math.max(0, Math.min(1000, Number(value) || 0))

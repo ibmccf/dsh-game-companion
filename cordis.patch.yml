@@ -56,6 +56,11 @@
         # the "do not repeat" note and the 🐟 marker rule are appended by the plugin.
         useCustomBanterPrompt: false
         banterPrompt: ''
+        # Story memory: one space per game. Empty memorySpace derives from
+        # processName/windowTitle; files land in <outDir or plugin>/memory/<space>/.
+        memoryEnabled: true
+        memorySpace: ''
+        memoryWritesPer10Min: 3
         useCustomWakePrompt: false
         wakePrompt: ''
         notifyMinGapMs: 45000

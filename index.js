@@ -39,6 +39,15 @@ import { dirname, join } from 'node:path'
 import { CaptureAgent } from './lib/agent-client.js'
 import { composeBanterMessage } from './lib/banter.js'
 import { isNoiseLine, scoreBeat } from './lib/banter-trigger.js'
+import {
+  appendEvent,
+  formatDigest,
+  normalizeCharacter,
+  normalizeEvent,
+  normalizeThread,
+  upsertCharacter,
+  upsertThread,
+} from './lib/memory.js'
 import { isSelfEcho } from './lib/echo.js'
 import { createEventQueue } from './lib/event-queue.js'
 import { createPetBackend } from './lib/pet-backend.js'
@@ -169,6 +178,10 @@ export const Config = z === undefined
     /** Banter instruction: empty means the built-in one; the 🐟 rule is always appended. */
     useCustomBanterPrompt: z.boolean().default(false).volatile(),
     banterPrompt: z.string().default('').volatile(),
+    /** Story memory: one space per game, written by the model, read on every wake. */
+    memoryEnabled: z.boolean().default(true).volatile(),
+    memorySpace: z.string().default('').volatile(),
+    memoryWritesPer10Min: z.number().default(3).volatile(),
     useCustomWakePrompt: z.boolean().default(false).volatile(),
     wakePrompt: z.string().default('').volatile(),
     notifyMinGapMs: z.number().default(45000).volatile(),
@@ -375,6 +388,9 @@ const CONFIG_PARAMETERS = {
     banterMinScore: { type: 'number', description: 'Only for banterTrigger=events: the 0–100 salience threshold a beat must clear (20–100). Default 50.' },
     useCustomBanterPrompt: { type: 'boolean', description: 'Replace the default banter instruction with banterPrompt. The 🐟 marker rule is appended either way.' },
     banterPrompt: { type: 'string', description: 'Custom banter instruction, up to 300 characters. Empty falls back to the default. Write only the instruction: the stamped dialogue and the "do not repeat" note are supplied by the plugin.' },
+    memoryEnabled: { type: 'boolean', description: 'Keep story memory for this game: who is who, what happened, what is still unresolved. The digest rides in front of every wake.' },
+    memorySpace: { type: 'string', description: 'Folder name for this game\'s memory, up to 40 characters. Empty derives one from processName/windowTitle.' },
+    memoryWritesPer10Min: { type: 'number', description: 'How many NEW memory entries may be created per 10 minutes (1–20). Updates and thread closures are always allowed.' },
     notifyMinGapMs: { type: 'number', description: 'Minimum gap between two proactive reminders, in milliseconds (0–3600000). 0 means no minimum: every qualifying change may wake the model.' },
     notifyUnlimited: { type: 'boolean', description: 'Drop the per-window reminder cap entirely: real-time mode, one wake per change.' },
     notifyMaxPer10Min: { type: 'number', description: 'Reminder cap per ten-minute window while notifyUnlimited is off; 0 also means unlimited.' },
@@ -1072,6 +1088,126 @@ export function apply(ctx, rawConfig) {
   /** Replace the default banter instruction with the player's own wording. */
   const useCustomBanterPrompt = () => readOption(config, 'useCustomBanterPrompt', false) === true
   const banterPrompt = () => String(readOption(config, 'banterPrompt', '')).trim().slice(0, 300)
+
+  // ---- story memory ---------------------------------------------------------
+  const memoryEnabled = () => readOption(config, 'memoryEnabled', true) !== false
+  const memoryWritesPer10Min = () => Math.round(numberOption(readOption(config, 'memoryWritesPer10Min', 3), 1, 20, 3))
+  /** One folder per game; the name has to be safe as a path segment. */
+  const memorySpace = () => {
+    const raw = String(readOption(config, 'memorySpace', '')).trim()
+    const source = raw !== ''
+      ? raw
+      : (String(readOption(config, 'processName', '')).trim() || String(readOption(config, 'windowTitle', '')).trim() || 'default')
+    const cleaned = source.toLowerCase().replace(/\.[a-z0-9]+$/, '').replace(/[^\p{L}\p{N}_-]+/gu, '_').replace(/^_+|_+$/g, '')
+    return cleaned.slice(0, 40) || 'default'
+  }
+  /** Base directory: outDir when set, else <plugin>/memory. One subfolder per space. */
+  const memoryDir = () => {
+    const out = String(readOption(config, 'outDir', '')).trim()
+    const base = out !== '' ? out : join(dirname(fileURLToPath(import.meta.url)), 'memory')
+    return join(base, memorySpace())
+  }
+
+  async function readMemoryFile(dir, name) {
+    try {
+      const parsed = JSON.parse(await readFile(join(dir, name), 'utf8'))
+      return Array.isArray(parsed) ? parsed : []
+    } catch {
+      return []
+    }
+  }
+
+  /** The whole space. Small by construction: caps live in lib/memory.js. */
+  async function loadMemory() {
+    const dir = memoryDir()
+    return {
+      characters: await readMemoryFile(dir, 'characters.json'),
+      threads: await readMemoryFile(dir, 'threads.json'),
+      events: await readMemoryFile(dir, 'events.json'),
+    }
+  }
+
+  async function saveMemory(state) {
+    const dir = memoryDir()
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'characters.json'), JSON.stringify(state.characters, null, 2), 'utf8')
+    await writeFile(join(dir, 'threads.json'), JSON.stringify(state.threads, null, 2), 'utf8')
+    await writeFile(join(dir, 'events.json'), JSON.stringify(state.events, null, 2), 'utf8')
+  }
+
+  /** The digest that rides in front of every wake and banter message. */
+  async function memoryDigest() {
+    if (!memoryEnabled()) return ''
+    try {
+      return formatDigest(await loadMemory())
+    } catch {
+      return ''
+    }
+  }
+
+  /** Rolling write budget so one chatty beat cannot fill the space. */
+  const memoryWriteLog = []
+
+  /**
+   * Apply one memory write.
+   *
+   * New entries are rate-limited; updates and thread closures always go through,
+   * because suppressing a correction is worse than suppressing a new fact.
+   *
+   * @returns {Promise<{ok: boolean, reason?: string, created?: boolean, suspected?: string, closed?: boolean}>}
+   */
+  async function applyMemoryWrite(input) {
+    if (!memoryEnabled()) return { ok: false, reason: 'memory is off' }
+    const state = await loadMemory()
+    const now = Date.now()
+    const kind = String((input && input.kind) || 'event')
+    let created = false
+    let suspected
+    let closed = false
+
+    if (kind === 'character') {
+      const normalized = normalizeCharacter(input)
+      if (!normalized) return { ok: false, reason: 'character needs a name' }
+      const result = upsertCharacter(state.characters, normalized)
+      state.characters = result.characters
+      created = result.created
+      suspected = result.suspected
+      if (!created && !result.updated) return { ok: true, created: false, suspected }
+    } else if (kind === 'thread') {
+      const normalized = normalizeThread(input)
+      if (!normalized) return { ok: false, reason: 'thread needs a question' }
+      const result = upsertThread(state.threads, normalized, now)
+      state.threads = result.threads
+      created = result.created
+      closed = result.closed
+      if (!created && !closed) return { ok: true, created: false }
+    } else if (kind === 'resolve') {
+      const normalized = normalizeThread({ question: input.question, status: 'closed' })
+      if (!normalized) return { ok: false, reason: 'resolve needs a question' }
+      const result = upsertThread(state.threads, normalized, now)
+      state.threads = result.threads
+      closed = result.closed
+      if (!closed) return { ok: false, reason: 'no matching open thread' }
+    } else {
+      const normalized = normalizeEvent(input)
+      if (!normalized) return { ok: false, reason: 'event needs a summary' }
+      const result = appendEvent(state.events, normalized, now)
+      state.events = result.events
+      created = result.added
+      if (!created) return { ok: true, created: false }
+    }
+
+    if (created) {
+      while (memoryWriteLog.length > 0 && now - memoryWriteLog[0] > 600_000) memoryWriteLog.shift()
+      if (memoryWriteLog.length >= memoryWritesPer10Min()) {
+        return { ok: false, reason: 'write budget exhausted (' + memoryWritesPer10Min() + ' new entries per 10 minutes); update an existing entry instead' }
+      }
+      memoryWriteLog.push(now)
+    }
+
+    await saveMemory(state)
+    return { ok: true, created, suspected, closed }
+  }
   const petWithFrame = () => readOption(config, 'petWithFrame', false) === true
 
   /** The Host's web port, which is where our own routes (and the pet) live. */
@@ -1201,13 +1337,17 @@ export function apply(ctx, rawConfig) {
       .join(' / ')
     const earlier = watcher.recentBanter.slice(-5)
     const instruction = useCustomBanterPrompt() ? banterPrompt() : ''
-    const text = composeBanterMessage({
+    let text = composeBanterMessage({
       windowSec: banterWindowSec(),
       material,
       avoided: earlier,
       instruction,
       marker: PET_MARKER,
     })
+    // Same memory digest the wakes carry: a joke that ignores the cast is the
+    // most visible way for the companion to look like it has not been watching.
+    const digest = await memoryDigest()
+    if (digest !== '') text = '[记忆]\n' + digest + '\n' + text
     watcher.linesSinceBanter = 0
     if (await sendNotice(text)) {
       watcher.lastBanterAt = now
@@ -1466,11 +1606,20 @@ export function apply(ctx, rawConfig) {
     // The marker rule is what keeps the pet quiet: only a marked line is shown,
     // so "无" and other chatter never reach it.
     const markerRule = '（如果值得说，把这句话以 ' + PET_MARKER + ' 开头；没什么值得说的就只回「无」，不要加 ' + PET_MARKER + '。）'
-    const text = prefix + instruction + markerRule
+    // Story memory rides in front: who is who, what is unresolved, what just
+    // happened. Without it every wake re-derives the cast from one frame.
+    const digest = await memoryDigest()
+    const memo = digest === '' ? '' : '[记忆]\n' + digest + '\n'
+    // The digest is useless if nobody writes to it: the wake says when to write,
+    // once, independent of the (customisable) instruction.
+    const memoryHint = memoryEnabled()
+      ? '（遇到新人物或剧情推进，用 game_memory 记一条；只记游戏明说过的。）'
+      : ''
+    const text = memo + prefix + instruction + markerRule + memoryHint
     // With a frame attached the model does not need the game_look round trip.
     // The note goes last so it wins over a custom instruction that still says
     // "call game_look first".
-    const textWithImage = prefix + instruction + '（本条消息已附图，直接看，不必再调 game_look。）' + markerRule
+    const textWithImage = memo + prefix + instruction + '（本条消息已附图，直接看，不必再调 game_look。）' + markerRule + memoryHint
     if (await sendNotice(text, { withImage: true, textWithImage })) {
       watcher.notifyAt = now
       watcher.dataNoticeAt = now
@@ -2177,6 +2326,9 @@ export function apply(ctx, rawConfig) {
         const banterNote = value.banter && value.banter.mode !== 'off'
           ? `\n吐槽：开（按台词${value.banter.count ? ` · 已说 ${value.banter.count} 次` : ''}）· 触发=${value.banter.trigger === 'events' ? '有戏才说' : '攒够就说'} · ${value.banter.customPrompt ? '自定义指令' : '默认指令'}`
           : ''
+        const memoryNote = value.values?.memoryEnabled === false
+          ? '\n记忆：关'
+          : `\n记忆：开 · 空间 ${value.values?.memorySpace || '（自动）'} · 每 10 分钟最多新增 ${value.values?.memoryWritesPer10Min ?? '?'} 条`
         const backlog = queued > 0
           ? `\n排队：本轮 ${inbound.nextTurn ?? 0} 条、下一步 ${inbound.nextStep ?? 0} 条（其中插件提醒 ${inbound.plugin ?? 0} 条）${value.skipped ? `；已跳过 ${value.skipped} 次唤醒` : ''}`
           : (value.skipped ? `\n已跳过 ${value.skipped} 次唤醒（会话在忙）` : '')
@@ -2185,7 +2337,7 @@ export function apply(ctx, rawConfig) {
           text: (value.running
             ? `正在盯屏（${where}${engineLabel ? ' · ' + engineLabel : ''}）：采样 ${value.samples} 次、场景变化 ${value.changes} 次${textLabel}，最近一次变化 ${lastChange}${lastTick}。${latest}${failure}`
             : `未在盯屏（${where}，累计采样 ${value.samples} 次、变化 ${value.changes} 次${textLabel}）。${latest}${failure}`)
-            + ` · build ${value.build}` + backlog + imageNote + petNote + banterNote + recentText,
+            + ` · build ${value.build}` + backlog + imageNote + petNote + banterNote + memoryNote + recentText,
         }]
       },
     },
@@ -2225,6 +2377,92 @@ export function apply(ctx, rawConfig) {
         ...(lastTickAge === null ? {} : { lastTickAgeSeconds: Math.round(lastTickAge / 1000) }),
         build: BUILD,
         ...(watcher.error ? { error: watcher.error } : {}),
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'game_memory',
+    description:
+      'Story memory for this game: who is who, what happened, and what is still unresolved. '
+      + 'The same digest rides in front of every wake, so use this tool when you need the full records or when you learned '
+      + 'something worth keeping. Write one fact at a time: kind=character (name + role), kind=event (one-line summary), '
+      + 'kind=thread (an open question), or kind=resolve (the question is answered). '
+      + 'Only record what the game actually showed — no guesses, and nothing the player has not seen yet.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['read', 'remember'], description: 'read (default) returns the digest and the full records; remember writes one entry.' },
+        kind: { type: 'string', enum: ['character', 'event', 'thread', 'resolve'], description: 'Only for action=remember.' },
+        name: { type: 'string', description: 'kind=character: the name as the game shows it.' },
+        role: { type: 'string', description: 'kind=character: one short role, e.g. 所长 / 实习生 / 委托人.' },
+        aliases: { type: 'array', items: { type: 'string' }, description: 'kind=character: other spellings you have seen (ASR mangles names).' },
+        summary: { type: 'string', description: 'kind=event: one line, e.g. 艾尔希来电让欧文带新人去事务所.' },
+        characters: { type: 'array', items: { type: 'string' }, description: 'kind=event: names involved.' },
+        question: { type: 'string', description: 'kind=thread/resolve: the open question, e.g. 那个能力到底是什么.' },
+        known: { type: 'boolean', description: 'Whether the player has seen this yet. Default true; set false only for things you inferred ahead of the game.' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean' },
+          action: { type: 'string' },
+          space: { type: 'string' },
+          digest: { type: 'string' },
+          counts: { type: 'object', additionalProperties: true },
+          characters: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          threads: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          events: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          created: { type: 'boolean' },
+          suspected: { type: 'string' },
+          reason: { type: 'string' },
+        },
+        required: ['ok'],
+      },
+      render: (_args, value) => {
+        if (!value.ok) {
+          return [{ type: 'text', text: '没有写入：' + (value.reason || 'unknown') + '。' }]
+        }
+        if (value.action === 'remember') {
+          const what = value.created ? '记下了' : '已更新'
+          const hint = value.suspected
+            ? `\n注意：已经有一个名字很像的角色「${value.suspected}」，如果是同一个人，下次带上 aliases 写一次就会合并。`
+            : ''
+          return [{ type: 'text', text: what + '（' + value.space + '）。\n' + (value.digest || '（还没有别的记录）') + hint }]
+        }
+        return [{ type: 'text', text: (value.digest || '（这个存档还没有记忆）') + '\n\n空间：' + value.space + ' · 人物 ' + (value.counts?.characters ?? 0) + ' · 事件 ' + (value.counts?.events ?? 0) + ' · 未解 ' + (value.counts?.threads ?? 0) }]
+      },
+    },
+    async execute(args) {
+      const action = args && args.action === 'remember' ? 'remember' : 'read'
+      if (action === 'remember') {
+        const result = await applyMemoryWrite(args)
+        const state = await loadMemory()
+        return {
+          ok: result.ok,
+          action,
+          space: memorySpace(),
+          created: result.created === true,
+          ...(result.suspected ? { suspected: result.suspected } : {}),
+          ...(result.ok ? {} : { reason: result.reason || 'write failed' }),
+          digest: formatDigest(state),
+          counts: { characters: state.characters.length, threads: state.threads.length, events: state.events.length },
+        }
+      }
+      const state = await loadMemory()
+      return {
+        ok: true,
+        action: 'read',
+        space: memorySpace(),
+        digest: formatDigest(state),
+        counts: { characters: state.characters.length, threads: state.threads.length, events: state.events.length },
+        characters: state.characters.slice(-20),
+        threads: state.threads.slice(-20),
+        events: state.events.slice(-10),
       }
     },
   })
@@ -2530,6 +2768,9 @@ export function apply(ctx, rawConfig) {
         banterMinScore: banterMinScore(),
         useCustomBanterPrompt: useCustomBanterPrompt(),
         banterPrompt: banterPrompt(),
+        memoryEnabled: memoryEnabled(),
+        memorySpace: memorySpace(),
+        memoryWritesPer10Min: memoryWritesPer10Min(),
         notifyMinGapMs: notifyMinGapMs(),
         notifyUnlimited: notifyUnlimited(),
         notifyMaxPer10Min: notifyMaxPer10Min(),
@@ -2595,11 +2836,14 @@ export function apply(ctx, rawConfig) {
       if (typeof args.banterMinScore === 'number') patch.banterMinScore = Math.round(numberOption(args.banterMinScore, 20, 100, 50))
       if (typeof args.useCustomBanterPrompt === 'boolean') patch.useCustomBanterPrompt = args.useCustomBanterPrompt
       if (typeof args.banterPrompt === 'string') patch.banterPrompt = args.banterPrompt.slice(0, 300)
+      if (typeof args.memoryEnabled === 'boolean') patch.memoryEnabled = args.memoryEnabled
+      if (typeof args.memorySpace === 'string') patch.memorySpace = args.memorySpace.trim().slice(0, 40)
+      if (typeof args.memoryWritesPer10Min === 'number') patch.memoryWritesPer10Min = Math.round(numberOption(args.memoryWritesPer10Min, 1, 20, 3))
       if (typeof args.notifyMinGapMs === 'number') patch.notifyMinGapMs = Math.round(numberOption(args.notifyMinGapMs, 0, 3600000, 45000))
       if (typeof args.notifyUnlimited === 'boolean') patch.notifyUnlimited = args.notifyUnlimited
       if (typeof args.notifyMaxPer10Min === 'number') patch.notifyMaxPer10Min = Math.round(numberOption(args.notifyMaxPer10Min, 0, 1000, 10))
       if (Object.keys(patch).length === 0) {
-        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, notifyMinGapMs, notifyUnlimited or notifyMaxPer10Min')
+        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited or notifyMaxPer10Min')
       }
 
       const editor = ctx.get('configEditor')
