@@ -49,6 +49,9 @@
         banterMode: off
         banterEverySec: 90
         banterWindowSec: 30
+        # lines = chatty (two story lines is enough); events = quiet (needs salience).
+        banterTrigger: lines
+        banterMinScore: 50
         # Banter instruction: empty keeps the built-in one. The stamped dialogue,
         # the "do not repeat" note and the 🐟 marker rule are appended by the plugin.
         useCustomBanterPrompt: false

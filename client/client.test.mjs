@@ -301,5 +301,18 @@ console.log('banter toggle:', hasBanterToggle, '| textarea off:', banterBoxHidde
 if (!hasBanterToggle) throw new Error('banter custom-prompt toggle missing')
 if (!banterBoxHidden || banterBoxShown !== 1) throw new Error('custom banter prompt gating failed')
 
+// 触发节奏：有戏才说时才出现门槛输入框。
+const rhythmTree = render(() => tab.component(), false)
+const rhythmText = (node) => collectText(node).some(t => typeof t === 'string' && t.includes('攒够就说'))
+const rhythmSelect = findAll(rhythmTree, 'select').find(rhythmText)
+if (!rhythmSelect) throw new Error('banter rhythm select missing')
+const isScoreInput = (node) => Boolean(node.props) && node.props.type === 'number' && node.props.min === 20 && node.props.max === 100
+const noScoreInput = findAll(rhythmTree, 'input').every(node => !isScoreInput(node))
+rhythmSelect.props.onChange({ target: { value: 'events' } })
+const eventsTree = render(() => tab.component(), false)
+const scoreInput = findAll(eventsTree, 'input').find(isScoreInput)
+console.log('rhythm select:', !!rhythmSelect, '| score input off:', noScoreInput, '| on:', !!scoreInput)
+if (!noScoreInput || !scoreInput) throw new Error('banter threshold gating failed')
+
 console.log('CLIENT RENDER OK')
 process.exit(0)

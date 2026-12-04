@@ -38,6 +38,7 @@ import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { CaptureAgent } from './lib/agent-client.js'
 import { composeBanterMessage } from './lib/banter.js'
+import { isNoiseLine, scoreBeat } from './lib/banter-trigger.js'
 import { isSelfEcho } from './lib/echo.js'
 import { createEventQueue } from './lib/event-queue.js'
 import { createPetBackend } from './lib/pet-backend.js'
@@ -162,6 +163,9 @@ export const Config = z === undefined
     banterMode: z.string().default('off').volatile(),
     banterEverySec: z.number().default(90).volatile(),
     banterWindowSec: z.number().default(30).volatile(),
+    /** Beat rhythm: 'lines' (chatty) or 'events' (only when the moment scores). */
+    banterTrigger: z.string().default('lines').volatile(),
+    banterMinScore: z.number().default(50).volatile(),
     /** Banter instruction: empty means the built-in one; the 🐟 rule is always appended. */
     useCustomBanterPrompt: z.boolean().default(false).volatile(),
     banterPrompt: z.string().default('').volatile(),
@@ -367,6 +371,8 @@ const CONFIG_PARAMETERS = {
     banterMode: { type: 'string', enum: ['off', 'lines'], description: 'Banter mode: off, or lines to react to the dialogue itself one beat at a time (independent of the worth-telling gate).' },
     banterEverySec: { type: 'number', description: 'Minimum gap between two banter beats, in seconds (30–600).' },
     banterWindowSec: { type: 'number', description: 'How much recent dialogue a beat is built from, in seconds (10–120).' },
+    banterTrigger: { type: 'string', enum: ['lines', 'events'], description: 'Beat rhythm. lines = chatty: two lines of real dialogue is enough. events = quiet: the moment must clear banterMinScore (dialogue volume + picture change + a spike in the audio).' },
+    banterMinScore: { type: 'number', description: 'Only for banterTrigger=events: the 0–100 salience threshold a beat must clear (20–100). Default 50.' },
     useCustomBanterPrompt: { type: 'boolean', description: 'Replace the default banter instruction with banterPrompt. The 🐟 marker rule is appended either way.' },
     banterPrompt: { type: 'string', description: 'Custom banter instruction, up to 300 characters. Empty falls back to the default. Write only the instruction: the stamped dialogue and the "do not repeat" note are supplied by the plugin.' },
     notifyMinGapMs: { type: 'number', description: 'Minimum gap between two proactive reminders, in milliseconds (0–3600000). 0 means no minimum: every qualifying change may wake the model.' },
@@ -440,6 +446,8 @@ const watcher = {
   banterCount: 0,
   /** The last few lines the model actually said (banter or wake reply). */
   recentBanter: [],
+  /** Largest picture change since the last beat, 0–1; the 'events' rhythm uses it. */
+  peakMotion: 0,
   ocrBusy: false,
   audioRunning: false,
   audioDevice: '',
@@ -795,7 +803,7 @@ export function apply(ctx, rawConfig) {
       watcher.textEvents.push({ at, text })
       if (watcher.textEvents.length > keepTextEvents()) watcher.textEvents.shift()
       accepted.push(text)
-      noteDialogueLine()
+      noteDialogueLine(text)
     }
     // Keep the de-dupe table bounded; long sessions would otherwise grow it.
     if (watcher.seenLines.size > 400) {
@@ -1058,6 +1066,9 @@ export function apply(ctx, rawConfig) {
   const banterMode = () => (String(readOption(config, 'banterMode', 'off')).toLowerCase() === 'lines' ? 'lines' : 'off')
   const banterEverySec = () => Math.round(numberOption(readOption(config, 'banterEverySec', 90), 30, 600, 90))
   const banterWindowSec = () => Math.round(numberOption(readOption(config, 'banterWindowSec', 30), 10, 120, 30))
+  /** Beat rhythm: 'events' only when the moment scores high enough. */
+  const banterTrigger = () => (String(readOption(config, 'banterTrigger', 'lines')).toLowerCase() === 'events' ? 'events' : 'lines')
+  const banterMinScore = () => Math.round(numberOption(readOption(config, 'banterMinScore', 50), 20, 100, 50))
   /** Replace the default banter instruction with the player's own wording. */
   const useCustomBanterPrompt = () => readOption(config, 'useCustomBanterPrompt', false) === true
   const banterPrompt = () => String(readOption(config, 'banterPrompt', '')).trim().slice(0, 300)
@@ -1162,11 +1173,25 @@ export function apply(ctx, rawConfig) {
    */
   async function maybeBanter() {
     if (banterMode() === 'off' || !watcher.running || petBackendKind() === 'off') return
-    if (watcher.linesSinceBanter < 2) return
     const now = Date.now()
     if (now - watcher.lastBanterAt < banterEverySec() * 1000) return
     if (inboxDepth().total >= 4) return
-    const lines = recentDialogue(banterWindowSec()).filter((line) => !isEchoOfSelf(line.text))
+
+    // Two rhythms share everything below; only the "is this moment worth it"
+    // test differs. Chatty: two story lines is enough. Quiet: the moment has to
+    // score high enough (dialogue volume + picture change + a spike in the mix).
+    if (banterTrigger() === 'events') {
+      const beat = scoreBeat({
+        contentLines: watcher.linesSinceBanter,
+        motionRatio: watcher.peakMotion,
+        audioTag: watcher.lastAudioTag,
+      })
+      if (beat.score * 100 < banterMinScore()) return
+    } else if (watcher.linesSinceBanter < 2) {
+      return
+    }
+
+    const lines = recentDialogue(banterWindowSec()).filter((line) => !isEchoOfSelf(line.text) && !isNoiseLine(line.text))
     if (lines.length === 0) return
 
     // Keep the stamps: the most useful joke is usually the contrast between two
@@ -1186,14 +1211,24 @@ export function apply(ctx, rawConfig) {
     watcher.linesSinceBanter = 0
     if (await sendNotice(text)) {
       watcher.lastBanterAt = now
+      // A beat consumes the motion it reacted to; otherwise one big cut would
+      // keep qualifying the next three beats.
+      watcher.peakMotion = 0
       // Open the echo window so the model's remark reaches the pet.
       watcher.lastWakeAt = now
       watcher.banterCount += 1
     }
   }
 
-  /** One line arrived; count it as a beat and try to banter. */
-  function noteDialogueLine() {
+  /**
+   * One line arrived; count it as a beat and try to banter.
+   *
+   * Only story lines count. OCR also reads player chrome out of the band, and
+   * counting "发送 / 稿件举报" as dialogue is what made the chatty rhythm fire on
+   * nothing — see lib/banter-trigger.js.
+   */
+  function noteDialogueLine(text) {
+    if (isNoiseLine(text)) return
     watcher.linesSinceBanter += 1
     if (watcher.linesSinceBanter >= 2) void maybeBanter()
   }
@@ -1658,7 +1693,7 @@ export function apply(ctx, rawConfig) {
               const text = String((event && event.text) || '').trim()
               if (text !== '' && watcher.queue !== null) {
                 watcher.queue.add('speech', { text, at: Number(event.t) || Date.now() })
-                noteDialogueLine()
+                noteDialogueLine(text)
               }
               watcher.asrNextId = Math.max(watcher.asrNextId, Number(event && event.id) || 0)
             }
@@ -1739,6 +1774,8 @@ export function apply(ctx, rawConfig) {
       if (watcher.queue !== null) {
         watcher.queue.add('motion', { ratio: Number(frame.diff.toFixed(3)), text: '画面变化 ' + (frame.diff * 100).toFixed(1) + '%' })
       }
+      // The 'events' rhythm reads this back as "something moved on screen".
+      watcher.peakMotion = Math.max(watcher.peakMotion, Number(frame.diff.toFixed(3)))
       if (ocrEngine() !== 'off' && !watcher.ocrBusy) {
         // OCR is slow (a batch of three bands costs seconds) and must not hold
         // the sampler hostage: run it beside the frame loop, one pass at a time.
@@ -1993,6 +2030,7 @@ export function apply(ctx, rawConfig) {
       banter: {
         mode: banterMode(),
         count: watcher.banterCount,
+        trigger: banterTrigger(),
         customPrompt: useCustomBanterPrompt() && banterPrompt() !== '',
       },
       ...(lastChangeAge === null ? {} : { lastChangeAgeSeconds: Math.round(lastChangeAge / 1000) }),
@@ -2052,6 +2090,7 @@ export function apply(ctx, rawConfig) {
     watcher.lastBanterAt = 0
     watcher.banterCount = 0
     watcher.recentBanter.length = 0
+    watcher.peakMotion = 0
     watcher.notifyCount = 0
     watcher.notifyWindowStart = 0
     watcher.notifyMisses = 0
@@ -2136,7 +2175,7 @@ export function apply(ctx, rawConfig) {
           ? `\n宠物：${value.pet.backend}${value.pet.said ? ` · 已说 ${value.pet.said} 句` : ''}${value.pet.error ? ` · 失败：${value.pet.error}` : ''}`
           : ''
         const banterNote = value.banter && value.banter.mode !== 'off'
-          ? `\n吐槽：开（按台词${value.banter.count ? ` · 已说 ${value.banter.count} 次` : ''}）· ${value.banter.customPrompt ? '自定义指令' : '默认指令'}`
+          ? `\n吐槽：开（按台词${value.banter.count ? ` · 已说 ${value.banter.count} 次` : ''}）· 触发=${value.banter.trigger === 'events' ? '有戏才说' : '攒够就说'} · ${value.banter.customPrompt ? '自定义指令' : '默认指令'}`
           : ''
         const backlog = queued > 0
           ? `\n排队：本轮 ${inbound.nextTurn ?? 0} 条、下一步 ${inbound.nextStep ?? 0} 条（其中插件提醒 ${inbound.plugin ?? 0} 条）${value.skipped ? `；已跳过 ${value.skipped} 次唤醒` : ''}`
@@ -2487,6 +2526,8 @@ export function apply(ctx, rawConfig) {
         banterMode: banterMode(),
         banterEverySec: banterEverySec(),
         banterWindowSec: banterWindowSec(),
+        banterTrigger: banterTrigger(),
+        banterMinScore: banterMinScore(),
         useCustomBanterPrompt: useCustomBanterPrompt(),
         banterPrompt: banterPrompt(),
         notifyMinGapMs: notifyMinGapMs(),
@@ -2550,13 +2591,15 @@ export function apply(ctx, rawConfig) {
       if (args.banterMode === 'off' || args.banterMode === 'lines') patch.banterMode = args.banterMode
       if (typeof args.banterEverySec === 'number') patch.banterEverySec = Math.round(numberOption(args.banterEverySec, 30, 600, 90))
       if (typeof args.banterWindowSec === 'number') patch.banterWindowSec = Math.round(numberOption(args.banterWindowSec, 10, 120, 30))
+      if (args.banterTrigger === 'lines' || args.banterTrigger === 'events') patch.banterTrigger = args.banterTrigger
+      if (typeof args.banterMinScore === 'number') patch.banterMinScore = Math.round(numberOption(args.banterMinScore, 20, 100, 50))
       if (typeof args.useCustomBanterPrompt === 'boolean') patch.useCustomBanterPrompt = args.useCustomBanterPrompt
       if (typeof args.banterPrompt === 'string') patch.banterPrompt = args.banterPrompt.slice(0, 300)
       if (typeof args.notifyMinGapMs === 'number') patch.notifyMinGapMs = Math.round(numberOption(args.notifyMinGapMs, 0, 3600000, 45000))
       if (typeof args.notifyUnlimited === 'boolean') patch.notifyUnlimited = args.notifyUnlimited
       if (typeof args.notifyMaxPer10Min === 'number') patch.notifyMaxPer10Min = Math.round(numberOption(args.notifyMaxPer10Min, 0, 1000, 10))
       if (Object.keys(patch).length === 0) {
-        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, useCustomBanterPrompt, banterPrompt, notifyMinGapMs, notifyUnlimited or notifyMaxPer10Min')
+        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, notifyMinGapMs, notifyUnlimited or notifyMaxPer10Min')
       }
 
       const editor = ctx.get('configEditor')

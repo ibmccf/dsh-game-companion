@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'autoNotify', 'wakeWithImage', 'useCustomWakePrompt', 'wakePrompt', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'useCustomBanterPrompt', 'banterPrompt', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min']
+    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'autoNotify', 'wakeWithImage', 'useCustomWakePrompt', 'wakePrompt', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min']
 
     const text = {
       primary: 'var(--dsw-alias-text-primary, #1f2328)',
@@ -1160,6 +1160,31 @@ window.__ModuleLoader__.load({
                     style: inputStyle(disabled),
                   })),
 
+                h(Row, { label: '什么时候开口', hint: '攒够就说：每两句像样的台词就能开口，热闹但难免有几句子废话。有戏才说：还要画面变化够大或音效够炸，安静、更准，但剧情平的时候可能几分钟不出声。浏览器界面文字不算台词。' },
+                  h('select', {
+                    value: draft.values.banterTrigger === 'events' ? 'events' : 'lines',
+                    disabled,
+                    onChange: (event) => update('banterTrigger', event.target.value),
+                    style: inputStyle(disabled),
+                  }, [
+                    { value: 'lines', label: '攒够就说（热闹）' },
+                    { value: 'events', label: '有戏才说（安静）' },
+                  ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+
+                (draft.values.banterTrigger === 'events')
+                  ? h(Row, { label: '开腔门槛', hint: '0–100 的“值得说”评分：三句台词约 50 分，一次大画面变化 +25，一声突发音效 +25。门槛越高越沉默。默认 50。' },
+                    h('input', {
+                      type: 'number',
+                      min: 20,
+                      max: 100,
+                      step: 5,
+                      value: String(draft.values.banterMinScore ?? 50),
+                      disabled,
+                      onChange: (event) => update('banterMinScore', Number(event.target.value)),
+                      style: inputStyle(disabled),
+                    }))
+                  : null,
+
                 h(Row, { label: '取词窗口（秒）', hint: '吐槽时回看最近多少秒的台词做素材，默认 30 秒。' },
                   h('input', {
                     type: 'number',
@@ -1347,6 +1372,8 @@ window.__ModuleLoader__.load({
       if (next.banterMode === undefined) next.banterMode = 'off'
       if (!Number.isFinite(next.banterEverySec)) next.banterEverySec = 90
       if (!Number.isFinite(next.banterWindowSec)) next.banterWindowSec = 30
+      if (next.banterTrigger === undefined) next.banterTrigger = 'lines'
+      if (!Number.isFinite(next.banterMinScore)) next.banterMinScore = 50
       if (next.useCustomBanterPrompt === undefined) next.useCustomBanterPrompt = false
       if (next.banterPrompt === undefined) next.banterPrompt = ''
       return { values: next, dirty: false }
@@ -1404,6 +1431,8 @@ window.__ModuleLoader__.load({
         if (key === 'banterMode') value = value === 'lines' ? 'lines' : 'off'
         if (key === 'banterEverySec') value = clamp(Number(value), 30, 600, 90)
         if (key === 'banterWindowSec') value = clamp(Number(value), 10, 120, 30)
+        if (key === 'banterTrigger') value = value === 'events' ? 'events' : 'lines'
+        if (key === 'banterMinScore') value = clamp(Number(value), 20, 100, 50)
         if (key === 'useCustomBanterPrompt') value = value === true
         if (key === 'banterPrompt') value = String(value ?? '').slice(0, 300)
         if (key === 'notifyMinGapMs') value = Math.max(0, Math.min(3600000, Number(value) || 0))
