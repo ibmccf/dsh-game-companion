@@ -40,6 +40,7 @@ import { CaptureAgent } from './lib/agent-client.js'
 import { composeBanterMessage } from './lib/banter.js'
 import { isNoiseLine, scoreBeat } from './lib/banter-trigger.js'
 import { createPetQueue } from './lib/pet-queue.js'
+import { IDLE_ANIMATIONS, TAG_HINT, splitTag } from './lib/pet-tag.js'
 import {
   appendEvent,
   formatDigest,
@@ -53,7 +54,7 @@ import {
 } from './lib/memory.js'
 import { isSelfEcho } from './lib/echo.js'
 import { createEventQueue } from './lib/event-queue.js'
-import { createPetBackend } from './lib/pet-backend.js'
+import { createPetBackend, DSH_PET_ROUTE } from './lib/pet-backend.js'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   GRID_COLS,
@@ -170,6 +171,8 @@ export const Config = z === undefined
     petMaxChars: z.number().default(80).volatile(),
     petOnlyMarked: z.boolean().default(true).volatile(),
     petSpeak: z.boolean().default(true).volatile(),
+    /** Let the pet act: trailing （吓）/（困）/… tags become dsh-pet animations. */
+    petAnimations: z.boolean().default(true).volatile(),
     petWithFrame: z.boolean().default(false).volatile(),
     /** Banter mode: off, or 'lines' to react to the dialogue itself. */
     banterMode: z.string().default('off').volatile(),
@@ -383,6 +386,7 @@ const CONFIG_PARAMETERS = {
     petMaxChars: { type: 'number', description: 'Longest line shown in the pet bubble, in characters (20–300). Longer replies are cut at a sentence boundary.' },
     petOnlyMarked: { type: 'boolean', description: 'Only show a wake reply on the pet when the model marked it worth telling (starts with 🐟). Off shows every reply.' },
     petSpeak: { type: 'boolean', description: 'Let the pet read the line aloud with its own TTS (dsh-pet supports `speak`).' },
+    petAnimations: { type: 'boolean', description: 'Let the pet act: a trailing （吓）（困）（吃）（乐）（尬）（疑） on a line plays the matching dsh-pet animation, and an occasional 「无」 reply earns a thinking beat.' },
     petWithFrame: { type: 'boolean', description: 'Attach the newest frame to the pet line. Off by default: the player is already looking at that frame.' },
     banterMode: { type: 'string', enum: ['off', 'lines'], description: 'Banter mode: off, or lines to react to the dialogue itself one beat at a time (independent of the worth-telling gate).' },
     banterEverySec: { type: 'number', description: 'Minimum gap between two banter beats, in seconds (30–600).' },
@@ -458,6 +462,8 @@ const watcher = {
   /** Lines already sent to the pet backend. */
   petSaid: 0,
   petLastText: '',
+  /** Last time a wordless beat was played, so 「无」 cannot mime every wake. */
+  lastIdleAnimAt: 0,
   petError: '',
   /** Banter beats: dialogue lines seen, last beat time, beats sent. */
   linesSinceBanter: 0,
@@ -1078,6 +1084,7 @@ export function apply(ctx, rawConfig) {
   const petOnlyMarked = () => readOption(config, 'petOnlyMarked', true) !== false
   /** Let the pet read the line aloud through its own TTS. */
   const petSpeak = () => readOption(config, 'petSpeak', true) !== false
+  const petAnimations = () => readOption(config, 'petAnimations', true) !== false
 
   // ---- banter mode -------------------------------------------------------
   // "有料判断" keeps the pet quiet; banter is the opposite: it reacts to the
@@ -1370,6 +1377,7 @@ export function apply(ctx, rawConfig) {
       avoided: earlier,
       instruction,
       marker: PET_MARKER,
+      extra: TAG_HINT,
     })
     // Same memory digest the wakes carry: a joke that ignores the cast is the
     // most visible way for the companion to look like it has not been watching.
@@ -1445,6 +1453,49 @@ export function apply(ctx, rawConfig) {
       schedulePetFlush(next.nextAt)
     }, delay)
     if (typeof petTimer.unref === 'function') petTimer.unref()
+  }
+
+  /**
+   * Play one animation on the dsh-pet backend.
+   *
+   * Separate route from the bubble (`/anim` vs `/broadcast`), so a line plus its
+   * action is two calls; failures only land in petError and never disturb the chat.
+   */
+  async function sendPetAnim(name) {
+    if (!petAnimations() || petBackendKind() !== 'dsh-pet') return
+    const base = petBase()
+    if (base === '' || !name) return
+    try {
+      const response = await fetch(
+        `${base}/${DSH_PET_ROUTE}/anim?pet=${encodeURIComponent(petName())}&surface=any`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name }),
+          signal: AbortSignal.timeout(3000),
+        },
+      )
+      const body = await response.json().catch(() => ({}))
+      if (!response.ok || body.ok === false) {
+        watcher.petError = '动作 ' + name + '：' + (body.message || ('HTTP ' + response.status))
+      }
+    } catch (error) {
+      watcher.petError = '动作 ' + name + '：' + (error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  /** Every so often, a "nothing worth saying" beat still deserves body language. */
+  const PET_IDLE_CHANCE = 0.34
+  const PET_IDLE_GAP_MS = 60_000
+
+  function maybeIdleAnim() {
+    if (!petAnimations() || petBackendKind() !== 'dsh-pet') return
+    const now = Date.now()
+    if (now - watcher.lastIdleAnimAt < PET_IDLE_GAP_MS) return
+    if (Math.random() > PET_IDLE_CHANCE) return
+    watcher.lastIdleAnimAt = now
+    const pool = IDLE_ANIMATIONS
+    void sendPetAnim(pool[Math.floor(Math.random() * pool.length)])
   }
 
   /** Show one short line on the configured pet backend, one bubble at a time. */
@@ -1665,7 +1716,7 @@ export function apply(ctx, rawConfig) {
     const prefix = '[肥鱼实况] ' + bits.join('；') + '。'
     // The marker rule is what keeps the pet quiet: only a marked line is shown,
     // so "无" and other chatter never reach it.
-    const markerRule = '（如果值得说，把这句话以 ' + PET_MARKER + ' 开头；没什么值得说的就只回「无」，不要加 ' + PET_MARKER + '。）'
+    const markerRule = '（如果值得说，把这句话以 ' + PET_MARKER + ' 开头；没什么值得说的就只回「无」，不要加 ' + PET_MARKER + '。）' + TAG_HINT
     // Story memory rides in front: who is who, what is unresolved, what just
     // happened. Without it every wake re-derives the cast from one frame.
     const digest = await memoryDigest()
@@ -1708,8 +1759,15 @@ export function apply(ctx, rawConfig) {
     const block = [...content].reverse().find((item) => item && item.type === 'text' && typeof item.text === 'string')
     if (!block) return
     let value = block.text.trim()
+    // A trailing （吓）/（困）/… becomes an animation; unknown brackets stay as text.
+    const tagged = splitTag(value)
+    value = tagged.text
     if (petOnlyMarked()) {
-      if (!value.startsWith(PET_MARKER)) return
+      if (!value.startsWith(PET_MARKER)) {
+        // "无" means nothing worth saying — body language can still answer for it.
+        if (value === '无' || value === '无异常') maybeIdleAnim()
+        return
+      }
       value = value.slice(PET_MARKER.length).trim()
     }
     if (value === '' || value === watcher.petLastText) return
@@ -1719,6 +1777,7 @@ export function apply(ctx, rawConfig) {
     watcher.recentBanter.push(value)
     while (watcher.recentBanter.length > 5) watcher.recentBanter.shift()
     void petSay(value)
+    if (tagged.anim) void sendPetAnim(tagged.anim)
   })
 
 
@@ -2294,6 +2353,7 @@ export function apply(ctx, rawConfig) {
     watcher.lastWakeAt = 0
     watcher.petSaid = 0
     watcher.petLastText = ''
+    watcher.lastIdleAnimAt = 0
     watcher.petError = ''
     watcher.linesSinceBanter = 0
     watcher.lastBanterAt = 0
@@ -2388,7 +2448,7 @@ export function apply(ctx, rawConfig) {
         const queued = Number(inbound.total) || 0
         const imageNote = `\n附图唤醒：${wakeImageSupport() ? (wakeWithImage() ? '可用' : '已关闭') : '此 Host 不支持'}${value.wakeImages ? ` · 已发 ${value.wakeImages} 条` : ''}`
         const petNote = value.pet && value.pet.backend !== 'off'
-          ? `\n宠物：${value.pet.backend}${value.pet.said ? ` · 已说 ${value.pet.said} 句` : ''}${value.pet.error ? ` · 失败：${value.pet.error}` : ''}`
+          ? `\n宠物：${value.pet.backend}${value.pet.said ? ` · 已说 ${value.pet.said} 句` : ''}${value.values?.petAnimations === false ? ' · 动作关' : ''}${value.pet.error ? ` · 失败：${value.pet.error}` : ''}`
           : ''
         const banterNote = value.banter && value.banter.mode !== 'off'
           ? `\n吐槽：开（按台词${value.banter.count ? ` · 已说 ${value.banter.count} 次` : ''}）· 触发=${value.banter.trigger === 'events' ? '有戏才说' : '攒够就说'} · ${value.banter.customPrompt ? '自定义指令' : '默认指令'}`
@@ -2834,6 +2894,7 @@ export function apply(ctx, rawConfig) {
         petMaxChars: petMaxChars(),
         petOnlyMarked: petOnlyMarked(),
         petSpeak: petSpeak(),
+        petAnimations: petAnimations(),
         petWithFrame: petWithFrame(),
         banterMode: banterMode(),
         banterEverySec: banterEverySec(),
@@ -2902,6 +2963,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.petMaxChars === 'number') patch.petMaxChars = Math.round(numberOption(args.petMaxChars, 20, 300, 80))
       if (typeof args.petOnlyMarked === 'boolean') patch.petOnlyMarked = args.petOnlyMarked
       if (typeof args.petSpeak === 'boolean') patch.petSpeak = args.petSpeak
+      if (typeof args.petAnimations === 'boolean') patch.petAnimations = args.petAnimations
       if (typeof args.petWithFrame === 'boolean') patch.petWithFrame = args.petWithFrame
       if (args.banterMode === 'off' || args.banterMode === 'lines') patch.banterMode = args.banterMode
       if (typeof args.banterEverySec === 'number') patch.banterEverySec = Math.round(numberOption(args.banterEverySec, 30, 600, 90))

@@ -68,3 +68,9 @@ test('the material is trimmed to the limit', () => {
   assert.ok(text.includes('长'.repeat(MATERIAL_LIMIT)))
   assert.equal(text.includes('长'.repeat(MATERIAL_LIMIT + 1)), false)
 })
+
+test('extra text is appended after the marker rule', () => {
+  const text = composeBanterMessage({ windowSec: 30, material, extra: '（句尾可加 吓/困。）' })
+  assert.ok(text.endsWith('（句尾可加 吓/困。）'))
+  assert.ok(text.lastIndexOf('（把这句话以 🐟 开头。）') < text.length)
+})

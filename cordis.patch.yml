@@ -1,4 +1,4 @@
-# dsh bundle patch: inserts the game companion tools into a profile's layer stack.
+﻿# dsh bundle patch: inserts the game companion tools into a profile's layer stack.
 # Every field is volatile, so the plugin's own configuration page edits them live.
 # `captureMode` is the headline switch:
 #   screen — the whole virtual desktop (multi-monitor), no window name needed
@@ -46,6 +46,7 @@
         petMaxChars: 80
         petOnlyMarked: true
         petSpeak: true
+        petAnimations: true
         banterMode: off
         banterEverySec: 90
         banterWindowSec: 30
