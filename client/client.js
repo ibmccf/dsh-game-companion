@@ -1,0 +1,1445 @@
+/**
+ * Configuration page for the game companion plugin.
+ *
+ * Three registrations, all pointing at the same form:
+ *   - `plugins.tab`        a "肥鱼实况" tab on the sidebar Plugins page, beside
+ *                          Installed, so the page is one click from the sidebar;
+ *   - `settings.section`   a "肥鱼实况" entry in the Settings navigation;
+ *   - `plugins.row.config` the row's own configure page inside the bundle page.
+ *
+ * The first two own their Host form through `ctx.configForms.get(entryId)`; the
+ * third renders the form the Plugins page hands down. Both paths end in the same
+ * `ConfigFields` component, so the two entry points cannot drift apart.
+ *
+ * Every field is declared `volatile` by the Host plugin, so a save applies live:
+ * the Host plugin is not remounted and the next tool call reads the new value.
+ */
+window.__ModuleLoader__.load({
+  id: 'dsh-game-companion',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+    const ENTRY_ID = 'game-companion'
+    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'autoNotify', 'wakeWithImage', 'useCustomWakePrompt', 'wakePrompt', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min']
+
+    const text = {
+      primary: 'var(--dsw-alias-text-primary, #1f2328)',
+      secondary: 'var(--dsw-alias-text-secondary, #6b7280)',
+      danger: 'var(--dsw-alias-text-danger, #d92d20)',
+      success: 'var(--dsw-alias-text-success, #067647)',
+    }
+    const surface = {
+      border: '1px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.12))',
+      inputBg: 'var(--dsw-alias-bg-base, #ffffff)',
+      buttonBg: 'var(--dsw-alias-button-tool-bar-fill, rgba(0,0,0,0.04))',
+      accent: 'var(--dsw-alias-brand-primary, #2563eb)',
+      radius: '8px',
+    }
+
+    /** Escape a literal window title so it can be stored as an exact-match regex. */
+    function escapeRegExp(value) {
+      return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    }
+
+    /**
+     * One option per title / process, preferring the visible window when the same
+     * name appears more than once: a hidden helper window must not shadow the
+     * real one, otherwise the dropdown would claim the game is in the background.
+     */
+    function targetOptions(windows, key, mapValue) {
+      const best = new Map()
+      for (const window of windows) {
+        const raw = String(window && window[key] ? window[key] : '')
+        if (raw === '') continue
+        const visible = !(window && window.visible === false)
+        const existing = best.get(raw)
+        if (existing === undefined || (!existing.visible && visible)) {
+          best.set(raw, { raw, visible, title: String((window && window.title) || '') })
+        }
+      }
+      return [...best.values()].map(entry => ({
+        value: mapValue(entry.raw),
+        label: (entry.visible ? '' : '（后台）') + entry.raw,
+        title: entry.title,
+      }))
+    }
+
+    /** Dropdown options for the open windows' titles, as exact-match regexes. */
+    function titleOptions(windows) {
+      return targetOptions(windows, 'title', escapeRegExp)
+    }
+
+    /**
+     * Dropdown options for process names. A process name is an exe name, not a
+     * product name — Edge is `msedge`, not "Microsoft Edge" — so the label also
+     * carries a window-title fragment to make the entry recognizable.
+     */
+    function processOptions(windows) {
+      return targetOptions(windows, 'process', (value) => value).map((option) => {
+        const title = String(option.title || '').trim()
+        if (title === '') return option
+        const short = title.length > 24 ? title.slice(0, 24) + '…' : title
+        return { ...option, label: option.label + '（' + short + '）' }
+      })
+    }
+
+    /** A dropdown of live targets plus a free-text override for regex/patterns. */
+    function TargetPicker(props) {
+      const options = props.options.length === 0
+        ? [{ value: '', label: props.emptyLabel || '（没有检测到窗口）' }]
+        : [{ value: '', label: '（不限制）' }, ...props.options]
+      const known = props.value === '' || props.options.some(option => option.value === props.value)
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', maxWidth: '460px' } },
+        h('select', {
+          value: known ? props.value : '',
+          disabled: props.disabled,
+          onChange: (event) => props.onChange(event.target.value),
+          style: inputStyle(props.disabled),
+        }, options.map(option => h('option', { key: option.value === '' ? '__none' : option.value, value: option.value }, option.label))),
+        h('input', {
+          type: 'text',
+          value: props.value,
+          placeholder: props.placeholder,
+          disabled: props.disabled,
+          onChange: (event) => props.onChange(event.target.value),
+          style: inputStyle(props.disabled),
+        }),
+      )
+    }
+
+    /**
+     * A small circled 「?」 that reveals a tooltip on hover or keyboard focus.
+     * Kept dependency-free so the row labels stay terse and the explanation
+     * lives one hover away instead of taking a line of its own.
+     */
+    function HintBadge(props) {
+      const [open, setOpen] = React.useState(false)
+      const hint = props.hint
+      if (!hint) return null
+      return h('span', {
+        style: { position: 'relative', display: 'inline-flex', alignItems: 'center' },
+        onMouseEnter: () => setOpen(true),
+        onMouseLeave: () => setOpen(false),
+      },
+        h('span', {
+          role: 'img',
+          'aria-label': '说明',
+          tabIndex: 0,
+          onFocus: () => setOpen(true),
+          onBlur: () => setOpen(false),
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            width: '15px',
+            height: '15px',
+            marginLeft: '5px',
+            borderRadius: '50%',
+            border: '1px solid var(--dsw-alias-border-l3, rgba(0,0,0,0.25))',
+            color: text.secondary,
+            fontSize: '10px',
+            lineHeight: 1,
+            fontWeight: 700,
+            cursor: 'help',
+            userSelect: 'none',
+          },
+        }, '?'),
+        open
+          ? h('span', {
+            role: 'tooltip',
+            style: {
+              position: 'absolute',
+              top: '20px',
+              left: '50%',
+              transform: 'translateX(-50%)',
+              zIndex: 40,
+              width: '260px',
+              padding: '7px 9px',
+              borderRadius: '6px',
+              background: 'var(--dsw-alias-bg-layer-3, #ffffff)',
+              border: '1px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.18))',
+              color: 'var(--dsw-alias-text-primary, #1f2328)',
+              fontSize: '12px',
+              lineHeight: '1.6',
+              fontWeight: 400,
+              textAlign: 'left',
+              whiteSpace: 'normal',
+              boxShadow: '0 4px 14px rgba(0,0,0,0.22)',
+              pointerEvents: 'none',
+            },
+          }, hint)
+          : null,
+      )
+    }
+
+    /**
+     * Live loudness meter shown under the audio-source picker. It polls the
+     * Host's loopback-only proxy of the sidecar's /level snapshot, so selecting
+     * a source gives immediate feedback on whether audio is actually captured.
+     */
+    function AudioMeter() {
+      const [state, setState] = React.useState({ status: 'loading', data: null, error: '' })
+      React.useEffect(() => {
+        let live = true
+        const poll = () => {
+          fetch('/dsh-game-companion/audio-level', { credentials: 'same-origin' })
+            .then((response) => (response.ok ? response.json() : Promise.reject(new Error('HTTP ' + response.status))))
+            .then((data) => { if (live) setState({ status: 'ready', data, error: '' }) })
+            .catch((error) => {
+              if (live) setState({ status: 'error', data: null, error: error && error.message ? error.message : String(error) })
+            })
+        }
+        poll()
+        const timer = setInterval(poll, 500)
+        return () => { live = false; clearInterval(timer) }
+      }, [])
+
+      if (state.status === 'error') {
+        return h('span', { style: { fontSize: '12px', color: text.danger } }, '电平读取失败：' + state.error)
+      }
+      if (state.status === 'loading' || !state.data) {
+        return h('span', { style: { fontSize: '12px', color: text.secondary } }, '电平读取中…')
+      }
+      const data = state.data
+      const level = data.level || null
+      const fresh = level !== null && (typeof data.ageMs !== 'number' || data.ageMs < 2000)
+      if (!data.running || !fresh) {
+        return h('span', { style: { fontSize: '12px', color: text.secondary } },
+          data.running ? '等待电平数据…' : '未在采集，保存配置后开始')
+      }
+      const db = typeof level.db === 'number' ? level.db : -99
+      const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100))
+      const color = db > -15 ? '#e5484d' : db > -30 ? '#f5a623' : '#30a46c'
+      const silent = db < -50
+      const tags = Array.isArray(level.tags) ? level.tags.join('/') : ''
+      return h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', maxWidth: '460px' } },
+        h('div', {
+          style: {
+            position: 'relative',
+            flex: 1,
+            height: '8px',
+            borderRadius: '4px',
+            background: 'var(--dsw-alias-bg-layer-2, rgba(0,0,0,0.08))',
+            overflow: 'hidden',
+          },
+        }, h('div', {
+          style: {
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: pct + '%',
+            background: color,
+            transition: 'width 120ms linear',
+          },
+        })),
+        h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap', minWidth: '132px' } },
+          (silent ? '静音 · ' : '') + db.toFixed(1) + ' dB' + (tags ? ' · ' + tags : '')),
+      )
+    }
+
+    /**
+     * The 陪玩 master switch in the left sidebar. It reads and flips the watch
+     * state over loopback-only Host routes; while it is off the Host refuses
+     * capture, OCR, audio and speech, so nothing runs behind the user's back.
+     */
+    function WatchSwitch(props) {
+      const [state, setState] = React.useState({ running: false, status: 'loading', error: '' })
+      const [busy, setBusy] = React.useState(false)
+      const wide = props && props.wide !== undefined ? Boolean(props.wide) : true
+
+      React.useEffect(() => {
+        let live = true
+        const poll = () => {
+          fetch('/dsh-game-companion/watch-state', { credentials: 'same-origin' })
+            .then((response) => (response.ok ? response.json() : Promise.reject(new Error('HTTP ' + response.status))))
+            .then((data) => { if (live) setState({ ...data, status: 'ready', error: '' }) })
+            .catch((error) => {
+              if (live) setState((prev) => ({ ...prev, status: 'error', error: error && error.message ? error.message : String(error) }))
+            })
+        }
+        poll()
+        const timer = setInterval(poll, 2000)
+        return () => { live = false; clearInterval(timer) }
+      }, [])
+
+      const toggle = () => {
+        if (busy) return
+        setBusy(true)
+        fetch('/dsh-game-companion/watch-toggle', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ enabled: !state.running }),
+        })
+          .then((response) => response.json())
+          .then((data) => setState((prev) => ({ ...prev, ...data, status: 'ready' })))
+          .catch((error) => setState((prev) => ({ ...prev, error: error && error.message ? error.message : String(error) })))
+          .finally(() => setBusy(false))
+      }
+
+      const on = state.running === true
+      return h('button', {
+        type: 'button',
+        role: 'switch',
+        'aria-checked': on,
+        'aria-label': on ? '关闭盯屏' : '开启盯屏',
+        disabled: busy,
+        title: state.error
+          ? '盯屏状态读取失败：' + state.error
+          : (on ? '盯屏已开启 · 点击关闭' : '盯屏已关闭 · 点击开启陪玩'),
+        onClick: toggle,
+        style: {
+          width: '100%',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '8px',
+          height: '30px',
+          padding: '0 10px',
+          boxSizing: 'border-box',
+          borderRadius: '6px',
+          border: 'none',
+          background: 'transparent',
+          color: text.primary,
+          fontSize: '13px',
+          cursor: busy ? 'wait' : 'pointer',
+          textAlign: 'left',
+        },
+      },
+        h('span', {
+          style: { width: '8px', height: '8px', borderRadius: '50%', flex: 'none', background: on ? '#30a46c' : 'var(--dsw-alias-text-3, #9aa0a6)' },
+        }),
+        h('span', { style: { flex: 1 } }, '盯屏'),
+        h('span', {
+          style: {
+            fontSize: '11px',
+            fontWeight: 600,
+            color: on ? '#2f9e68' : text.secondary,
+            padding: '1px 6px',
+            borderRadius: '999px',
+            background: on ? 'rgba(48,164,108,0.12)' : 'transparent',
+          },
+        }, on ? '开' : '关'),
+      )
+    }
+
+    /** One labelled row of the form; `hint` shows in the circled tooltip. */
+    function Row(props) {
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '16px' } },
+        h('label', {
+          style: { display: 'inline-flex', alignItems: 'center', fontSize: '13px', fontWeight: 600, color: text.primary },
+        }, props.label, h(HintBadge, { hint: props.hint })),
+        props.children,
+      )
+    }
+
+    /** A bordered group: the switch on the row, its details inside the box. */
+    function Card(props) {
+      return h('div', {
+        style: {
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '2px',
+          padding: '14px 16px 2px',
+          marginBottom: '16px',
+          border: surface.border,
+          borderRadius: surface.radius,
+          background: surface.inputBg,
+        },
+      }, props.children)
+    }
+
+    /** A labelled on/off switch that drives one string field ('off'/'' = disabled). */
+    function Toggle(props) {
+      return h('label', {
+        style: {
+          display: 'flex', alignItems: 'center', gap: '8px',
+          fontSize: '13px', color: text.primary,
+          cursor: props.disabled ? 'default' : 'pointer',
+        },
+      },
+        h('input', {
+          type: 'checkbox',
+          checked: props.checked === true,
+          disabled: props.disabled,
+          onChange: (event) => props.onChange(event.target.checked),
+        }),
+        props.label,
+      )
+    }
+
+    /** The shared input look. */
+    function inputStyle(disabled) {
+      return {
+        boxSizing: 'border-box',
+        width: '100%',
+        maxWidth: '460px',
+        padding: '7px 10px',
+        fontSize: '13px',
+        color: text.primary,
+        background: surface.inputBg,
+        border: surface.border,
+        borderRadius: surface.radius,
+        opacity: disabled ? 0.5 : 1,
+      }
+    }
+
+    /** The two-option control for the capture target. */
+    function ModeSwitch(props) {
+      const options = [
+        { value: 'screen', label: '全屏' },
+        { value: 'window', label: '指定窗口' },
+      ]
+      return h('div', { role: 'radiogroup', 'aria-label': '采集范围', style: { display: 'inline-flex', gap: '6px' } },
+        renderModeButtons(options, props))
+    }
+
+    /** Render the two mode buttons; split out only to keep the JSX-free tree readable. */
+    function renderModeButtons(options, props) {
+      return options.map((option) => {
+        const active = props.value === option.value
+        return h('button', {
+          key: option.value,
+          type: 'button',
+          role: 'radio',
+          'aria-checked': active,
+          disabled: props.disabled,
+          onClick: () => props.onChange(option.value),
+          style: {
+            padding: '7px 16px',
+            fontSize: '13px',
+            cursor: props.disabled ? 'not-allowed' : 'pointer',
+            color: active ? '#ffffff' : text.primary,
+            background: active ? surface.accent : surface.buttonBg,
+            border: active ? '1px solid transparent' : surface.border,
+            borderRadius: surface.radius,
+            opacity: props.disabled ? 0.5 : 1,
+          },
+        }, option.label)
+      })
+    }
+
+    /**
+     * The form itself, shared by every entry point.
+     *
+     * @param props - `snapshot` (Host config snapshot) and `mutate` (Host write queue).
+     */
+    function ConfigFields(props) {
+      const snapshot = props.snapshot
+      const revision = snapshot ? snapshot.revision : undefined
+      const values = snapshot && snapshot.status === 'ready' && snapshot.value ? snapshot.value : undefined
+
+      // Edits are kept as a sparse overlay on the accepted values. That removes
+      // any need to sync a draft through an effect: a Host revision change simply
+      // rebuilds the base, and a successful save clears the overlay.
+      const [edits, setEdits] = React.useState({})
+      const [state, setState] = React.useState({ phase: 'idle', message: '' })
+      const [targets, setTargets] = React.useState({ status: 'loading', windows: [], error: '' })
+      const [refreshTick, setRefreshTick] = React.useState(0)
+      const [audioDevices, setAudioDevices] = React.useState({ status: 'loading', loopback: [], input: [], error: '' })
+      const [audioTick, setAudioTick] = React.useState(0)
+      const base = React.useMemo(
+        () => (values === undefined ? null : buildDraft(values).values),
+        [values, revision],
+      )
+
+      // Audio inputs: the Host proxies the sidecar's device enumeration.
+      React.useEffect(() => {
+        let live = true
+        setAudioDevices((previous) => ({ ...previous, status: 'loading' }))
+        fetch('/dsh-game-companion/audio-devices', { credentials: 'same-origin' })
+          .then((response) => (response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`))))
+          .then((data) => {
+            if (!live) return
+            setAudioDevices({
+              status: 'ready',
+              loopback: Array.isArray(data.loopback) ? data.loopback : [],
+              input: Array.isArray(data.input) ? data.input : [],
+              error: typeof data.error === 'string' ? data.error : '',
+            })
+          })
+          .catch((error) => {
+            if (!live) return
+            setAudioDevices({
+              status: 'error', loopback: [], input: [],
+              error: error && error.message ? error.message : String(error),
+            })
+          })
+        return () => { live = false }
+      }, [audioTick])
+
+      // The Host serves the live window list over a loopback-only exact route;
+      // the dropdowns are useless without it, so a failure is surfaced inline.
+      React.useEffect(() => {
+        let live = true
+        setTargets((previous) => ({ ...previous, status: 'loading' }))
+        fetch('/dsh-game-companion/targets', { credentials: 'same-origin' })
+          .then((response) => (response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`))))
+          .then((data) => {
+            if (!live) return
+            setTargets({
+              status: 'ready',
+              windows: Array.isArray(data.windows) ? data.windows : [],
+              error: typeof data.error === 'string' ? data.error : '',
+            })
+          })
+          .catch((error) => {
+            if (!live) return
+            setTargets({ status: 'error', windows: [], error: error && error.message ? error.message : String(error) })
+          })
+        return () => { live = false }
+      }, [refreshTick])
+
+      if (!snapshot) return h('p', { style: { fontSize: '13px', color: text.secondary } }, '没有可用的配置表单。')
+      if (snapshot.status === 'unavailable') {
+        return h('p', { style: { fontSize: '13px', color: text.secondary } },
+          '当前 Host 没有暴露这个插件的配置命名空间，请确认插件已启用（插件 → 肥鱼实况 → 开关）。')
+      }
+      if (values === undefined || base === null) {
+        return h('p', { style: { fontSize: '13px', color: text.secondary } }, '正在读取配置…')
+      }
+
+      const current = { ...base, ...edits }
+      const titles = titleOptions(targets.windows)
+      const processes = processOptions(targets.windows)
+      const writable = snapshot.writable !== false
+      const disabled = !writable || state.phase === 'saving'
+      const mode = current.captureMode === 'window' ? 'window' : 'screen'
+      const dirty = isDirty(current, values)
+      const draft = { values: current }
+
+      const update = (key, value) => setEdits((existing) => ({ ...existing, [key]: value }))
+
+      const save = async () => {
+        const ops = diffOps(draft.values, values)
+        if (ops.length === 0) {
+          setState({ phase: 'idle', message: '没有需要保存的修改。' })
+          return
+        }
+        if (mode === 'window'
+          && String(draft.values.processName || '').trim() === ''
+          && String(draft.values.windowTitle || '').trim() === '') {
+          setState({ phase: 'error', message: '窗口模式至少需要填「窗口标题」或「进程名」其中之一。' })
+          return
+        }
+        setState({ phase: 'saving', message: '正在保存…' })
+        try {
+          const accepted = await props.mutate(ops)
+          if (accepted) {
+            setEdits({})
+            setState({ phase: 'saved', message: '已保存，立即生效。' })
+          } else {
+            setState({ phase: 'error', message: 'Host 拒绝了这次修改（配置可能被更高层覆盖，或版本冲突），请重试。' })
+          }
+        } catch (error) {
+          setState({ phase: 'error', message: `保存失败：${error && error.message ? error.message : String(error)}` })
+        }
+      }
+
+      const revert = () => {
+        setEdits({})
+        setState({ phase: 'idle', message: '' })
+      }
+
+      const statusColor = state.phase === 'error' ? text.danger : state.phase === 'saved' ? text.success : text.secondary
+
+      return h('div', { style: { maxWidth: '560px', padding: '4px 0' } },
+        h('div', {
+          style: {
+            display: 'flex', alignItems: 'center', gap: '10px',
+            marginTop: '10px', paddingBottom: '6px',
+            borderBottom: surface.border,
+          },
+        }, h('span', { style: { fontSize: '13px', fontWeight: 600, color: text.primary, letterSpacing: '0.02em' } }, '画面')),
+
+        h(Row, { label: '采集范围', hint: '全屏抓所有显示器拼成的桌面；指定窗口只抓一个窗口，其他窗口和通知不会进截图。' },
+          h(ModeSwitch, { value: mode, disabled, onChange: (value) => update('captureMode', value) })),
+
+        mode === 'window'
+          ? h(Row, { label: '窗口目标', hint: '标题和进程**任选其一**就够了；两个都填是「且」关系（更严格，但标题一变就锁不上）。标题支持正则，进程是 exe 名。' },
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+              h(TargetPicker, {
+                value: String(draft.values.windowTitle || ''),
+                options: titles,
+                disabled,
+                placeholder: '窗口标题（可选，可填正则）',
+                onChange: (value) => update('windowTitle', value),
+              }),
+              h(TargetPicker, {
+                value: String(draft.values.processName || ''),
+                options: processes,
+                disabled,
+                placeholder: '进程名（可选），例如 game.exe',
+                onChange: (value) => update('processName', value),
+              }),
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+                h('button', {
+                  type: 'button',
+                  onClick: () => setRefreshTick((tick) => tick + 1),
+                  disabled: targets.status === 'loading',
+                  style: {
+                    padding: '5px 12px',
+                    fontSize: '12px',
+                    color: text.primary,
+                    background: surface.buttonBg,
+                    border: surface.border,
+                    borderRadius: surface.radius,
+                    cursor: targets.status === 'loading' ? 'wait' : 'pointer',
+                  },
+                }, targets.status === 'loading' ? '读取中…' : '刷新窗口'),
+                h('span', { style: { fontSize: '12px', color: targets.status === 'error' ? text.danger : text.secondary } },
+                  targets.status === 'error' ? '读取失败' : `${targets.windows.length} 个窗口`),
+              ),
+            ))
+          : null,
+
+        h(Row, { label: '采样间隔（毫秒）', hint: '多久采样一次，最小 500。实际间隔还要叠加每次截图约 0.1 秒的耗时。' },
+          h('input', {
+            type: 'number',
+            min: 500,
+            max: 60000,
+            step: 100,
+            value: String(draft.values.intervalMs ?? ''),
+            disabled,
+            onChange: (event) => update('intervalMs', Number(event.target.value)),
+            style: inputStyle(disabled),
+          })),
+
+        h(Row, { label: '变化阈值（%）', hint: '画面变化的格子比例超过该值才保存一帧；调低更灵敏但存图更多，默认 3%。' },
+          h('input', {
+            type: 'number',
+            min: 0.1,
+            max: 100,
+            step: 0.1,
+            value: String(toPercent(draft.values.changeThreshold)),
+            disabled,
+            onChange: (event) => update('changeThreshold', fromPercent(Number(event.target.value))),
+            style: inputStyle(disabled),
+          })),
+
+        h(Row, { label: '自动裁黑边', hint: '游戏是 4:3、窗口更长时会上下留黑边；开启后保存的截图会裁掉纯黑边条，省一半 image token。' },
+          h('label', {
+            style: {
+              display: 'flex', alignItems: 'center', gap: '8px',
+              fontSize: '13px', color: text.primary, cursor: disabled ? 'default' : 'pointer',
+            },
+          },
+            h('input', {
+              type: 'checkbox',
+              checked: draft.values.autoCrop !== false,
+              disabled,
+              onChange: (event) => update('autoCrop', event.target.checked),
+            }),
+            '裁掉纯黑边条',
+          )),
+
+        h(Row, { label: '文字识别（OCR）', hint: '打开后才会读屏幕上的字（字幕、对话、告示）。RapidOCR 准确率高；Windows OCR 零安装、更快，但只有系统已装的语言包。' },
+          h(Toggle, {
+            label: '读取画面文字',
+            checked: (draft.values.ocrEngine || 'rapidocr') !== 'off',
+            disabled,
+            onChange: (on) => update('ocrEngine', on ? (draft.values.ocrEngine === 'windows' ? 'windows' : 'rapidocr') : 'off'),
+          })),
+
+        (draft.values.ocrEngine || 'rapidocr') !== 'off'
+          ? h(Card, null,
+            h(Row, { label: '识别引擎', hint: 'RapidOCR 走插件自带的 Python 服务，首次使用要几秒加载；Windows OCR 调系统接口，零安装。' },
+              h('select', {
+                value: (draft.values.ocrEngine || 'rapidocr') === 'windows' ? 'windows' : 'rapidocr',
+                disabled,
+                onChange: (event) => update('ocrEngine', event.target.value),
+                style: inputStyle(disabled),
+              }, [
+                { value: 'rapidocr', label: 'RapidOCR（准确率高）' },
+                { value: 'windows', label: 'Windows OCR（零安装）' },
+              ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+
+            (draft.values.ocrEngine || 'rapidocr') === 'windows'
+              ? h(Row, { label: 'OCR 语言', hint: '仅对 Windows OCR 生效；留空跟随系统，繁体中文需要先在 Windows 安装对应语言包。' },
+                h('input', {
+                  type: 'text',
+                  value: String(draft.values.ocrLanguage || ''),
+                  placeholder: '留空跟随系统，例如 zh-Hans-CN',
+                  disabled,
+                  onChange: (event) => update('ocrLanguage', event.target.value),
+                  style: inputStyle(disabled),
+                }))
+              : null,
+
+            h(Row, { label: '一次读几帧', hint: '把几个时刻竖拼成一张一起识别：越多覆盖越全，但单次更慢。默认 3，范围 1–6。' },
+              h('input', {
+                type: 'number',
+                min: 1,
+                max: 6,
+                step: 1,
+                value: String(draft.values.ocrBatchSize ?? 3),
+                disabled,
+                onChange: (event) => update('ocrBatchSize', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '对话带缓冲', hint: '攒着等拼图的底部对话带张数，防止 OCR 落后时无限堆积。默认 6，范围 2–12。' },
+              h('input', {
+                type: 'number',
+                min: 2,
+                max: 12,
+                step: 1,
+                value: String(draft.values.keepOcrBands ?? 6),
+                disabled,
+                onChange: (event) => update('keepOcrBands', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '重复静音阈值', hint: '同一行文字重复出现几次后不再上报（水印、界面标签走这条）。默认 3，范围 2–20。' },
+              h('input', {
+                type: 'number',
+                min: 2,
+                max: 20,
+                step: 1,
+                value: String(draft.values.muteAfter ?? 3),
+                disabled,
+                onChange: (event) => update('muteAfter', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })))
+          : null,
+
+        h(Row, {
+          label: '变化时主动提醒',
+          hint: '盯屏检测到画面变化时，主动在对话里发一条消息把我唤醒，让我看一眼并给你一句提示。注意：每条提醒都会触发一轮回答，会消耗 token。条数上限可在下面关掉，关掉即实时模式。',
+        },
+          h('label', {
+            style: {
+              display: 'flex', alignItems: 'center', gap: '8px',
+              fontSize: '13px', color: text.primary, cursor: disabled ? 'default' : 'pointer',
+            },
+          },
+            h('input', {
+              type: 'checkbox',
+              checked: draft.values.autoNotify === true,
+              disabled,
+              onChange: (event) => update('autoNotify', event.target.checked),
+            }),
+            '画面变化时唤醒我',
+          )),
+
+        draft.values.autoNotify === true
+          ? h(Row, {
+            label: '唤醒时附带画面',
+            hint: '把当前帧直接放进唤醒消息，我睁眼就能看，省掉一次 game_look 往返（约 1–2 秒）；关掉则退回“先看图再看”。',
+          },
+            h('label', {
+              style: {
+                display: 'flex', alignItems: 'center', gap: '8px',
+                fontSize: '13px', color: text.primary, cursor: disabled ? 'default' : 'pointer',
+              },
+            },
+              h('input', {
+                type: 'checkbox',
+                checked: draft.values.wakeWithImage !== false,
+                disabled,
+                onChange: (event) => update('wakeWithImage', event.target.checked),
+              }),
+              '唤醒消息里直接带图',
+            ))
+          : null,
+
+        draft.values.autoNotify === true
+          ? h(Row, {
+            label: '自定义唤醒提示词',
+            hint: '默认会让我先调 game_look 看画面、再用一句话说重点。打开后可以用自己的话替换这句指令，变化摘要仍附在前面。',
+          },
+            h('label', {
+              style: {
+                display: 'flex', alignItems: 'center', gap: '8px',
+                fontSize: '13px', color: text.primary, cursor: disabled ? 'default' : 'pointer',
+              },
+            },
+              h('input', {
+                type: 'checkbox',
+                checked: draft.values.useCustomWakePrompt === true,
+                disabled,
+                onChange: (event) => update('useCustomWakePrompt', event.target.checked),
+              }),
+              '使用自定义唤醒提示词',
+            ))
+          : null,
+
+        draft.values.autoNotify === true && draft.values.useCustomWakePrompt === true
+          ? h(Row, {
+            label: '唤醒提示词',
+            hint: '替代默认那句指令，最多 300 字；留空则继续用默认。默认：先看画面，有值得说的用日常口语说一句（80 字内、分两段、不以「场景：」这类标签开头），立绘/场景/线索/关系/自我介绍/幽默/情绪/音画氛围变化都算值得说。',
+          },
+            h('textarea', {
+              value: String(draft.values.wakePrompt || ''),
+              placeholder: '例如：先调用 game_look 看画面，只描述看到的线索，不要给答案，三十字以内。',
+              rows: 3,
+              disabled,
+              onChange: (event) => update('wakePrompt', event.target.value),
+              style: {
+                ...inputStyle(disabled),
+                resize: 'vertical',
+                fontFamily: 'inherit',
+                lineHeight: 1.5,
+              },
+            }))
+          : null,
+
+        draft.values.autoNotify === true
+          ? h(Row, {
+            label: '最短提醒间隔（秒）',
+            hint: '两次主动提醒之间的最小间隔，默认 45 秒。留空或填 0 表示不设间隔（每次变化都可能提醒），调大更省 token。',
+          },
+            h('input', {
+              type: 'number',
+              min: 0,
+              max: 3600,
+              step: 1,
+              // 0 renders as an empty box on purpose: clearing the field means
+              // "no minimum", not "put 45 back".
+              value: (() => {
+                const gap = Number(draft.values.notifyMinGapMs)
+                if (!Number.isFinite(gap) || gap <= 0) return ''
+                return String(Math.round(gap / 1000))
+              })(),
+              disabled,
+              onChange: (event) => update('notifyMinGapMs', Math.max(0, Math.round(Number(event.target.value) || 0)) * 1000),
+              style: inputStyle(disabled),
+            }))
+          : null,
+
+        draft.values.autoNotify === true
+          ? h(Row, {
+            label: '不限提醒条数（实时模式）',
+            hint: '关闭后每 10 分钟最多提醒「上限」条，超出就静默到下一窗口；开启则不设上限，画面一变就唤醒，适合想实时互动的场景。',
+          },
+            h('label', {
+              style: {
+                display: 'flex', alignItems: 'center', gap: '8px',
+                fontSize: '13px', color: text.primary, cursor: disabled ? 'default' : 'pointer',
+              },
+            },
+              h('input', {
+                type: 'checkbox',
+                checked: draft.values.notifyUnlimited === true,
+                disabled,
+                onChange: (event) => update('notifyUnlimited', event.target.checked),
+              }),
+              '不限条数',
+            ))
+          : null,
+
+        draft.values.autoNotify === true && draft.values.notifyUnlimited !== true
+          ? h(Row, {
+            label: '每 10 分钟提醒上限（条）',
+            hint: '0 也表示不限。默认 10 条，与关闭上限前一致。',
+          },
+            h('input', {
+              type: 'number',
+              min: 0,
+              max: 1000,
+              step: 1,
+              value: String(Math.round(Number(draft.values.notifyMaxPer10Min) || 0)),
+              disabled,
+              onChange: (event) => update('notifyMaxPer10Min', Math.round(Number(event.target.value))),
+              style: inputStyle(disabled),
+            }))
+          : null,
+
+        h('div', {
+          style: {
+            display: 'flex', alignItems: 'center', gap: '10px',
+            marginTop: '10px', paddingBottom: '6px',
+            borderBottom: surface.border,
+          },
+        }, h('span', { style: { fontSize: '13px', fontWeight: 600, color: text.primary, letterSpacing: '0.02em' } }, '音频')),
+
+        h(Row, { label: '音频输入', hint: '系统声音用 WASAPI loopback 采游戏音频；选麦克风则采你说话。换设备后点刷新。' },
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: '460px' } },
+            h('select', {
+              value: String(draft.values.audioSource || ''),
+              disabled,
+              onChange: (event) => update('audioSource', event.target.value),
+              style: inputStyle(disabled),
+            }, (() => {
+              const options = [
+                { value: '', label: '关闭' },
+                { value: 'loopback', label: '系统声音 · 默认输出' },
+                ...audioDevices.loopback.map((device) => ({ value: String(device.index), label: `系统声音 · ${device.name}` })),
+                ...audioDevices.input.map((device) => ({ value: String(device.index), label: `麦克风 · ${device.name}` })),
+              ]
+              const seen = new Set()
+              return options.filter((option) => {
+                if (seen.has(option.value)) return false
+                seen.add(option.value)
+                return true
+              }).map((option) => h('option', { key: option.value === '' ? '__off' : option.value, value: option.value }, option.label))
+            })()),
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+              h('button', {
+                type: 'button',
+                onClick: () => setAudioTick((tick) => tick + 1),
+                disabled: audioDevices.status === 'loading',
+                style: {
+                  padding: '5px 12px',
+                  fontSize: '12px',
+                  color: text.primary,
+                  background: surface.buttonBg,
+                  border: surface.border,
+                  borderRadius: surface.radius,
+                  cursor: audioDevices.status === 'loading' ? 'wait' : 'pointer',
+                },
+              }, audioDevices.status === 'loading' ? '读取中…' : '刷新设备'),
+              h('span', { style: { fontSize: '12px', color: audioDevices.status === 'error' ? text.danger : text.secondary } },
+                audioDevices.status === 'error' ? '设备读取失败' : `${audioDevices.loopback.length} 输出 / ${audioDevices.input.length} 输入`),
+            ),
+            (draft.values.audioSource || '') !== '' ? h(AudioMeter) : null,
+          )),
+
+        h(Row, { label: '语音转写（ASR）', hint: '把音频里的人声切成句子再转成文字。本地 faster-whisper 在 GPU 上约 0.6–1.4 秒/句；也可以接 OpenAI 兼容接口。' },
+          h(Toggle, {
+            label: '把语音转成文字',
+            checked: (draft.values.asrEngine || '') !== '',
+            disabled,
+            onChange: (on) => update('asrEngine', on ? (draft.values.asrEngine === 'http-api' ? 'http-api' : 'faster-whisper') : ''),
+          })),
+
+        (draft.values.asrEngine || '') !== ''
+          ? h(Card, null,
+            h(Row, { label: '转写引擎', hint: '本地引擎离线可用，首次要加载模型；远端接口适合没 GPU 的机器。' },
+              h('select', {
+                value: draft.values.asrEngine || 'faster-whisper',
+                disabled,
+                onChange: (event) => update('asrEngine', event.target.value),
+                style: inputStyle(disabled),
+              }, [
+                { value: 'faster-whisper', label: '本地 faster-whisper' },
+                { value: 'http-api', label: '远端 HTTP API' },
+              ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+
+            (draft.values.asrEngine || '') === 'faster-whisper'
+              ? h(Row, { label: '运行设备', hint: 'GPU 更快；显存不够或没装 CUDA 就用 CPU。int8 最省显存，float16 更准。' },
+                h('div', { style: { display: 'flex', gap: '8px' } },
+                  h('select', {
+                    value: draft.values.asrDevice || 'cuda',
+                    disabled,
+                    onChange: (event) => update('asrDevice', event.target.value),
+                    style: inputStyle(disabled),
+                  }, [
+                    { value: 'cuda', label: 'GPU' },
+                    { value: 'cpu', label: 'CPU' },
+                  ].map((option) => h('option', { key: option.value, value: option.value }, option.label))),
+                  h('select', {
+                    value: draft.values.asrComputeType || 'int8_float16',
+                    disabled,
+                    onChange: (event) => update('asrComputeType', event.target.value),
+                    style: inputStyle(disabled),
+                  }, [
+                    { value: 'int8_float16', label: 'int8_float16' },
+                    { value: 'int8', label: 'int8' },
+                    { value: 'float16', label: 'float16' },
+                  ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))))
+              : null,
+
+            (draft.values.asrEngine || '') === 'faster-whisper'
+              ? h(Row, { label: '模型路径', hint: '留空用插件内置的 large-v3-turbo。' },
+                h('input', {
+                  type: 'text',
+                  value: String(draft.values.asrModel || ''),
+                  placeholder: '留空用内置 turbo',
+                  disabled,
+                  onChange: (event) => update('asrModel', event.target.value),
+                  style: inputStyle(disabled),
+                }))
+              : null,
+
+            (draft.values.asrEngine || '') === 'http-api'
+              ? h(Row, { label: 'API 地址', hint: 'OpenAI 兼容的 /audio/transcriptions 服务地址。' },
+                h('input', {
+                  type: 'text',
+                  value: String(draft.values.asrApiUrl || ''),
+                  placeholder: '例如 https://api.example.com/v1',
+                  disabled,
+                  onChange: (event) => update('asrApiUrl', event.target.value),
+                  style: inputStyle(disabled),
+                }))
+              : null,
+
+            (draft.values.asrEngine || '') === 'http-api'
+              ? h(Row, { label: '密钥环境变量', hint: '这个环境变量里放 API Key，不要把密钥写进配置。' },
+                h('input', {
+                  type: 'text',
+                  value: String(draft.values.asrApiKeyEnv || ''),
+                  placeholder: '例如 OPENAI_API_KEY',
+                  disabled,
+                  onChange: (event) => update('asrApiKeyEnv', event.target.value),
+                  style: inputStyle(disabled),
+                }))
+              : null,
+
+            h(Row, { label: '语言', hint: 'zh / ja / en，留空自动检测。' },
+              h('input', {
+                type: 'text',
+                value: String(draft.values.asrLanguage || ''),
+                placeholder: 'zh / ja / en，留空自动',
+                disabled,
+                onChange: (event) => update('asrLanguage', event.target.value),
+                style: inputStyle(disabled),
+              })))
+          : null,
+
+        h('div', {
+          style: {
+            display: 'flex', alignItems: 'center', gap: '10px',
+            marginTop: '10px', paddingBottom: '6px',
+            borderBottom: surface.border,
+          },
+        }, h('span', { style: { fontSize: '13px', fontWeight: 600, color: text.primary, letterSpacing: '0.02em' } }, '记忆参数')),
+
+        h(Row, { label: '记忆参数调整', hint: '磁盘保留、事件队列和文字历史属于调参项，平时不用管；打开后才显示具体数值。' },
+          h('label', {
+            style: {
+              display: 'flex', alignItems: 'center', gap: '8px',
+              fontSize: '13px', color: text.primary, cursor: disabled ? 'default' : 'pointer',
+            },
+          },
+            h('input', {
+              type: 'checkbox',
+              checked: draft.values.showMemorySettings === true,
+              disabled,
+              onChange: (event) => update('showMemorySettings', event.target.checked),
+            }),
+            '显示记忆参数调整',
+          )),
+
+        draft.values.showMemorySettings === true
+          ? [
+          h(Row, { label: '磁盘保留帧数', hint: '磁盘上最多留几张截图，超出按时间淘汰最旧的。默认 60，范围 1–200。' },
+            h('input', {
+              type: 'number',
+              min: 1,
+              max: 200,
+              step: 1,
+              value: String(draft.values.keepFrames ?? 60),
+              disabled,
+              onChange: (event) => update('keepFrames', Number(event.target.value)),
+              style: inputStyle(disabled),
+            })),
+
+          h(Row, { label: '拼图取帧上限', hint: '内存里记住多少张帧；game_look 的 frames:N 从这里取。默认 60，范围 2–200。' },
+            h('input', {
+              type: 'number',
+              min: 2,
+              max: 200,
+              step: 1,
+              value: String(draft.values.frameHistory ?? 60),
+              disabled,
+              onChange: (event) => update('frameHistory', Number(event.target.value)),
+              style: inputStyle(disabled),
+            })),
+
+          h(Row, { label: '事件队列容量', hint: '时间线里最多留多少条事件（画面变化 + 屏幕文字 + 语音）。改完在下次打开盯屏时生效。默认 500，范围 50–5000。' },
+            h('input', {
+              type: 'number',
+              min: 50,
+              max: 5000,
+              step: 50,
+              value: String(draft.values.eventCapacity ?? 500),
+              disabled,
+              onChange: (event) => update('eventCapacity', Number(event.target.value)),
+              style: inputStyle(disabled),
+            })),
+
+          h(Row, { label: '文字事件条数', hint: '屏幕文字历史保留多少条，game_look / game_events 会用到。默认 200，范围 20–2000。' },
+            h('input', {
+              type: 'number',
+              min: 20,
+              max: 2000,
+              step: 10,
+              value: String(draft.values.keepTextEvents ?? 200),
+              disabled,
+              onChange: (event) => update('keepTextEvents', Number(event.target.value)),
+              style: inputStyle(disabled),
+            })),
+          ]
+          : null,
+
+        h('div', {
+          style: {
+            display: 'flex', alignItems: 'center', gap: '10px',
+            marginTop: '10px', paddingBottom: '6px',
+            borderBottom: surface.border,
+          },
+        }, h('span', { style: { fontSize: '13px', fontWeight: 600, color: text.primary, letterSpacing: '0.02em' } }, '宠物')),
+
+        h(Row, { label: '显示在哪', hint: '把陪看的一句话交给外部窗口显示：dsh-pet 是现成的桌面宠物；Webhook 留给自建 Live2D，按 JSON 收。' },
+          h('select', {
+            value: draft.values.petBackend || 'off',
+            disabled,
+            onChange: (event) => update('petBackend', event.target.value),
+            style: inputStyle(disabled),
+          }, [
+            { value: 'off', label: '关闭' },
+            { value: 'dsh-pet', label: 'dsh-pet 桌宠' },
+            { value: 'webhook', label: 'Webhook（自建）' },
+          ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+
+        (draft.values.petBackend || 'off') !== 'off'
+          ? h(Card, null,
+            h(Row, { label: '宠物名称', hint: 'dsh-pet 里的宠物 id，默认 main；webhook 后端忽略此项。' },
+              h('input', {
+                type: 'text',
+                value: String(draft.values.petName || 'main'),
+                placeholder: 'main',
+                disabled,
+                onChange: (event) => update('petName', event.target.value),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '显示时长（毫秒）', hint: '这句话在宠物头顶停留多久，默认 8000。' },
+              h('input', {
+                type: 'number',
+                min: 1000,
+                max: 60000,
+                step: 500,
+                value: String(draft.values.petDurationMs ?? 8000),
+                disabled,
+                onChange: (event) => update('petDurationMs', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '气泡字数上限', hint: '一句话最多显示多少字，超出按句子断点裁掉，默认 80。' },
+              h('input', {
+                type: 'number',
+                min: 20,
+                max: 300,
+                step: 10,
+                value: String(draft.values.petMaxChars ?? 80),
+                disabled,
+                onChange: (event) => update('petMaxChars', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '只发有料的', hint: '打开后，只有模型以 🐟 开头标记的回复才会进气泡；「无」和普通闲聊都不发。' },
+              h(Toggle, {
+                label: '只播报值得说的',
+                checked: draft.values.petOnlyMarked !== false,
+                disabled,
+                onChange: (on) => update('petOnlyMarked', on),
+              })),
+
+            h(Row, { label: '念出来', hint: '让 dsh-pet 用它的 TTS 把这句话读出来（走它的语音通道，会占用一点音色合成时间）。' },
+              h(Toggle, {
+                label: '用宠物的声音读出来',
+                checked: draft.values.petSpeak !== false,
+                disabled,
+                onChange: (on) => update('petSpeak', on),
+              })),
+
+            h(Row, { label: '吐槽模式', hint: '按台词主动吐槽：每攒够几句新台词就让我说一句，不受“只发有料的”限制。关闭则只在值得说时开口。' },
+              h('select', {
+                value: draft.values.banterMode === 'lines' ? 'lines' : 'off',
+                disabled,
+                onChange: (event) => update('banterMode', event.target.value),
+                style: inputStyle(disabled),
+              }, [
+                { value: 'off', label: '关闭' },
+                { value: 'lines', label: '按台词吐槽' },
+              ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+
+            draft.values.banterMode === 'lines'
+              ? h(Card, null,
+                h(Row, { label: '吐槽间隔（秒）', hint: '两次吐槽之间至少隔多久，默认 90 秒；太小会刷屏也很费 token。' },
+                  h('input', {
+                    type: 'number',
+                    min: 30,
+                    max: 600,
+                    step: 10,
+                    value: String(draft.values.banterEverySec ?? 90),
+                    disabled,
+                    onChange: (event) => update('banterEverySec', Number(event.target.value)),
+                    style: inputStyle(disabled),
+                  })),
+
+                h(Row, { label: '取词窗口（秒）', hint: '吐槽时回看最近多少秒的台词做素材，默认 30 秒。' },
+                  h('input', {
+                    type: 'number',
+                    min: 10,
+                    max: 120,
+                    step: 5,
+                    value: String(draft.values.banterWindowSec ?? 30),
+                    disabled,
+                    onChange: (event) => update('banterWindowSec', Number(event.target.value)),
+                    style: inputStyle(disabled),
+                  })))
+              : null,
+
+            h(Row, { label: '附带画面', hint: '默认关：你本来就看着那一帧，气泡再贴一张只是重复。想让它带图时再打开。' },
+              h(Toggle, {
+                label: '气泡里带上当前画面',
+                checked: draft.values.petWithFrame === true,
+                disabled,
+                onChange: (on) => update('petWithFrame', on),
+              })),
+
+            h(Row, { label: '后端地址', hint: '留空自动用本机 http://127.0.0.1:<当前端口>（dsh-pet 就挂在这里）；webhook 后端必须填。' },
+              h('input', {
+                type: 'text',
+                value: String(draft.values.petEndpoint || ''),
+                placeholder: '留空自动；webhook 填例如 http://127.0.0.1:9000/say',
+                disabled,
+                onChange: (event) => update('petEndpoint', event.target.value),
+                style: inputStyle(disabled),
+              })))
+          : null,
+
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+          h('button', {
+            type: 'button',
+            onClick: save,
+            disabled: disabled || !dirty,
+            style: {
+              padding: '7px 18px',
+              fontSize: '13px',
+              fontWeight: 600,
+              color: '#ffffff',
+              background: surface.accent,
+              border: '1px solid transparent',
+              borderRadius: surface.radius,
+              cursor: disabled || !dirty ? 'not-allowed' : 'pointer',
+              opacity: disabled || !dirty ? 0.5 : 1,
+            },
+          }, state.phase === 'saving' ? '保存中…' : '保存'),
+          h('button', {
+            type: 'button',
+            onClick: revert,
+            disabled: disabled || !dirty,
+            style: {
+              padding: '7px 14px',
+              fontSize: '13px',
+              color: text.primary,
+              background: surface.buttonBg,
+              border: surface.border,
+              borderRadius: surface.radius,
+              cursor: disabled || !dirty ? 'not-allowed' : 'pointer',
+              opacity: disabled || !dirty ? 0.5 : 1,
+            },
+          }, '还原'),
+          state.message ? h('span', { role: 'status', style: { fontSize: '12px', color: statusColor } }, state.message) : null,
+        ),
+
+        !writable
+          ? h('p', { style: { fontSize: '12px', color: text.secondary, marginTop: '10px' } },
+            '当前 profile 只读，配置无法在这里保存。')
+          : null,
+      )
+    }
+
+    /** Subscribe to a Host form without requiring a particular React version. */
+    function useFormSnapshot(form) {
+      // The subscribe/getSnapshot pair must stay referentially stable across
+      // renders, so build it once per form instead of binding inline.
+      const api = React.useMemo
+        ? React.useMemo(() => ({
+          subscribe: (listener) => form.subscribe(listener),
+          getSnapshot: () => form.getSnapshot(),
+        }), [form])
+        : {
+          subscribe: (listener) => form.subscribe(listener),
+          getSnapshot: () => form.getSnapshot(),
+        }
+      const useSync = React.useSyncExternalStore
+      const [fallback, setFallback] = React.useState(() => api.getSnapshot())
+      React.useEffect(() => {
+        if (typeof useSync === 'function') return undefined
+        return api.subscribe(() => setFallback(api.getSnapshot()))
+      }, [api])
+      if (typeof useSync === 'function') return useSync(api.subscribe, api.getSnapshot)
+      return fallback
+    }
+
+    /** A page that owns its Host form (Plugins tab and Settings section). */
+    function OwnedFormPage(props) {
+      const form = props.form
+      const snapshot = useFormSnapshot(form)
+      return h('div', { style: { padding: '16px 20px' } },
+        h('h2', { style: { margin: '0 0 6px', fontSize: '16px', fontWeight: 700, color: text.primary } }, '肥鱼实况'),
+        h('p', { style: { margin: '0 0 18px', fontSize: '12px', lineHeight: '1.6', color: text.secondary } },
+          '控制模型“看什么、多敏感”。改动保存后立即生效；工具调用时会读取当前值。'),
+        h(ConfigFields, {
+          snapshot,
+          mutate: (ops) => form.mutate(ops),
+        }),
+      )
+    }
+
+    /** The row page inside the bundle page, which hands its form down. */
+    function RowConfigPage(props) {
+      const form = props && props.form
+      if (!form) {
+        return h('p', { style: { fontSize: '13px', color: text.secondary } }, '这个入口没有提供配置表单。')
+      }
+      return h(ConfigFields, { snapshot: form.state, mutate: (ops) => form.mutate(ops) })
+    }
+
+    /** Build the editable draft from accepted Host values. */
+    function buildDraft(values) {
+      const next = {}
+      for (const key of FIELDS) next[key] = values[key]
+      if (next.captureMode !== 'window') next.captureMode = 'screen'
+      if (next.autoCrop === undefined) next.autoCrop = true
+      if (next.ocrEngine !== 'windows' && next.ocrEngine !== 'off') next.ocrEngine = 'rapidocr'
+      if (next.ocrLanguage === undefined) next.ocrLanguage = ''
+      if (next.audioSource === undefined) next.audioSource = ''
+      if (next.asrEngine !== 'faster-whisper' && next.asrEngine !== 'http-api') next.asrEngine = ''
+      if (next.asrModel === undefined) next.asrModel = ''
+      if (next.asrDevice !== 'cpu') next.asrDevice = 'cuda'
+      if (next.asrComputeType === undefined) next.asrComputeType = 'int8_float16'
+      if (next.asrLanguage === undefined) next.asrLanguage = 'zh'
+      if (next.asrApiUrl === undefined) next.asrApiUrl = ''
+      if (next.autoNotify === undefined) next.autoNotify = false
+      if (next.notifyMinGapMs === undefined) next.notifyMinGapMs = 45000
+      if (next.notifyUnlimited === undefined) next.notifyUnlimited = false
+      if (!Number.isFinite(next.notifyMaxPer10Min)) next.notifyMaxPer10Min = 10
+      if (!Number.isFinite(next.keepFrames)) next.keepFrames = 60
+      if (!Number.isFinite(next.frameHistory)) next.frameHistory = 60
+      if (!Number.isFinite(next.eventCapacity)) next.eventCapacity = 500
+      if (!Number.isFinite(next.keepTextEvents)) next.keepTextEvents = 200
+      if (!Number.isFinite(next.keepOcrBands)) next.keepOcrBands = 6
+      if (!Number.isFinite(next.ocrBatchSize)) next.ocrBatchSize = 3
+      if (!Number.isFinite(next.muteAfter)) next.muteAfter = 3
+      if (next.showMemorySettings === undefined) next.showMemorySettings = false
+      if (next.wakeWithImage === undefined) next.wakeWithImage = true
+      if (next.useCustomWakePrompt === undefined) next.useCustomWakePrompt = false
+      if (next.wakePrompt === undefined) next.wakePrompt = ''
+      if (next.petBackend === undefined) next.petBackend = 'off'
+      if (next.petName === undefined) next.petName = 'main'
+      if (!Number.isFinite(next.petDurationMs)) next.petDurationMs = 8000
+      if (!Number.isFinite(next.petMaxChars)) next.petMaxChars = 80
+      if (next.petOnlyMarked === undefined) next.petOnlyMarked = true
+      if (next.petSpeak === undefined) next.petSpeak = true
+      if (next.petWithFrame === undefined) next.petWithFrame = false
+      if (next.petEndpoint === undefined) next.petEndpoint = ''
+      if (next.banterMode === undefined) next.banterMode = 'off'
+      if (!Number.isFinite(next.banterEverySec)) next.banterEverySec = 90
+      if (!Number.isFinite(next.banterWindowSec)) next.banterWindowSec = 30
+      return { values: next, dirty: false }
+    }
+
+    /** Compare the draft against accepted values on the fields this page edits. */
+    function isDirty(draft, values) {
+      return FIELDS.some((key) => normalize(draft[key]) !== normalize(values[key]))
+    }
+
+    /** One field's comparable form. */
+    function normalize(value) {
+      if (value === undefined || value === null) return ''
+      return String(value)
+    }
+
+    /** The `set` operations that move accepted values to the draft. */
+    function diffOps(draft, values) {
+      const ops = []
+      for (const key of FIELDS) {
+        if (normalize(draft[key]) === normalize(values[key])) continue
+        let value = draft[key]
+        if (key === 'intervalMs') value = clamp(Number(value), 500, 60000, 1500)
+        if (key === 'changeThreshold') value = clamp(fromPercent(Number(value)), 0.001, 1, 0.03)
+        if (key === 'captureMode') value = value === 'window' ? 'window' : 'screen'
+        if (key === 'windowTitle' || key === 'processName') value = String(value ?? '')
+        if (key === 'autoCrop') value = value !== false
+        if (key === 'ocrEngine') value = ['windows', 'off'].includes(value) ? value : 'rapidocr'
+        if (key === 'ocrLanguage') value = String(value ?? '')
+        if (key === 'audioSource') value = String(value ?? '')
+        if (key === 'asrEngine') value = value === 'faster-whisper' || value === 'http-api' ? value : ''
+        if (key === 'asrModel' || key === 'asrLanguage' || key === 'asrApiUrl') value = String(value ?? '')
+        if (key === 'asrDevice') value = value === 'cpu' ? 'cpu' : 'cuda'
+        if (key === 'asrComputeType') value = String(value ?? 'int8_float16')
+        if (key === 'autoNotify') value = value === true
+        if (key === 'keepFrames') value = clamp(Number(value), 1, 200, 60)
+        if (key === 'frameHistory') value = clamp(Number(value), 2, 200, 60)
+        if (key === 'eventCapacity') value = clamp(Number(value), 50, 5000, 500)
+        if (key === 'keepTextEvents') value = clamp(Number(value), 20, 2000, 200)
+        if (key === 'keepOcrBands') value = clamp(Number(value), 2, 12, 6)
+        if (key === 'ocrBatchSize') value = clamp(Number(value), 1, 6, 3)
+        if (key === 'muteAfter') value = clamp(Number(value), 2, 20, 3)
+        if (key === 'showMemorySettings') value = value === true
+        if (key === 'wakeWithImage') value = value !== false
+        if (key === 'useCustomWakePrompt') value = value === true
+        if (key === 'wakePrompt') value = String(value ?? '').slice(0, 300)
+        if (key === 'petBackend') value = ['dsh-pet', 'webhook'].includes(value) ? value : 'off'
+        if (key === 'petName') value = String(value ?? '').trim() || 'main'
+        if (key === 'petDurationMs') value = clamp(Number(value), 1000, 60000, 8000)
+        if (key === 'petMaxChars') value = clamp(Number(value), 20, 300, 80)
+        if (key === 'petOnlyMarked') value = value !== false
+        if (key === 'petSpeak') value = value !== false
+        if (key === 'petWithFrame') value = value === true
+        if (key === 'petEndpoint') value = String(value ?? '').trim()
+        if (key === 'banterMode') value = value === 'lines' ? 'lines' : 'off'
+        if (key === 'banterEverySec') value = clamp(Number(value), 30, 600, 90)
+        if (key === 'banterWindowSec') value = clamp(Number(value), 10, 120, 30)
+        if (key === 'notifyMinGapMs') value = Math.max(0, Math.min(3600000, Number(value) || 0))
+        if (key === 'notifyUnlimited') value = value === true
+        if (key === 'notifyMaxPer10Min') value = Math.max(0, Math.min(1000, Number(value) || 0))
+        ops.push({ op: 'set', path: [key], value })
+      }
+      return ops
+    }
+
+    function clamp(value, min, max, fallback) {
+      if (!Number.isFinite(value)) return fallback
+      return Math.min(max, Math.max(min, value))
+    }
+
+    function toPercent(raw) {
+      const value = typeof raw === 'number' ? raw : Number(raw)
+      if (!Number.isFinite(value)) return '3'
+      return String(Math.round(value * 1000) / 10)
+    }
+
+    function fromPercent(percent) {
+      const value = Number(percent)
+      if (!Number.isFinite(value)) return 0.03
+      return Math.min(1, Math.max(0.001, value / 100))
+    }
+
+    return {
+      inject: ['slots', 'configForms'],
+      apply(ctx) {
+        // One form for this plugin entry, shared by every surface below.
+        const form = ctx.configForms.get(ENTRY_ID)
+
+        ctx.slots.inject('plugins.tab', () => ctx.slots.register({
+          name: 'plugins.tab',
+          id: 'game-companion',
+          order: 70,
+          label: () => '肥鱼实况',
+        }, () => h(OwnedFormPage, { form })))
+
+        ctx.slots.inject('settings.section', () => ctx.slots.register({
+          name: 'settings.section',
+          id: 'game-companion',
+          order: 150,
+          label: () => '肥鱼实况',
+        }, () => h(OwnedFormPage, { form })))
+
+        ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
+          name: 'plugins.row.config',
+          key: 'dsh-game-companion#game-companion',
+        }, RowConfigPage))
+
+        // 陪玩主入口：侧边栏底部的「盯屏」开关。Slot wiring is guarded: a
+        // composition without this seat must not take the whole plugin down.
+        try {
+          ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
+            name: 'sidebar.footer.action',
+            id: 'game-companion-watch',
+            order: 20,
+          }, () => h(WatchSwitch, { wide: true })))
+        } catch (error) {
+          console.warn('[game-companion] sidebar switch unavailable:', error)
+        }
+
+      },
+    }
+  },
+})

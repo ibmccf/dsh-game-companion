@@ -1,0 +1,64 @@
+{
+  "name": "dsh-game-companion",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "Let a model watch a story-driven puzzle game with you: fast native capture of a window or the desktop, on-demand frames, and a scene-change log.",
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-bundle",
+    "game-companion",
+    "screen-capture",
+    "ocr",
+    "asr"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ibmccf/dsh-game-companion.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ibmccf/dsh-game-companion/issues"
+  },
+  "homepage": "https://github.com/ibmccf/dsh-game-companion#readme",
+  "icon": "icon.svg",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client/client.js",
+    "./lib/capture.js": "./lib/capture.js",
+    "./lib/native-capture.js": "./lib/native-capture.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client",
+    "lib",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "dependencies": {
+    "koffi": "^3.3.8"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
+    }
+  }
+}

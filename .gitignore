@@ -1,0 +1,38 @@
+# Runtime payloads — never committed.
+# These are provisioned per machine (Python venvs + model weights, gigabytes):
+#   ocr/venv   RapidOCR sidecar (~360 MB)
+#   ocr/venv2  auxiliary OCR venv
+#   asr/venv   faster-whisper + CUDA DLLs (~2.3 GB)
+#   asr/models faster-whisper-large-v3-turbo weights (~1.5 GB)
+ocr/
+asr/
+
+# Sidecar logs
+*.log
+audio/*.err.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Node
+node_modules/
+npm-debug.log*
+
+# Capture output
+frames/
+out/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+
+# Local config / secrets
+.env
+.env.*
+*.local.json

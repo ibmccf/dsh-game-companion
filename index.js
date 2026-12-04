@@ -1,0 +1,2882 @@
+/**
+ * Game companion: gives a model eyes on a game while the user plays a
+ * story-driven puzzle game, plus a cheap scene-change log.
+ *
+ * Two capture modes, both configurable from the plugin's own page:
+ *   - `screen`  the whole virtual desktop (all monitors), no window name needed;
+ *   - `window`  one window, matched by title regex and/or process name.
+ *
+ * Two tools:
+ *   - `game_look`   captures one frame now and returns its path; the model then
+ *                   reads it with the ordinary `read_image` tool.
+ *   - `game_watch`  reports the background sampler that only grabs a coarse
+ *                   colour grid per tick. A PNG is written only when the picture
+ *                   actually moves, so idle scenes cost nothing.
+ *
+ * The 盯屏 switch in the sidebar is the single entry point for every capture
+ * feature: only the player turns it on or off, no tool can start it, and while
+ * it is off nothing samples the screen, transcribes audio, or wakes the model.
+ *
+ * The plugin never sends input to the game and never speaks on its own: it hands
+ * the model eyes and a memory of motion, and the conversation stays user-led.
+ *
+ * Two constraints shape this file:
+ *   - A profile bundle is linked from the caller's workspace, so Node resolves
+ *     bare imports from the workspace upward and cannot see `@deepseek-ai/*`
+ *     inside the Desktop `app.asar`. Tool definitions are therefore plain objects
+ *     with raw JSON Schema, and the one Host schema package this file needs
+ *     (schemastery, for a configuration form) is imported by absolute file URL
+ *     from the running installation. Without it the tools still work; the form
+ *     is simply not declared.
+ *   - The Host aborts on an uncaught exception, so every timer callback catches.
+ *
+ * @module dsh-game-companion
+ */
+
+import { randomUUID } from 'node:crypto'
+import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { CaptureAgent } from './lib/agent-client.js'
+import { createEventQueue } from './lib/event-queue.js'
+import { createPetBackend } from './lib/pet-backend.js'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import {
+  GRID_COLS,
+  GRID_ROWS,
+  captureFrame,
+  changedRatio,
+  defaultFrameDir,
+  listWindows,
+  pruneFrames,
+  resolveFrameDir,
+} from './lib/capture.js'
+
+export const name = 'game-companion'
+export const inject = ['tools', 'systemPrompt']
+
+/** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
+export const BUILD = 23
+
+/** Where the schema library was finally resolved from, surfaced by `game_config`. */
+let schemaSource = 'unresolved'
+
+/**
+ * Load the Harness's own schemastery so the plugin can declare a `Config` schema
+ * the settings form understands.
+ *
+ * Bundled packages live inside the Desktop `app.asar`, which a workspace-linked
+ * bundle cannot reach through a bare specifier. `DSH_INSTALL_DIR` is only set for
+ * shell calls, not for the Host process itself, so the candidate list also walks
+ * the running executable's `resources` directory; a plain `dsh web` install
+ * resolves the bare specifier instead. Failure is survivable: the tools keep
+ * working, only the settings form cannot be exposed for this entry.
+ * @returns {Promise<object|undefined>} the schema library, when resolvable
+ */
+async function loadSchemastery() {
+  const candidates = []
+  const toUrl = (path) => pathToFileURL(path).href
+  const installDir = process.env.DSH_INSTALL_DIR
+  if (installDir) {
+    candidates.push({ source: 'DSH_INSTALL_DIR', specifier: toUrl(join(dirname(installDir), 'schemastery', 'lib', 'index.mjs')) })
+  }
+  const execDir = dirname(process.execPath || '')
+  for (const resources of [join(execDir, 'resources', 'app.asar'), join(execDir, 'resources', 'app')]) {
+    for (const root of [join(resources, 'dsh', 'node_modules'), join(resources, 'node_modules')]) {
+      candidates.push({
+        source: root,
+        specifier: toUrl(join(root, '@deepseek-ai', 'schemastery', 'lib', 'index.mjs')),
+      })
+    }
+  }
+  candidates.push({ source: 'bare specifier', specifier: '@deepseek-ai/schemastery' })
+  for (const candidate of candidates) {
+    try {
+      const module = await import(candidate.specifier)
+      const schema = module.default ?? module
+      if (typeof schema === 'function' && typeof schema.object === 'function') {
+        schemaSource = candidate.source
+        return schema
+      }
+    } catch {
+      // Try the next location.
+    }
+  }
+  return undefined
+}
+
+const z = await loadSchemastery()
+
+/**
+ * Deployment knobs. Every field is `volatile`, so the settings form edits them
+ * live: the plugin is not remounted and the next tool call reads the new value.
+ * Absent schemastery this export is undefined and the loader keeps the values
+ * opaque, which is why every read below tolerates a plain value.
+ */
+export const Config = z === undefined
+  ? undefined
+  : z.object({
+    captureMode: z.string().default('screen').volatile(),
+    windowTitle: z.string().default('').volatile(),
+    processName: z.string().default('').volatile(),
+    interpreterHint: z.string().default('').volatile(),
+    maxWidth: z.number().default(1280).volatile(),
+    keepFrames: z.number().default(60).volatile(),
+    frameHistory: z.number().default(60).volatile(),
+    eventCapacity: z.number().default(500).volatile(),
+    keepTextEvents: z.number().default(200).volatile(),
+    keepOcrBands: z.number().default(6).volatile(),
+    ocrBatchSize: z.number().default(3).volatile(),
+    muteAfter: z.number().default(3).volatile(),
+    /** UI gate: the 记忆参数 group stays collapsed until this is on. */
+    showMemorySettings: z.boolean().default(false).volatile(),
+    intervalMs: z.number().default(1500).volatile(),
+    fps: z.number().default(8).volatile(),
+    autoCrop: z.boolean().default(true).volatile(),
+    ocrEngine: z.string().default('rapidocr').volatile(),
+    ocrLanguage: z.string().default('').volatile(),
+    ocrServicePort: z.number().default(8765).volatile(),
+    audioSource: z.string().default('').volatile(),
+    audioServicePort: z.number().default(8766).volatile(),
+    asrEngine: z.string().default('').volatile(),
+    asrModel: z.string().default('').volatile(),
+    asrDevice: z.string().default('cuda').volatile(),
+    asrComputeType: z.string().default('int8_float16').volatile(),
+    asrLanguage: z.string().default('zh').volatile(),
+    asrApiUrl: z.string().default('').volatile(),
+    asrApiKeyEnv: z.string().default('').volatile(),
+    asrVadThreshold: z.number().default(-42).volatile(),
+    autoNotify: z.boolean().default(false).volatile(),
+    wakeWithImage: z.boolean().default(true).volatile(),
+    /** Where the companion's one-liners are shown: off | dsh-pet | webhook. */
+    petBackend: z.string().default('off').volatile(),
+    petEndpoint: z.string().default('').volatile(),
+    petName: z.string().default('main').volatile(),
+    petDurationMs: z.number().default(8000).volatile(),
+    petMaxChars: z.number().default(80).volatile(),
+    petOnlyMarked: z.boolean().default(true).volatile(),
+    petSpeak: z.boolean().default(true).volatile(),
+    petWithFrame: z.boolean().default(false).volatile(),
+    /** Banter mode: off, or 'lines' to react to the dialogue itself. */
+    banterMode: z.string().default('off').volatile(),
+    banterEverySec: z.number().default(90).volatile(),
+    banterWindowSec: z.number().default(30).volatile(),
+    useCustomWakePrompt: z.boolean().default(false).volatile(),
+    wakePrompt: z.string().default('').volatile(),
+    notifyMinGapMs: z.number().default(45000).volatile(),
+    notifyUnlimited: z.boolean().default(false).volatile(),
+    notifyMaxPer10Min: z.number().default(10).volatile(),
+    changeThreshold: z.number().default(0.03).volatile(),
+    minGapMs: z.number().default(3000).volatile(),
+    outDir: z.string().default('').volatile(),
+  })
+
+const LOOK_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    mode: {
+      type: 'string',
+      enum: ['screen', 'window'],
+      description: 'Capture the whole desktop or one window, overriding the configured mode.',
+    },
+    windowTitle: {
+      type: 'string',
+      description: 'Window-title regex for window mode, overriding the configured one.',
+    },
+    processName: {
+      type: 'string',
+      description: 'Process name for window mode, such as `Game.exe` or `*Rusty*`; overrides the configured one.',
+    },
+    region: {
+      type: 'string',
+      description: "Optional 'x,y,w,h' pixel crop; overrides every other target when set.",
+    },
+    maxWidth: {
+      type: 'integer',
+      description: 'Longest edge of the saved PNG. Smaller is cheaper; 1280 keeps UI text legible.',
+    },
+    hd: {
+      type: 'boolean',
+      description: 'Return the full configured width (default 1280) instead of the 640-wide preview. Use it to read small text, signs or messages.',
+    },
+    frames: {
+      type: 'integer',
+      description: 'Instead of one frame, return a grid of the last N saved frames (2–9), oldest to newest — "what happened in the last few moments" in one picture.',
+    },
+  },
+}
+
+const LOOK_OUTPUT = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    path: { type: 'string' },
+    window: { type: 'string' },
+    width: { type: 'integer' },
+    height: { type: 'integer' },
+    bytes: { type: 'integer' },
+    text: { type: 'string' },
+    sheetFrames: { type: 'integer' },
+    recent: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        seconds: { type: 'number' },
+        ocr: { type: 'array', items: { type: 'object', additionalProperties: true } },
+        speech: { type: 'array', items: { type: 'object', additionalProperties: true } },
+        motionCount: { type: 'integer' },
+      },
+    },
+  },
+  required: ['path', 'window', 'width', 'height', 'bytes'],
+}
+
+const WATCH_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    action: {
+      type: 'string',
+      enum: ['status'],
+      description: 'Only `status` is available: report the sampler state without changing it. Turning 盯屏 on or off is the player\'s own switch in the sidebar.',
+    },
+  },
+  required: ['action'],
+}
+
+const WATCH_OUTPUT = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    running: { type: 'boolean' },
+    mode: { type: 'string' },
+    samples: { type: 'integer' },
+    changes: { type: 'integer' },
+    latestPath: { type: 'string' },
+    newestFrameAgeSeconds: { type: 'integer' },
+    lastChangeAgeSeconds: { type: 'integer' },
+    lastTickAgeSeconds: { type: 'integer' },
+    build: { type: 'integer' },
+    engine: { type: 'string' },
+    fps: { type: 'number' },
+    textEvents: { type: 'integer' },
+    notifies: { type: 'integer' },
+    skipped: { type: 'integer' },
+    wakeImages: { type: 'integer' },
+    pet: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        backend: { type: 'string' },
+        said: { type: 'integer' },
+        error: { type: 'string' },
+      },
+      required: ['backend', 'said'],
+    },
+    banter: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        mode: { type: 'string' },
+        count: { type: 'integer' },
+      },
+      required: ['mode', 'count'],
+    },
+    inbound: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        status: { type: 'string' },
+        nextTurn: { type: 'integer' },
+        nextStep: { type: 'integer' },
+        plugin: { type: 'integer' },
+        total: { type: 'integer' },
+      },
+      required: ['nextTurn', 'nextStep', 'plugin', 'total'],
+    },
+    recentText: { type: 'string' },
+    audioTags: { type: 'string' },
+    error: { type: 'string' },
+  },
+  required: ['running', 'mode', 'samples', 'changes', 'latestPath'],
+}
+
+const AUDIO_OUTPUT = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    running: { type: 'boolean' },
+    source: { type: 'string' },
+    device: { type: 'string' },
+    events: { type: 'array', items: { type: 'object', additionalProperties: true } },
+    error: { type: 'string' },
+  },
+  required: ['running', 'source', 'events'],
+}
+
+const SPEECH_OUTPUT = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    running: { type: 'boolean' },
+    loading: { type: 'boolean' },
+    engine: { type: 'string' },
+    events: { type: 'array', items: { type: 'object', additionalProperties: true } },
+    error: { type: 'string' },
+  },
+  required: ['running', 'engine', 'events'],
+}
+
+const CONFIG_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    action: {
+      type: 'string',
+      enum: ['status', 'set'],
+      description: 'status reports whether the Host serves this plugin\'s settings namespace and the current values; set persists the fields given below.',
+    },
+    captureMode: { type: 'string', enum: ['screen', 'window'], description: 'Capture target to save.' },
+    windowTitle: { type: 'string', description: 'Window-title regex to save (window mode).' },
+    processName: { type: 'string', description: 'Process name to save (window mode).' },
+    intervalMs: { type: 'number', description: 'Sampler interval in milliseconds (500–60000).' },
+    changeThreshold: { type: 'number', description: 'Share of cells that must change before a frame is saved (0.001–1).' },
+    keepFrames: { type: 'number', description: 'How many PNG frames stay on disk (1–200).' },
+    frameHistory: { type: 'number', description: 'How many frame records stay in memory; the pool game_look frames:N draws from (2–200).' },
+    eventCapacity: { type: 'number', description: 'Event queue capacity (50–5000). Read when the queue is created: on plugin load and on each 盯屏 switch-on.' },
+    keepTextEvents: { type: 'number', description: 'How many OCR text events are kept (20–2000).' },
+    keepOcrBands: { type: 'number', description: 'Dialogue-band images buffered for the next batched OCR call (2–12).' },
+    ocrBatchSize: { type: 'number', description: 'How many moments one OCR call reads at once (1–6). Larger covers more, but each call takes longer.' },
+    muteAfter: { type: 'number', description: 'Repeat count after which a low-information line is silenced (2–20).' },
+    autoNotify: { type: 'boolean', description: 'Wake the model when the scene changes (proactive reminders).' },
+    useCustomWakePrompt: { type: 'boolean', description: 'Replace the default wake instruction with wakePrompt.' },
+    wakePrompt: { type: 'string', description: 'Custom wake instruction, up to 300 characters. Empty falls back to the default.' },
+    petBackend: { type: 'string', enum: ['off', 'dsh-pet', 'webhook'], description: 'Where the companion shows its one-liners: the dsh-pet desktop pet, a generic webhook (for a hand-written Live2D window), or off.' },
+    petEndpoint: { type: 'string', description: 'Base URL for the pet backend. Empty means the local dsh-pet at http://127.0.0.1:<host port>.' },
+    petName: { type: 'string', description: 'dsh-pet: which pet to address (default main).' },
+    petDurationMs: { type: 'number', description: 'How long the pet keeps the line on screen, in milliseconds (1000–60000).' },
+    petMaxChars: { type: 'number', description: 'Longest line shown in the pet bubble, in characters (20–300). Longer replies are cut at a sentence boundary.' },
+    petOnlyMarked: { type: 'boolean', description: 'Only show a wake reply on the pet when the model marked it worth telling (starts with 🐟). Off shows every reply.' },
+    petSpeak: { type: 'boolean', description: 'Let the pet read the line aloud with its own TTS (dsh-pet supports `speak`).' },
+    petWithFrame: { type: 'boolean', description: 'Attach the newest frame to the pet line. Off by default: the player is already looking at that frame.' },
+    banterMode: { type: 'string', enum: ['off', 'lines'], description: 'Banter mode: off, or lines to react to the dialogue itself one beat at a time (independent of the worth-telling gate).' },
+    banterEverySec: { type: 'number', description: 'Minimum gap between two banter beats, in seconds (30–600).' },
+    banterWindowSec: { type: 'number', description: 'How much recent dialogue a beat is built from, in seconds (10–120).' },
+    notifyMinGapMs: { type: 'number', description: 'Minimum gap between two proactive reminders, in milliseconds (0–3600000). 0 means no minimum: every qualifying change may wake the model.' },
+    notifyUnlimited: { type: 'boolean', description: 'Drop the per-window reminder cap entirely: real-time mode, one wake per change.' },
+    notifyMaxPer10Min: { type: 'number', description: 'Reminder cap per ten-minute window while notifyUnlimited is off; 0 also means unlimited.' },
+  },
+  required: ['action'],
+}
+
+const CONFIG_OUTPUT = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    namespace: { type: 'boolean' },
+    schemaLoaded: { type: 'boolean' },
+    schemaSource: { type: 'string' },
+    applied: { type: 'boolean' },
+    values: { type: 'object', additionalProperties: true },
+    namespaces: { type: 'array', items: { type: 'string' } },
+    message: { type: 'string' },
+  },
+  required: ['namespace', 'schemaLoaded', 'schemaSource', 'namespaces'],
+}
+
+/** Background sampler state; a plugin instance owns at most one watcher. */
+const watcher = {
+  running: false,
+  busy: false,
+  samples: 0,
+  changes: 0,
+  lastChangeAt: 0,
+  lastFrameAt: 0,
+  lastCells: null,
+  lastPath: '',
+  lastRatio: 0,
+  frames: [],
+  error: '',
+  settings: null,
+  runningAgent: false,
+  engine: '',
+  textEvents: [],
+  lastText: '',
+  /** Unified motion/ocr/speech stream; created per plugin instance in apply(). */
+  queue: null,
+  /** Recently captured OCR band files, used to batch several moments per call. */
+  ocrBands: [],
+  /** Line-level de-duplication: normalised text -> {key, hits, firstAt, emitted}. */
+  seenLines: new Map(),
+  /** Session repeat counter, used to silence watermarks and the host UI. */
+  repeatCounts: new Map(),
+  mutedRepeats: new Set(),
+  /** Last time a tool call arrived; the wake path uses it to notice silence. */
+  lastAgentCallAt: 0,
+  notifyMisses: 0,
+  notifyExhausted: false,
+  /** Wakes dropped because the target session was already backed up. */
+  notifySkipped: 0,
+  /** Wakes whose message carried an attached frame. */
+  wakeImages: 0,
+  /** When the last image-carrying wake went out; it counts as "the model saw it". */
+  lastImageWakeAt: 0,
+  /** Last notice sent to the owning session; the pet echo window starts here. */
+  lastWakeAt: 0,
+  /** Lines already sent to the pet backend. */
+  petSaid: 0,
+  petLastText: '',
+  petError: '',
+  /** Banter beats: dialogue lines seen, last beat time, beats sent. */
+  linesSinceBanter: 0,
+  lastBanterAt: 0,
+  banterCount: 0,
+  ocrBusy: false,
+  audioRunning: false,
+  audioDevice: '',
+  audioEvents: [],
+  audioNextId: 0,
+  asrNextId: 0,
+  lastAudioTag: '',
+  audioError: '',
+  notifyAgent: null,
+  notifyAt: 0,
+  /** Last notice that actually carried data; the "did it look?" baseline. */
+  dataNoticeAt: 0,
+  notifyCount: 0,
+  notifyWindowStart: 0,
+  fps: 0,
+  lastTickAt: 0,
+  generation: 0,
+}
+
+/**
+ * Every live loop handle. `stopWatcher` clears the whole set, so a `start` after
+ * a reload or a missed clear can never leave a second sampler ticking.
+ */
+const loopTimers = new Set()
+
+/**
+ * Read one configuration value. Volatile fields arrive as accessors that must be
+ * read with `get()`; a plain value passes through so an unparsed config still
+ * works.
+ * @param {unknown} source the row config handed to `apply`
+ * @param {string} key field name
+ * @param {unknown} fallback value when the field is absent
+ * @returns {unknown}
+ */
+function readOption(source, key, fallback) {
+  if (source === null || typeof source !== 'object') return fallback
+  const field = source[key]
+  if (field === undefined || field === null) return fallback
+  if (typeof field === 'object' && typeof field.get === 'function') {
+    const value = field.get()
+    return value === undefined ? fallback : value
+  }
+  return field
+}
+
+/**
+ * Normalize numbers so a bad config can never break a capture.
+ * @param {unknown} value
+ * @param {number} min
+ * @param {number} max
+ * @param {number} fallback
+ * @returns {number}
+ */
+function numberOption(value, min, max, fallback) {
+  const parsed = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(parsed)) return fallback
+  return Math.min(max, Math.max(min, parsed))
+}
+
+/**
+ * Resolve the effective capture target for one call.
+ * @param {object} config row config
+ * @param {{ mode?: string, windowTitle?: string, processName?: string, region?: string, maxWidth?: number }} overrides
+ * @returns {{ mode: 'screen'|'window', windowTitle: string, processName: string, region: string, maxWidth: number }}
+ */
+function resolveTarget(config, overrides = {}) {
+  const requestedMode = overrides.mode === 'screen' || overrides.mode === 'window'
+    ? overrides.mode
+    : readOption(config, 'captureMode', 'screen')
+  const mode = requestedMode === 'window' ? 'window' : 'screen'
+  return {
+    mode,
+    // Full-screen capture must not inherit a stale window/process filter.
+    windowTitle: mode === 'window' ? String(overrides.windowTitle ?? readOption(config, 'windowTitle', '')) : '',
+    processName: mode === 'window' ? String(overrides.processName ?? readOption(config, 'processName', '')) : '',
+    region: String(overrides.region ?? ''),
+    maxWidth: Math.round(numberOption(
+      overrides.maxWidth ?? readOption(config, 'maxWidth', 1280),
+      480,
+      4096,
+      1280,
+    )),
+  }
+}
+
+/**
+ * Milliseconds since an epoch timestamp, or null when it never happened.
+ * @param {number} at
+ * @returns {number|null}
+ */
+function ageMs(at) {
+  return at > 0 ? Date.now() - at : null
+}
+
+/**
+ * Human-readable age, because a model reasons better about "12 秒前" than about
+ * an epoch millisecond count.
+ * @param {number|null} ms
+ * @returns {string}
+ */
+function describeAge(ms) {
+  if (ms === null) return 'never'
+  if (ms < 1500) return 'just now'
+  if (ms < 60000) return `${Math.round(ms / 1000)} 秒前`
+  return `${Math.round(ms / 60000)} 分钟前`
+}
+
+/** Stop the sampler, drop every pending loop handle, and retire in-flight passes. */
+function stopWatcher() {
+  for (const handle of loopTimers) clearTimeout(handle)
+  loopTimers.clear()
+  watcher.running = false
+  // A probe already awaiting PowerShell must not touch the counters after stop.
+  watcher.generation += 1
+}
+
+/**
+ * Register the tools and the companion guidance.
+ * @param {import('@deepseek-ai/cordis').Context} ctx
+ * @param {unknown} rawConfig the row's `config` object
+ */
+export function apply(ctx, rawConfig) {
+  const config = rawConfig
+  const framesDir = () => resolveFrameDir(String(readOption(config, 'outDir', '')))
+  const keepFrames = () => Math.round(numberOption(readOption(config, 'keepFrames', 60), 1, 200, 60))
+  /** In-memory frame records; also the pool `game_look frames:N` draws from. */
+  const frameHistory = () => Math.round(numberOption(readOption(config, 'frameHistory', 60), 2, 200, 60))
+  /** Event queue capacity. Read when the queue is created, i.e. on load or 盯屏 on. */
+  const eventCapacity = () => Math.round(numberOption(readOption(config, 'eventCapacity', 500), 50, 5000, 500))
+  /** OCR text events kept for `game_look` / `game_events` / speech fusion. */
+  const keepTextEvents = () => Math.round(numberOption(readOption(config, 'keepTextEvents', 200), 20, 2000, 200))
+  /** Dialogue-band images kept for the next batched OCR call. */
+  const keepOcrBands = () => Math.round(numberOption(readOption(config, 'keepOcrBands', 6), 2, 12, 6))
+  /** How many moments one OCR call reads (each extra frame costs inference time). */
+  const ocrBatchSize = () => Math.round(numberOption(readOption(config, 'ocrBatchSize', 3), 1, 6, 3))
+  /** Repeat count after which a low-information line is silenced. */
+  const muteAfter = () => Math.round(numberOption(readOption(config, 'muteAfter', 3), 2, 20, 3))
+  const fpsOption = () => Math.round(numberOption(readOption(config, 'fps', 8), 1, 20, 8))
+  const autoCropOption = () => readOption(config, 'autoCrop', true) !== false
+  // The shared picture-text-sound stream. Rebuilt per instance so a reload never
+  // inherits ids or events from the previous generation.
+  watcher.queue = createEventQueue({ capacity: eventCapacity() })
+  watcher.ocrBands = []
+  watcher.seenLines = new Map()
+  watcher.repeatCounts = new Map()
+  watcher.mutedRepeats = new Set()
+  watcher.textEvents = []
+  watcher.notifyMisses = 0
+  watcher.notifyExhausted = false
+  const ocrEngine = () => {
+    const value = String(readOption(config, 'ocrEngine', 'rapidocr')).toLowerCase()
+    return value === 'windows' || value === 'rapidocr' ? value : 'off'
+  }
+  const ocrServicePort = () => Math.round(numberOption(readOption(config, 'ocrServicePort', 8765), 1024, 65535, 8765))
+  const ocrLanguage = () => String(readOption(config, 'ocrLanguage', ''))
+
+  // ---- fast capture path -------------------------------------------------
+  // A long-lived PowerShell agent does GDI BitBlt in-process, so one frame costs
+  // milliseconds instead of the 0.6-1.5 s a fresh powershell.exe costs. It is
+  // created on first use and reused for the life of the plugin instance.
+  const agentState = { agent: null, pending: null, broken: false, lastError: '', saving: false, dimension: null, offFrame: null }
+
+  /**
+   * Get (or create) the capture agent. Concurrent callers share one creation
+   * promise: two agents polling at once made commands race and hung the caller.
+   */
+  async function getAgent() {
+    if (agentState.broken) throw new Error(agentState.lastError || 'capture agent unavailable')
+    if (agentState.agent !== null) {
+      await agentState.agent.ensure()
+      return agentState.agent
+    }
+    if (agentState.pending !== null) return agentState.pending
+    agentState.pending = (async () => {
+      const agent = new CaptureAgent()
+      agent.onError((message) => { watcher.error = message })
+      try {
+        await agent.ensure()
+      } catch (error) {
+        agentState.broken = true
+        agentState.lastError = error instanceof Error ? error.message : String(error)
+        throw error
+      } finally {
+        agentState.pending = null
+      }
+      agentState.agent = agent
+      return agent
+    })()
+    return agentState.pending
+  }
+
+  /** Translate the resolved target into agent start options. */
+  function agentOptions(target, fps, tolerance) {
+    const region = target.region
+      ? String(target.region).split(',').map(Number)
+      : null
+    return {
+      title: target.windowTitle,
+      proc: target.processName,
+      region: Array.isArray(region) && region.length === 4 && region.every(Number.isFinite) ? region : null,
+      fps,
+      grid: [GRID_COLS, GRID_ROWS],
+      tolerance,
+    }
+  }
+
+  /** Save the agent's newest frame into the frames directory. */
+  async function saveFromAgent(agent, maxWidth) {
+    const dir = framesDir()
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const path = join(dir, `frame-${stamp}.png`)
+    await mkdir(dir, { recursive: true })
+    const saved = await agent.save(path, maxWidth, autoCropOption())
+    if (!saved || saved.ok !== true) throw new Error('capture agent could not save the frame')
+    return { path, bytes: saved.bytes, content: saved.content, width: saved.w, height: saved.h }
+  }
+
+  /** Compare text ignoring punctuation, spaces, and symbols. */
+  function normalizeForCompare(text) {
+    return String(text).replace(/[\s\p{P}\p{S}]/gu, '')
+  }
+
+  /** Character-bigram Jaccard similarity, robust to dropped characters. */
+  function textSimilarity(left, right) {
+    const a = normalizeForCompare(left)
+    const b = normalizeForCompare(right)
+    if (a.length === 0 || b.length === 0) return 0
+    if (a === b) return 1
+    if (a.length < 2 || b.length < 2) return 0
+    const grams = (value) => {
+      const set = new Set()
+      for (let index = 0; index + 1 < value.length; index += 1) set.add(value.slice(index, index + 2))
+      return set
+    }
+    const leftGrams = grams(a)
+    const rightGrams = grams(b)
+    let shared = 0
+    for (const gram of leftGrams) if (rightGrams.has(gram)) shared += 1
+    return (2 * shared) / (leftGrams.size + rightGrams.size)
+  }
+
+  /**
+   * Fuse speech transcripts with on-screen subtitles for the same time window.
+   * When both describe the same line, the subtitle wins (OCR reads crisp text);
+   * when they differ, the subtitle is probably unrelated page text and the
+   * transcript is kept. `ocrEvents` are {at, text}; `asrEvents` are {t, durSec, text}.
+   */
+  function fuseSpeechWithSubtitles(asrEvents, ocrEvents, options = {}) {
+    const threshold = typeof options.threshold === 'number' ? options.threshold : 0.45
+    const lookaheadMs = typeof options.lookaheadMs === 'number' ? options.lookaheadMs : 1500
+    const reuseGuardMs = typeof options.reuseGuardMs === 'number' ? options.reuseGuardMs : 8000
+    const usedAt = new Map()
+    return asrEvents.map((event) => {
+      const start = Number(event.t) || 0
+      const duration = Math.max(0, Number(event.durSec) || 0) * 1000
+      const candidates = ocrEvents.filter((subtitle) => {
+        const at = Number(subtitle.at) || 0
+        return at >= start - 1000 && at <= start + duration + lookaheadMs
+      })
+      let best = null
+      let bestScore = 0
+      for (const subtitle of candidates) {
+        const score = textSimilarity(event.text, subtitle.text)
+        if (score > bestScore) {
+          bestScore = score
+          best = subtitle
+        }
+      }
+      const reusedRecently = best !== null
+        && usedAt.has(best.at)
+        && start - usedAt.get(best.at) < reuseGuardMs
+      if (best !== null && bestScore >= threshold && !reusedRecently) {
+        usedAt.set(best.at, start)
+        return {
+          ...event,
+          text: best.text,
+          source: 'ocr',
+          similarity: Number(bestScore.toFixed(3)),
+          asrText: event.text,
+        }
+      }
+      return { ...event, source: 'asr', ...(best !== null ? { similarity: Number(bestScore.toFixed(3)) } : {}) }
+    })
+  }
+
+  // ---- picture text: line-level de-duplication ---------------------------
+  // Format-only noise that can never be a dialogue line. Word lists were tried
+  // and abandoned upstream: OCR mangles watermarks (bilibili -> LiliLili), so a
+  // list cannot keep up. What does work is the repeat counter below.
+  const NOISE_LINE_RES = [
+    /^\d{1,2}\s*[:：]\s*\d{2}(\s*[:：]\s*\d{2})?(\s*\/\s*\d{1,2}\s*[:：]\s*\d{2}(\s*[:：]\s*\d{2})?)?$/,
+    /^\d{1,3}\s*[xX×]$/,
+    /^(HD|SD|FHD|4K|UHD|1080P|720P)$/i,
+    /^https?:\/\//i,
+    /^[\d\s.,:：;；|/\\-]+$/,
+  ]
+  /** Full-desktop capture also reads the host's own chrome; that is never story text. */
+  const HOST_UI_RE = /DSH|盯屏|default-workspace|完全权限|调用指令|任务浮窗|新建会话|插件市场|自动化任务|本会话|缓存命中|深度求索/
+
+  const isNoiseLine = (text) => NOISE_LINE_RES.some((re) => re.test(text))
+  const cjkCount = (text) => (String(text).match(/[\u4e00-\u9fff]/g) || []).length
+
+  /**
+   * Turn one OCR result's lines into events, one line at a time.
+   *
+   * Why line level: joining a whole band into one string makes every frame look
+   * different (watermark + subtitle), so nothing can ever be de-duplicated. Per
+   * line, a near-identical reading merges into one key, repeats are silenced,
+   * and a line that is still on screen is not reported twice.
+   *
+   * @returns {string[]} the lines actually accepted, oldest first
+   */
+  function recordOcrLines(lines, at, label = 'band') {
+    const accepted = []
+    for (const raw of lines) {
+      const text = normalizeText(String(raw && raw.text !== undefined ? raw.text : '')).trim().slice(0, 200)
+      if (text.length < 2) continue
+      if (isNoiseLine(text) || HOST_UI_RE.test(text)) continue
+      const key = normalizeForCompare(text)
+      if (key.length === 0) continue
+
+      // Merge near-identical variants ('你好' vs '你妤') into one key so they do
+      // not each count as a fresh line.
+      let useKey = key
+      for (const [known, state] of watcher.seenLines) {
+        if (Math.abs(known.length - key.length) > 8) continue
+        if (textSimilarity(known, key) >= 0.82) {
+          useKey = known
+          state.hits += 1
+          state.lastAt = at
+          break
+        }
+      }
+      let state = watcher.seenLines.get(useKey)
+      if (state === undefined) {
+        state = { hits: 1, firstAt: at, lastAt: at, emittedAt: 0 }
+        watcher.seenLines.set(useKey, state)
+      }
+      if (watcher.mutedRepeats.has(useKey)) continue
+      // A watermark or a fixed UI label shows up pass after pass with no CJK to
+      // speak of. Dialogue almost never repeats three times in a row.
+      if (state.hits >= muteAfter() && cjkCount(text) < 2) {
+        watcher.mutedRepeats.add(useKey)
+        continue
+      }
+      // Still the same line on screen: already reported, do not repeat it.
+      if (state.emittedAt > 0 && at - state.emittedAt < 4000) continue
+      state.emittedAt = at
+
+      watcher.lastText = text
+      const event = { text, at, band: label, hits: state.hits }
+      if (watcher.queue !== null) watcher.queue.add('ocr', event)
+      watcher.textEvents.push({ at, text })
+      if (watcher.textEvents.length > keepTextEvents()) watcher.textEvents.shift()
+      accepted.push(text)
+      noteDialogueLine()
+    }
+    // Keep the de-dupe table bounded; long sessions would otherwise grow it.
+    if (watcher.seenLines.size > 400) {
+      const cutoff = at - 120_000
+      for (const [key, state] of watcher.seenLines) {
+        if (state.emittedAt > 0 && state.lastAt < cutoff) watcher.seenLines.delete(key)
+      }
+    }
+    return accepted
+  }
+
+  /** Everything the companion noticed in the last N seconds, oldest first. */
+  function recentSummary(seconds = 10) {
+    const win = Math.max(1, Math.min(300, Math.round(Number(seconds) || 10)))
+    const read = watcher.queue === null
+      ? { events: [] }
+      : watcher.queue.read({ lastSec: win, limit: 200 })
+    const events = Array.isArray(read.events) ? read.events : []
+    const clock = (event) => new Date(event.at).toTimeString().slice(0, 8)
+    return {
+      seconds: win,
+      ocr: events.filter((event) => event.kind === 'ocr').slice(-20).map((event) => ({ clock: clock(event), t: event.t, text: event.text })),
+      speech: events.filter((event) => event.kind === 'speech').slice(-20).map((event) => ({ clock: clock(event), t: event.t, text: event.text })),
+      motionCount: events.filter((event) => event.kind === 'motion').length,
+    }
+  }
+
+  /**
+   * Capture the dialogue band now and keep it for the next batch.
+   *
+   * One OCR call costs a fixed second or two regardless of image height, while a
+   * subtitle lives for ~2.6 s; stacking three moments into one call is the only
+   * way to read all of them without paying three times.
+   */
+  async function captureBand(agent, at) {
+    const dir = framesDir()
+    await mkdir(dir, { recursive: true })
+    const path = join(dir, `ocr-band-${Date.now()}-${Math.random().toString(16).slice(2, 6)}.png`)
+    const band = await agent.saveBand(path, { top: 0.5, bottom: 1, maxWidth: 1280 })
+    if (!band || band.ok !== true) throw new Error('could not save the OCR band')
+    watcher.ocrBands.push({ path, at })
+    while (watcher.ocrBands.length > keepOcrBands()) {
+      const dropped = watcher.ocrBands.shift()
+      await rm(dropped.path, { force: true }).catch(() => {})
+    }
+    return path
+  }
+
+  /** Delete the temporary OCR band images this instance wrote to the frames dir. */
+  async function cleanupOcrBands() {
+    const dir = framesDir()
+    watcher.ocrBands = []
+    try {
+      const names = await readdir(dir)
+      for (const name of names) {
+        if (!name.startsWith('ocr-band-')) continue
+        await rm(join(dir, name), { force: true }).catch(() => {})
+      }
+    } catch {
+      /* housekeeping: a leftover file must never break a capture */
+    }
+  }
+
+  /** OCR the newest band plus the recent ones, and record whatever survived. */
+  async function ocrAndRecord(agent, at) {
+    if (ocrEngine() === 'off') return []
+    if (ocrEngine() === 'windows') {
+      const ocr = await ocrFromAgent(agent)
+      const dialogue = ocr.lines.filter((line) => typeof line.y !== 'number' || line.y >= 0.5)
+      return recordOcrLines(dialogue, at, 'windows')
+    }
+    await captureBand(agent, at)
+    const batchSize = Math.max(1, Math.min(6, ocrBatchSize()))
+    const recent = watcher.ocrBands.filter((band) => at - band.at <= 3000).slice(-batchSize)
+    const chosen = recent.length > 0 ? recent : watcher.ocrBands.slice(-1)
+    let lines = []
+    let batched = false
+    try {
+      const images = []
+      for (const band of chosen) images.push((await readFile(band.path)).toString('base64'))
+      const response = await fetch(`${ocrServiceUrl()}/ocr-batch`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ images, gap: 24 }),
+        signal: AbortSignal.timeout(90000),
+      })
+      if (!response.ok) throw new Error(`ocr batch answered HTTP ${response.status}`)
+      const payload = await response.json()
+      const raw = Array.isArray(payload.lines) ? payload.lines : []
+      lines = raw.map((line) => {
+        const index = Number.isInteger(line && line.i) && line.i >= 0 && line.i < chosen.length ? line.i : chosen.length - 1
+        return {
+          text: normalizeText(line && line.text !== undefined ? line.text : ''),
+          score: line && typeof line.score === 'number' ? line.score : 0,
+          bandAt: chosen[index].at,
+        }
+      })
+      batched = true
+    } catch (error) {
+      // A batch that fails must not cost us the frame: fall back to one image.
+      watcher.error = error instanceof Error ? error.message : String(error)
+      const ocr = await ocrWithRapid(agent)
+      lines = ocr.lines.map((line) => ({ ...line, bandAt: at }))
+    }
+    const usable = lines.filter((line) => line.text.length > 0 && (line.score === undefined || line.score >= 0.5))
+    const groups = new Map()
+    for (const line of usable) {
+      const when = typeof line.bandAt === 'number' ? line.bandAt : at
+      if (!groups.has(when)) groups.set(when, [])
+      groups.get(when).push(line)
+    }
+    const accepted = []
+    for (const when of [...groups.keys()].sort((left, right) => left - right)) {
+      accepted.push(...recordOcrLines(groups.get(when), when, batched ? 'band' : 'band-single'))
+    }
+    return accepted
+  }
+
+  /**
+   * Compose the last N saved frames into one grid PNG, so "what happened these
+   * last few seconds" is a single picture instead of five read_image calls.
+   */
+  async function buildSheet(count) {
+    const want = Math.max(2, Math.min(9, Math.round(Number(count) || 6)))
+    const paths = watcher.frames.slice(-want).map((frame) => frame.path)
+    if (paths.length < 2) throw new Error('拼图需要至少两张帧：先让盯屏多跑一会儿，或先用 game_look 截一张。')
+    await ensureOcrService()
+    const images = []
+    for (const path of paths) images.push((await readFile(path)).toString('base64'))
+    const response = await fetch(`${ocrServiceUrl()}/sheet`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ images, cols: paths.length <= 4 ? 2 : 3 }),
+      signal: AbortSignal.timeout(30000),
+    })
+    if (!response.ok) throw new Error(`sheet endpoint answered HTTP ${response.status}`)
+    const bytes = Buffer.from(await response.arrayBuffer())
+    // Named like a frame on purpose: pruneFrames() already ages files out by
+    // mtime, so a sheet cannot pile up in the frames directory.
+    const path = join(framesDir(), `frame-sheet-${new Date().toISOString().replace(/[:.]/g, '-')}.png`)
+    await writeFile(path, bytes)
+    return { path, count: paths.length, bytes: bytes.length }
+  }
+
+  /** OCR the current frame with the configured engine. */
+  async function ocrFrameText(agent) {
+    const engine = ocrEngine()
+    if (engine === 'off') return { ms: 0, lines: [] }
+    if (engine === 'rapidocr') return ocrWithRapid(agent)
+    return ocrFromAgent(agent)
+  }
+
+  /** Strip the spaces Windows OCR inserts between CJK characters. */
+  function normalizeText(text) {
+    return String(text)
+      .replace(/([\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])/g, '$1')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+  }
+
+  /**
+   * RapidOCR sidecar lifecycle. The service owns the Python/onnxruntime stack;
+   * this side only starts it on demand, health-checks it, and stops it with the
+   * plugin. Any failure is returned as text so the caller can fall back to
+   * Windows OCR or simply report no text.
+   */
+  const ocrService = { child: null, ready: null, lastError: '', port: 0 }
+
+  function ocrServiceUrl() {
+    return `http://127.0.0.1:${ocrServicePort()}`
+  }
+
+  /** Start the sidecar once and resolve when /health answers. */
+  async function ensureOcrService() {
+    if (ocrService.ready !== null) return ocrService.ready
+    const port = ocrServicePort()
+    ocrService.port = port
+    ocrService.ready = (async () => {
+      const serviceScript = join(dirname(fileURLToPath(import.meta.url)), 'ocr', 'service.py')
+      const python = join(dirname(fileURLToPath(import.meta.url)), 'ocr', 'venv', 'Scripts', 'python.exe')
+      const { spawn } = await import('node:child_process')
+      const { existsSync } = await import('node:fs')
+      if (!existsSync(python)) throw new Error(`RapidOCR venv is missing: ${python}`)
+      const child = spawn(python, [serviceScript, '--port', String(port)], { windowsHide: true, stdio: 'ignore' })
+      ocrService.child = child
+      child.on('exit', (code) => {
+        ocrService.child = null
+        if (code !== 0 && code !== null) ocrService.lastError = `ocr service exited with code ${code}`
+      })
+      const deadline = Date.now() + 30000
+      let lastError = 'ocr service did not become ready'
+      while (Date.now() < deadline) {
+        if (!ocrService.child) throw new Error(lastError)
+        try {
+          const response = await fetch(`${ocrServiceUrl()}/health`, { signal: AbortSignal.timeout(2000) })
+          if (response.ok) return true
+        } catch (error) {
+          lastError = error instanceof Error ? error.message : String(error)
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500))
+      }
+      throw new Error(lastError)
+    })()
+    try {
+      return await ocrService.ready
+    } catch (error) {
+      ocrService.lastError = error instanceof Error ? error.message : String(error)
+      ocrService.ready = null
+      throw error
+    }
+  }
+
+  /** Stop the sidecar if this plugin started one. */
+  function stopOcrService() {
+    const child = ocrService.child
+    ocrService.child = null
+    ocrService.ready = null
+    if (child !== null) {
+      try { child.kill() } catch { /* already gone */ }
+    }
+  }
+
+  // ---- audio channel (acoustic features, step 1) --------------------------
+  // A second sidecar captures WASAPI loopback (game sound) or a microphone and
+  // turns it into coarse atmosphere events: loudness, bass share, tempo,
+  // silence, tags. No ASR yet; the model reasons about mood from these numbers.
+  const audioService = { child: null, ready: null, lastError: '', polling: null }
+
+  const audioSource = () => String(readOption(config, 'audioSource', ''))
+  const audioServicePort = () => Math.round(numberOption(readOption(config, 'audioServicePort', 8766), 1024, 65535, 8766))
+  const audioUrl = () => `http://127.0.0.1:${audioServicePort()}`
+
+  /** Speech-to-text engine: '' (off), 'faster-whisper', or 'http-api'. */
+  const asrEngine = () => String(readOption(config, 'asrEngine', '')).toLowerCase()
+  const autoNotify = () => readOption(config, 'autoNotify', false) === true
+  /** Attach the newest frame to the wake message, so no game_look round trip is needed. */
+  const wakeWithImage = () => readOption(config, 'wakeWithImage', true) !== false
+
+  // ---- pet display -------------------------------------------------------
+  // The companion can hand its one-liners to an external window. `dsh-pet` is
+  // the shipped backend; `webhook` exists so a hand-written Live2D window can
+  // receive the same JSON later. See lib/pet-backend.js for the contract.
+  const petBackendKind = () => {
+    const value = String(readOption(config, 'petBackend', 'off')).toLowerCase()
+    return value === 'dsh-pet' || value === 'webhook' ? value : 'off'
+  }
+  const petEndpoint = () => String(readOption(config, 'petEndpoint', '')).trim()
+  const petName = () => String(readOption(config, 'petName', 'main')).trim() || 'main'
+  const petDurationMs = () => Math.round(numberOption(readOption(config, 'petDurationMs', 8000), 1000, 60000, 8000))
+    /** Bubble length cap; a pet bubble is one glance, not a paragraph. */
+  const petMaxChars = () => Math.round(numberOption(readOption(config, 'petMaxChars', 80), 20, 300, 80))
+  /** Only lines the model explicitly marked as worth telling reach the pet. */
+  const petOnlyMarked = () => readOption(config, 'petOnlyMarked', true) !== false
+  /** Let the pet read the line aloud through its own TTS. */
+  const petSpeak = () => readOption(config, 'petSpeak', true) !== false
+
+  // ---- banter mode -------------------------------------------------------
+  // "有料判断" keeps the pet quiet; banter is the opposite: it reacts to the
+  // dialogue itself, one beat at a time. Off by default.
+  const banterMode = () => (String(readOption(config, 'banterMode', 'off')).toLowerCase() === 'lines' ? 'lines' : 'off')
+  const banterEverySec = () => Math.round(numberOption(readOption(config, 'banterEverySec', 90), 30, 600, 90))
+  const banterWindowSec = () => Math.round(numberOption(readOption(config, 'banterWindowSec', 30), 10, 120, 30))
+  const petWithFrame = () => readOption(config, 'petWithFrame', false) === true
+
+  /** The Host's web port, which is where our own routes (and the pet) live. */
+  const webPort = () => {
+    try {
+      const web = ctx.get('webServer')
+      const port = web && typeof web.port === 'number' ? web.port : 0
+      return port > 0 ? port : 0
+    } catch {
+      return 0
+    }
+  }
+
+  const petBase = () => {
+    const explicit = petEndpoint()
+    if (explicit !== '') return explicit
+    const port = webPort()
+    return port > 0 ? `http://127.0.0.1:${port}` : ''
+  }
+
+  /** Newest frame as a URL the pet can load; served by our own /frame.png route. */
+  const frameUrl = () => {
+    if (!petWithFrame() || watcher.lastPath === '') return ''
+    const base = petBase()
+    return base === '' ? '' : `${base}/dsh-game-companion/frame.png`
+  }
+
+  /**
+   * Turn a model reply into something a pet bubble can actually show: no code
+   * fences, no markdown marks, one line, cut at a sentence boundary.
+   */
+  function petBubbleText(raw) {
+    let text = String(raw === undefined || raw === null ? '' : raw)
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/[`*_#>]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    const limit = petMaxChars()
+    if (text.length > limit) {
+      const cut = text.slice(0, limit)
+      const stop = Math.max(
+        cut.lastIndexOf('。'), cut.lastIndexOf('！'), cut.lastIndexOf('？'),
+        cut.lastIndexOf('；'), cut.lastIndexOf('. '),
+      )
+      text = stop >= Math.floor(limit * 0.4) ? cut.slice(0, stop + 1) : cut + '…'
+    }
+    return text
+  }
+
+  // The model prefixes a wake reply with this when it is worth showing on the
+  // pet; anything without it (including a bare 「无」) stays in the chat only.
+  const PET_MARKER = '🐟'
+
+  /** Recent dialogue lines, the raw material for a banter beat. */
+  function recentDialogue(seconds) {
+    if (watcher.queue === null) return []
+    const events = watcher.queue.read({ lastSec: seconds, limit: 40 }).events || []
+    return events
+      .filter((event) => event.kind === 'ocr' || event.kind === 'speech')
+      .map((event) => String(event.text || '').trim())
+      .filter((text) => text !== '')
+  }
+
+  /**
+   * Banter mode: react to the dialogue itself, one beat at a time.
+   *
+   * A beat needs a couple of fresh lines, a minimum gap, and a quiet inbox; the
+   * model is then asked for one remark, marked so the pet shows and speaks it.
+   */
+  async function maybeBanter() {
+    if (banterMode() === 'off' || !watcher.running || petBackendKind() === 'off') return
+    if (watcher.linesSinceBanter < 2) return
+    const now = Date.now()
+    if (now - watcher.lastBanterAt < banterEverySec() * 1000) return
+    if (inboxDepth().total >= 4) return
+    const lines = recentDialogue(banterWindowSec())
+    if (lines.length === 0) return
+    const material = lines.slice(-8).join(' / ').slice(0, 300)
+    const text = '[肥鱼实况·吐槽] 最近 ' + banterWindowSec() + ' 秒的台词：' + material
+      + '。用一句吐槽回应这些台词，' + PET_MARKER + '开头，40 字以内，别复述原文。'
+    watcher.linesSinceBanter = 0
+    if (await sendNotice(text)) {
+      watcher.lastBanterAt = now
+      // Open the echo window so the model's remark reaches the pet.
+      watcher.lastWakeAt = now
+      watcher.banterCount += 1
+    }
+  }
+
+  /** One line arrived; count it as a beat and try to banter. */
+  function noteDialogueLine() {
+    watcher.linesSinceBanter += 1
+    if (watcher.linesSinceBanter >= 2) void maybeBanter()
+  }
+
+  /** Show one short line on the configured pet backend. Never throws. */
+  async function petSay(text) {
+    if (petBackendKind() === 'off') return
+    const clean = petBubbleText(text)
+    if (clean === '') return
+    const backend = createPetBackend({
+      kind: petBackendKind(),
+      endpoint: petBase(),
+      petName: petName(),
+      durationMs: petDurationMs(),
+    })
+    const result = await backend.say({
+      text: clean,
+      imageUrl: frameUrl(),
+      speak: petSpeak(),
+      meta: { source: 'game-companion', kind: 'reply' },
+    })
+    if (result.ok) {
+      watcher.petSaid += 1
+      watcher.petError = ''
+    } else if (result.error !== 'off') {
+      watcher.petError = result.error
+    }
+  }
+  /** Replace the default wake instruction with the player's own wording. */
+  const useCustomWakePrompt = () => readOption(config, 'useCustomWakePrompt', false) === true
+  const wakePrompt = () => String(readOption(config, 'wakePrompt', '')).trim().slice(0, 300)
+  // 0 means "no minimum interval": clearing the box in the config page is not
+  // silently turned back into 45 seconds.
+  const notifyMinGapMs = () => Math.round(numberOption(readOption(config, 'notifyMinGapMs', 45000), 0, 3600000, 45000))
+  /** Real-time mode asks for every change, so the ten-per-window cap is optional. */
+  const notifyUnlimited = () => readOption(config, 'notifyUnlimited', false) === true
+  /** 0 also means unlimited, so an explicit count of zero behaves like the switch. */
+  const notifyMaxPer10Min = () => Math.round(numberOption(readOption(config, 'notifyMaxPer10Min', 10), 0, 1000, 10))
+
+  /** Remember the agent that last drove this plugin, so change notices can wake it. */
+  function rememberAgent(exec) {
+    const agent = exec && exec.agent
+    if (agent && typeof agent.followup === 'function') watcher.notifyAgent = agent
+    // Any tool call is proof the model is awake; the wake path uses this to
+    // notice a session that stopped answering.
+    watcher.lastAgentCallAt = Date.now()
+  }
+
+  /**
+   * Pending work in the target agent's inbox, as the public Agent API exposes it.
+   *
+   * `nextTurn` counts whole follow-up turns still waiting; `nextStep` counts input
+   * that will be injected at the next step boundary. `plugin` is how many of the
+   * pending turns this plugin queued itself.
+   */
+  function inboxDepth() {
+    const agent = watcher.notifyAgent
+    const inbox = agent && agent.inbox
+    const nextTurn = inbox && Array.isArray(inbox.nextTurn) ? inbox.nextTurn.length : 0
+    const nextStep = inbox && Array.isArray(inbox.nextStep) ? inbox.nextStep.length : 0
+    const plugin = inbox && Array.isArray(inbox.nextTurn)
+      ? inbox.nextTurn.filter((message) => message && message.source && message.source.kind === 'game-companion').length
+      : 0
+    return {
+      status: agent && typeof agent.status === 'string' ? agent.status : inbox ? 'unknown' : 'unavailable',
+      nextTurn,
+      nextStep,
+      plugin,
+      total: nextTurn + nextStep,
+    }
+  }
+
+  /**
+   * Build the wake message content, optionally with the newest frame attached.
+   *
+   * Attaching the picture saves a whole `game_look` round trip: the model can
+   * answer from the message itself instead of calling a tool first. Any failure
+   * (no attachment service, unreadable frame, refused image) falls back to text,
+   * which is exactly the old behaviour.
+   *
+   * @returns {{ parts: object[], attached: boolean }}
+   */
+  async function wakeContent(text, textWithImage) {
+    const fallback = { parts: [{ type: 'text', text }], attached: false }
+    if (!wakeWithImage()) return fallback
+    const attachments = ctx.get('attachments')
+    if (!attachments || typeof attachments.admitPromptContent !== 'function') return fallback
+    const frame = watcher.frames.length > 0 ? watcher.frames[watcher.frames.length - 1] : null
+    const path = frame ? frame.path : watcher.lastPath
+    if (!path) return fallback
+    try {
+      const data = (await readFile(path)).toString('base64')
+      const parts = await attachments.admitPromptContent([
+        { type: 'text', text: textWithImage || text },
+        { type: 'image', data, mediaType: 'image/png', name: 'frame.png' },
+      ])
+      if (!Array.isArray(parts) || parts.length < 2) return fallback
+      watcher.wakeImages += 1
+      return { parts, attached: true }
+    } catch (error) {
+      // Attaching must never block a wake; text still carries the summary.
+      watcher.error = '唤醒附图失败：' + (error instanceof Error ? error.message : String(error))
+      return fallback
+    }
+  }
+
+  /** Whether this Host serves the attachment service the wake path needs. */
+  function wakeImageSupport() {
+    try {
+      const attachments = ctx.get('attachments')
+      return Boolean(attachments && typeof attachments.admitPromptContent === 'function')
+    } catch {
+      return false
+    }
+  }
+
+  /** Send one notice into the owning session. Returns true when it went out. */
+  async function sendNotice(text, options = {}) {
+    const agent = watcher.notifyAgent
+    if (!agent) return false
+    try {
+      // A session that is already backed up must not get yet another turn
+      // queued behind it; the next change will try again once it drains.
+      const depth = inboxDepth()
+      if (depth.total >= 4) {
+        watcher.notifySkipped += 1
+        return false
+      }
+      // At most one companion notice may wait: drop the older queued ones so a
+      // finished turn never reads three stale "look now" messages in a row.
+      const inbox = agent.inbox
+      if (inbox && typeof inbox.remove === 'function' && Array.isArray(inbox.nextTurn)) {
+        for (const message of inbox.nextTurn) {
+          if (!message || !message.source || message.source.kind !== 'game-companion') continue
+          try {
+            inbox.remove(message.id)
+          } catch {
+            /* already claimed by the driver */
+          }
+        }
+      }
+      const built = options.withImage === true
+        ? await wakeContent(text, options.textWithImage)
+        : { parts: [{ type: 'text', text }], attached: false }
+      // The agent API stores this object verbatim as the surface `user/message`
+      // event, and the persistence reader refuses a message without a stable
+      // identity. Always pass a complete user message, never a bare content bag.
+      await agent.followup({
+        id: randomUUID(),
+        role: 'user',
+        content: built.parts.map((part) => {
+          // The prompt-admission result is a Host value; the message stores the
+          // plain block shape the LLM reads.
+          if (part.type === 'image') return { type: 'image', attachment: part.attachment }
+          return { type: 'text', text: part.text }
+        }),
+        source: { kind: 'game-companion' },
+      })
+      if (built.attached) {
+        // The frame travelled with the message, so the model already saw it:
+        // this wake must not be followed by a "you did not look" nudge.
+        watcher.lastImageWakeAt = Date.now()
+      }
+      return true
+    } catch (error) {
+      watcher.error = error instanceof Error ? error.message : String(error)
+      return false
+    }
+  }
+
+  /**
+   * Push a short change notice into the session that owns the watcher.
+   *
+   * Deliberately an instruction, not a data dump: the sampler already wrote the
+   * events, so repeating them in the message only costs tokens. If the previous
+   * wake produced no tool call, withhold new data and ask for a look first —
+   * handing data to a model that has not looked just buys a blind summary. After
+   * five silent wakes the watching session stops being woken at all.
+   */
+  async function maybeNotify(info) {
+    if (!autoNotify() || watcher.notifyExhausted) return
+    if (!watcher.notifyAgent || !watcher.running) return
+    const now = Date.now()
+    if (now - watcher.notifyAt < notifyMinGapMs()) return
+    if (now - watcher.notifyWindowStart > 600000) {
+      watcher.notifyWindowStart = now
+      watcher.notifyCount = 0
+    }
+    const cap = notifyUnlimited() ? 0 : notifyMaxPer10Min()
+    if (cap > 0 && watcher.notifyCount >= cap) return
+
+    const uiText = String((info && info.text) || '')
+    // Full-screen capture also sees DSH's own UI (task badge, sidebar, composer).
+    // Those repaints are not game content, so they never deserve a wake-up.
+    if (HOST_UI_RE.test(uiText)) return
+    if (watcher.frames.length > 0) {
+      const newest = watcher.frames[watcher.frames.length - 1]
+      if (newest && typeof newest.ratio === 'number' && newest.ratio > 0 && newest.ratio < 0.02 && uiText.length === 0) return
+    }
+
+    const bits = []
+    if (info && typeof info.ratio === 'number') bits.push('画面变化 ' + (info.ratio * 100).toFixed(1) + '%')
+    if (uiText) bits.push('屏幕文字：' + uiText.slice(0, 80))
+    if (watcher.lastAudioTag) bits.push('音频：' + watcher.lastAudioTag)
+    if (bits.length === 0) return
+
+    // "Did the model look?" A look made after the last data notice counts, and
+    // so does any tool call in the last two minutes: waking the model again a
+    // second after it already answered would only ask for a second look.
+    const previousData = watcher.dataNoticeAt
+    const recentlyActive = watcher.lastAgentCallAt > 0 && now - watcher.lastAgentCallAt < 120_000
+    const sawAttachedFrame = watcher.lastImageWakeAt > previousData
+    const lookedSince = previousData > 0
+      && (watcher.lastAgentCallAt > previousData || recentlyActive || sawAttachedFrame)
+    if (previousData > 0 && !lookedSince) {
+      watcher.notifyMisses += 1
+      if (watcher.notifyMisses >= 5) {
+        watcher.notifyExhausted = true
+        return
+      }
+      const nudge = '[肥鱼实况] 上一轮没有看图。请先调用 game_look 看当前画面，再用一句话说值得注意的地方；没有异常就回「无异常」。'
+      // Rate-limit only: dataNoticeAt stays put so the next check still compares
+      // against the last real notice.
+      if (await sendNotice(nudge)) watcher.notifyAt = now
+      return
+    }
+
+    watcher.notifyMisses = 0
+    // Default wake instruction. Two sentences keep it compact: how to talk, and
+    // what counts as worth saying. The 🐟 marker rule is appended separately.
+    const defaultInstruction = '请先调用 game_look 看当前画面。有值得说的就用日常口语说一句，总字数不超过80字，不要用「场景：」「线索：」这类标签式写法；分两段：第一段以🐟开头、20字以内给结论，第二段另起一行补细节。新的人物立绘、场景、剧情线索、人物关系、人物自我介绍、文本里的幽默、情绪变化、音乐或环境氛围的变化，都算值得说；没有就不必开口。'
+    const customInstruction = useCustomWakePrompt() ? wakePrompt() : ''
+    const instruction = customInstruction !== '' ? customInstruction : defaultInstruction
+    const prefix = '[肥鱼实况] ' + bits.join('；') + '。'
+    // The marker rule is what keeps the pet quiet: only a marked line is shown,
+    // so "无" and other chatter never reach it.
+    const markerRule = '（如果值得说，把这句话以 ' + PET_MARKER + ' 开头；没什么值得说的就只回「无」，不要加 ' + PET_MARKER + '。）'
+    const text = prefix + instruction + markerRule
+    // With a frame attached the model does not need the game_look round trip.
+    // The note goes last so it wins over a custom instruction that still says
+    // "call game_look first".
+    const textWithImage = prefix + instruction + '（本条消息已附图，直接看，不必再调 game_look。）' + markerRule
+    if (await sendNotice(text, { withImage: true, textWithImage })) {
+      watcher.notifyAt = now
+      watcher.dataNoticeAt = now
+      watcher.lastWakeAt = now
+      watcher.notifyCount += 1
+    }
+  }
+
+  /**
+   * Plan B for the pet window: echo the model's own answer, not a mechanical
+   * summary. A wake opens a short window; the first assistant text inside it is
+   * handed to the pet backend, then the window closes so ordinary chat replies
+   * are not mirrored.
+   */
+  ctx.on('session/event', (session, event) => {
+    if (petBackendKind() === 'off' || !watcher.running) return
+    const lastWake = watcher.lastWakeAt
+    if (lastWake === 0 || Date.now() - lastWake > 90_000) return
+    const agent = watcher.notifyAgent
+    const own = agent && agent.session ? (agent.session.id || (agent.session.header && agent.session.header.id)) : ''
+    const incoming = session ? (session.id || (session.header && session.header.id)) : ''
+    if (own && incoming && own !== incoming) return
+    if (!event || event.type !== 'assistant/message') return
+    const content = event.data && event.data.message ? event.data.message.content : null
+    if (!Array.isArray(content)) return
+    const block = [...content].reverse().find((item) => item && item.type === 'text' && typeof item.text === 'string')
+    if (!block) return
+    let value = block.text.trim()
+    if (petOnlyMarked()) {
+      if (!value.startsWith(PET_MARKER)) return
+      value = value.slice(PET_MARKER.length).trim()
+    }
+    if (value === '' || value === watcher.petLastText) return
+    watcher.petLastText = value
+    void petSay(value)
+  })
+
+
+  /**
+   * The backend configuration handed to the sidecar. Keeping this in one place
+   * is what makes the ASR engine swappable from the configuration page: the
+   * sidecar's `create_backend` picks the implementation by `engine`.
+   */
+  function asrConfig() {
+    const engine = asrEngine()
+    if (engine !== 'faster-whisper' && engine !== 'http-api') return null
+    const root = dirname(fileURLToPath(import.meta.url))
+    const configuredModel = String(readOption(config, 'asrModel', '')).trim()
+    return {
+      engine,
+      model: configuredModel === '' && engine === 'faster-whisper'
+        ? join(root, 'asr', 'models', 'faster-whisper-large-v3-turbo')
+        : configuredModel,
+      device: String(readOption(config, 'asrDevice', 'cuda')),
+      computeType: String(readOption(config, 'asrComputeType', 'int8_float16')),
+      language: String(readOption(config, 'asrLanguage', 'zh')),
+      apiUrl: String(readOption(config, 'asrApiUrl', '')),
+      apiKeyEnv: String(readOption(config, 'asrApiKeyEnv', '')),
+      vadThreshold: numberOption(readOption(config, 'asrVadThreshold', -42), -80, 0, -42),
+    }
+  }
+
+  /** Start the audio sidecar once and resolve when /health answers. */
+  async function ensureAudioService() {
+    if (audioService.ready !== null) return audioService.ready
+    audioService.ready = (async () => {
+      const serviceScript = join(dirname(fileURLToPath(import.meta.url)), 'audio', 'service.py')
+      const root = dirname(fileURLToPath(import.meta.url))
+      const { spawn } = await import('node:child_process')
+      const { existsSync } = await import('node:fs')
+      // The ASR stack (faster-whisper + CUDA DLLs) lives in its own venv; the
+      // feature-only channel can run in the OCR venv. Prefer the ASR venv when
+      // an ASR engine is configured so one process serves both.
+      const asrPython = join(root, 'asr', 'venv', 'Scripts', 'python.exe')
+      const basePython = join(root, 'ocr', 'venv', 'Scripts', 'python.exe')
+      const wantsAsr = asrEngine() !== ''
+      const python = wantsAsr && existsSync(asrPython) ? asrPython : basePython
+      if (!existsSync(python)) throw new Error(`audio sidecar venv is missing: ${python}`)
+      const env = { ...process.env }
+      if (python === asrPython) {
+        // ctranslate2 loads cuBLAS/cuDNN from PATH on Windows.
+        const nvidia = join(root, 'asr', 'venv', 'Lib', 'site-packages', 'nvidia')
+        env.PATH = [join(nvidia, 'cudnn', 'bin'), join(nvidia, 'cublas', 'bin'), join(nvidia, 'cuda_nvrtc', 'bin'), env.PATH]
+          .filter(Boolean)
+          .join(';')
+      }
+      const child = spawn(python, [serviceScript, '--port', String(audioServicePort())], { windowsHide: true, stdio: 'ignore', env })
+      audioService.child = child
+      child.on('exit', (code) => {
+        audioService.child = null
+        if (code !== 0 && code !== null) audioService.lastError = `audio sidecar exited with code ${code}`
+      })
+      const deadline = Date.now() + 20000
+      let lastError = 'audio sidecar did not become ready'
+      while (Date.now() < deadline) {
+        if (!audioService.child) throw new Error(lastError)
+        try {
+          const response = await fetch(`${audioUrl()}/health`, { signal: AbortSignal.timeout(1500) })
+          if (response.ok) return true
+        } catch (error) {
+          lastError = error instanceof Error ? error.message : String(error)
+        }
+        await new Promise((resolve) => setTimeout(resolve, 400))
+      }
+      throw new Error(lastError)
+    })()
+    try {
+      return await audioService.ready
+    } catch (error) {
+      audioService.lastError = error instanceof Error ? error.message : String(error)
+      audioService.ready = null
+      throw error
+    }
+  }
+
+  /** Stop the audio sidecar and its polling loop. */
+  function stopAudioService() {
+    if (audioService.polling !== null) {
+      clearInterval(audioService.polling)
+      audioService.polling = null
+    }
+    const child = audioService.child
+    audioService.child = null
+    audioService.ready = null
+    if (child !== null) {
+      try { child.kill() } catch { /* already gone */ }
+    }
+  }
+
+  /** Translate the configured source into the sidecar's selector. */
+  function audioSelector(override) {
+    const source = override === undefined || override === null ? audioSource() : String(override)
+    if (source === '') return ''
+    if (source === 'loopback') return 'loopback'
+    if (source === 'default') return 'default'
+    const match = /^input:(\d+)$/.exec(source)
+    if (match) return Number(match[1])
+    const numeric = Number(source)
+    return Number.isFinite(numeric) ? numeric : ''
+  }
+
+  /** Start capturing with the configured source and poll events into the watcher. */
+  async function startAudioCapture(override) {
+    const selector = audioSelector(override)
+    if (selector === '') return { running: false, device: null }
+    await ensureAudioService()
+    const response = await fetch(`${audioUrl()}/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ device: selector }),
+      signal: AbortSignal.timeout(15000),
+    })
+    const payload = await response.json()
+    if (!payload.ok) throw new Error(payload.error || 'audio capture failed to start')
+    watcher.audioRunning = true
+    watcher.audioDevice = payload.device ? payload.device.name : ''
+    const speech = asrConfig()
+    if (speech !== null) {
+      try {
+        const response = await fetch(`${audioUrl()}/asr/start`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(speech),
+          signal: AbortSignal.timeout(120000),
+        })
+        const started = await response.json().catch(() => ({}))
+        if (started && started.error) watcher.audioError = String(started.error)
+      } catch (error) {
+        watcher.audioError = error instanceof Error ? error.message : String(error)
+      }
+    }
+    if (audioService.polling === null) {
+      audioService.polling = setInterval(() => { void pollAudioEvents() }, 1000)
+      if (typeof audioService.polling.unref === 'function') audioService.polling.unref()
+    }
+    return { running: true, device: watcher.audioDevice }
+  }
+
+  /** Stop capturing audio. */
+  async function stopAudioCapture() {
+    watcher.audioRunning = false
+    if (audioService.polling !== null) {
+      clearInterval(audioService.polling)
+      audioService.polling = null
+    }
+    if (audioService.child !== null) {
+      await fetch(`${audioUrl()}/asr/stop`, { method: 'POST', signal: AbortSignal.timeout(5000) }).catch(() => {})
+      await fetch(`${audioUrl()}/stop`, { method: 'POST', signal: AbortSignal.timeout(5000) }).catch(() => {})
+    }
+  }
+
+  /** Pull new audio events into the watcher's ring buffer. */
+  async function pollAudioEvents() {
+    try {
+      const response = await fetch(`${audioUrl()}/events?since=${watcher.audioNextId}`, { signal: AbortSignal.timeout(3000) })
+      if (!response.ok) return
+      const payload = await response.json()
+      if (Array.isArray(payload.events) && payload.events.length > 0) {
+        for (const event of payload.events) {
+          watcher.audioEvents.push(event)
+          watcher.audioNextId = Math.max(watcher.audioNextId, Number(event.id) || 0)
+        }
+        if (watcher.audioEvents.length > 30) watcher.audioEvents.splice(0, watcher.audioEvents.length - 30)
+        const latest = watcher.audioEvents[watcher.audioEvents.length - 1]
+        watcher.lastAudioTag = Array.isArray(latest.tags) ? latest.tags.join('/') : ''
+      }
+      if (payload.error) watcher.audioError = String(payload.error)
+      // Speech transcripts share the same timeline as picture and text, so
+      // "what was said just now" is one read instead of three channels.
+      if (watcher.audioRunning && asrEngine() !== '') {
+        const speech = await fetch(`${audioUrl()}/asr/events?since=${watcher.asrNextId}`, { signal: AbortSignal.timeout(3000) })
+        if (speech.ok) {
+          const spoken = await speech.json()
+          if (Array.isArray(spoken.events)) {
+            for (const event of spoken.events) {
+              const text = String((event && event.text) || '').trim()
+              if (text !== '' && watcher.queue !== null) {
+                watcher.queue.add('speech', { text, at: Number(event.t) || Date.now() })
+                noteDialogueLine()
+              }
+              watcher.asrNextId = Math.max(watcher.asrNextId, Number(event && event.id) || 0)
+            }
+          }
+        }
+      }
+    } catch (error) {
+      watcher.audioError = error instanceof Error ? error.message : String(error)
+    }
+  }
+
+  /** Run RapidOCR on a saved frame; only the dialogue band is sent. */
+  async function ocrWithRapid(agent) {
+    await ensureOcrService()
+    const bandPath = join(framesDir(), 'ocr-band.png')
+    await mkdir(framesDir(), { recursive: true })
+    const band = await agent.saveBand(bandPath, { top: 0.5, bottom: 1, maxWidth: 1280 })
+    if (!band || band.ok !== true) throw new Error('could not save the OCR band')
+    const bytes = await readFile(bandPath)
+    await rm(bandPath, { force: true }).catch(() => {})
+    const response = await fetch(`${ocrServiceUrl()}/ocr`, {
+      method: 'POST',
+      headers: { 'content-type': 'image/png' },
+      body: bytes,
+      signal: AbortSignal.timeout(60000),
+    })
+    if (!response.ok) throw new Error(`ocr service answered HTTP ${response.status}`)
+    const payload = await response.json()
+    const lines = Array.isArray(payload.lines) ? payload.lines : []
+    return {
+      ms: payload.ms,
+      lines: lines
+        .map((line) => ({
+          text: normalizeText(line && line.text !== undefined ? line.text : ''),
+          y: line && typeof line.y === 'number' ? line.y : 0,
+          score: line && typeof line.score === 'number' ? line.score : 0,
+        }))
+        .filter((line) => line.text.length > 0 && line.score >= 0.5),
+    }
+  }
+
+  /**
+   * Windows OCR (Windows.Media.Ocr) through the capture agent: zero install,
+   * ~60-80 ms per frame on this machine. Returns normalized lines with their
+   * vertical centre as a fraction of image height.
+   */
+  async function ocrFromAgent(agent) {
+    const response = await agent.send({ cmd: 'ocr' }, 30000)
+    if (!response || response.ok !== true) throw new Error('Windows OCR did not return a result')
+    const lines = Array.isArray(response.lines) ? response.lines : []
+    return {
+      ms: response.ms,
+      lines: lines
+        .map((line) => ({
+          text: normalizeText(line && line.text !== undefined ? line.text : ''),
+          y: line && typeof line.y === 'number' ? line.y : 0,
+        }))
+        .filter((line) => line.text.length > 0),
+    }
+  }
+
+  /** One agent frame: update the change log and save a picture on real change. */
+  async function onAgentFrame(frame) {
+    watcher.lastTickAt = Date.now()
+    watcher.samples = frame.i
+    watcher.lastRatio = frame.diff
+    if (!watcher.running || agentState.saving) return
+    if (frame.diff < watcher.settings.changeThreshold) return
+    if (Date.now() - watcher.lastFrameAt < watcher.settings.minGapMs) return
+    agentState.saving = true
+    try {
+      const saved = await saveFromAgent(agentState.agent, watcher.settings.maxWidth)
+      watcher.changes += 1
+      watcher.lastChangeAt = Date.now()
+      watcher.lastFrameAt = watcher.lastChangeAt
+      watcher.lastPath = saved.path
+      watcher.frames.push({ path: saved.path, at: watcher.lastChangeAt, ratio: Number(frame.diff.toFixed(3)) })
+      if (watcher.queue !== null) {
+        watcher.queue.add('motion', { ratio: Number(frame.diff.toFixed(3)), text: '画面变化 ' + (frame.diff * 100).toFixed(1) + '%' })
+      }
+      if (ocrEngine() !== 'off' && !watcher.ocrBusy) {
+        // OCR is slow (a batch of three bands costs seconds) and must not hold
+        // the sampler hostage: run it beside the frame loop, one pass at a time.
+        watcher.ocrBusy = true
+        const at = watcher.lastChangeAt
+        void ocrAndRecord(agentState.agent, at)
+          .catch((error) => { watcher.error = error instanceof Error ? error.message : String(error) })
+          .finally(() => { watcher.ocrBusy = false })
+      }
+      if (watcher.frames.length > frameHistory()) watcher.frames.splice(0, watcher.frames.length - frameHistory())
+      void maybeNotify({ ratio: frame.diff, text: watcher.lastText })
+      await pruneFrames(framesDir(), keepFrames())
+    } catch (error) {
+      watcher.error = error instanceof Error ? error.message : String(error)
+    } finally {
+      agentState.saving = false
+    }
+  }
+
+  /** Start native sampling for the given settings; throws when the agent fails. */
+  async function startNativeWatch(settings) {
+    const agent = await getAgent()
+    const started = await agent.start(agentOptions(settings, settings.fps, 12))
+    if (agentState.offFrame !== null) agentState.offFrame()
+    agentState.offFrame = agent.onFrame((frame) => { void onAgentFrame(frame) })
+    agentState.dimension = { width: started.w, height: started.h }
+    watcher.runningAgent = true
+    watcher.engine = 'native'
+    watcher.fps = settings.fps
+    watcher.lastRatio = 0
+    return started
+  }
+
+  /** Stop native sampling and detach the frame listener. */
+  function stopNativeWatch() {
+    if (agentState.offFrame !== null) {
+      agentState.offFrame()
+      agentState.offFrame = null
+    }
+    if (agentState.agent !== null && watcher.runningAgent) {
+      void agentState.agent.stop().catch(() => {})
+    }
+    watcher.runningAgent = false
+    if (watcher.engine === 'native') watcher.engine = ''
+  }
+
+  // Pre-warm the capture agent so the first game_look does not pay the
+  // PowerShell startup and Add-Type compile. Failure is fine: the look path falls back.
+  void getAgent().catch(() => {})
+
+  ctx.effect(() => () => {
+    stopWatcher()
+    stopNativeWatch()
+    const agent = agentState.agent
+    agentState.agent = null
+    if (agent !== null) void agent.dispose()
+    stopOcrService()
+    stopAudioService()
+  })
+
+  ctx.systemPrompt.section({
+    name: 'tool:game-companion',
+    // Just after the computer-use tool guidance, before MCP servers.
+    order: 3050,
+    text: ({ scope, toolSet }) => {
+      if (ctx.tools.get('game_look', scope, toolSet) === undefined) return ''
+      const hint = String(readOption(config, 'interpreterHint', ''))
+      const address = hint ? ` Address the player as ${hint}.` : ''
+      return 'The player is working through a story-driven puzzle game and has given you its screen. '
+        + 'The 盯屏(background watch) switch belongs to the player: never start or stop it on your own initiative, '
+        + 'only when the player explicitly asks you to; while it is off, do not capture the screen, transcribe audio, or wake them. '
+        + 'Call game_look when they ask what you see, when they seem stuck, or when game_watch reports an unpulled change; '
+        + 'read the returned path with read_image before answering anything about the picture. '
+        + 'game_events is the timeline (picture changes, on-screen text, speech, all timestamped): use lastSec for "what just happened" '
+        + 'and game_look with frames:N for a grid of the last few moments when one still picture is not enough. '
+        + 'A wake reply that is worth showing on the desktop pet starts with ' + PET_MARKER + '; a wake reply with nothing to say is just 「无」. '
+        + 'Stay a hint-giver, not a walkthrough: open with what the scene shows and what it implies, ask before escalating, '
+        + 'and give the concrete solution only when they ask for it directly. Never claim to have moved the mouse or pressed a key — you cannot control the game.'
+        + address
+    },
+  })
+
+  ctx.tools.register({
+    name: 'game_look',
+    description:
+      'Capture the current game frame to a PNG and return its path. Call read_image on that path to see the frame; '
+      + 'a frame older than a few seconds is usually stale, so look again rather than answering from an old picture.',
+    parameters: LOOK_PARAMETERS,
+    output: {
+      schema: LOOK_OUTPUT,
+      render: (_args, value) => {
+        const lines = [
+          `Captured "${value.window}" → ${value.path} (${value.width}x${value.height}, ${Math.round(value.bytes / 1024)} KiB). Call read_image on that path to see it.`,
+        ]
+        if (value.text) lines.push(`屏幕文字：${value.text}`)
+        if (value.sheetFrames) lines.push(`这是一张 ${value.sheetFrames} 帧拼图，按时间从旧到新排。`)
+        const recent = value.recent || {}
+        if (Array.isArray(recent.ocr) && recent.ocr.length > 0) {
+          lines.push(`最近 ${recent.seconds} 秒的屏幕文字：`)
+          for (const item of recent.ocr.slice(-8)) lines.push(`  [${item.clock}] ${item.text}`)
+        }
+        if (Array.isArray(recent.speech) && recent.speech.length > 0) {
+          lines.push(`最近 ${recent.seconds} 秒的语音：`)
+          for (const item of recent.speech.slice(-8)) lines.push(`  [${item.clock}] ${item.text}`)
+        }
+        if (recent.motionCount) lines.push(`期间画面变化 ${recent.motionCount} 次。`)
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    async execute(args, exec) {
+      rememberAgent(exec)
+      if (!watcher.running) throw new Error('盯屏未开启：请先在左侧栏打开「盯屏」开关，陪玩功能才会启动。')
+
+      // A contact sheet answers "what just happened" with one picture and one
+      // read_image call, instead of five.
+      if (typeof args.frames === 'number' && args.frames >= 2) {
+        const sheet = await buildSheet(args.frames)
+        return {
+          path: sheet.path,
+          window: '最近 ' + sheet.count + ' 帧拼图',
+          width: 0,
+          height: 0,
+          bytes: sheet.bytes,
+          sheetFrames: sheet.count,
+          recent: recentSummary(args.lastSec === undefined ? 15 : args.lastSec),
+        }
+      }
+
+      const configuredWidth = Math.round(numberOption(readOption(config, 'maxWidth', 1280), 480, 4096, 1280))
+      // 640 is plenty for faces and scenes and costs about half the image tokens;
+      // hd keeps the configured width for small text.
+      const uploadWidth = typeof args.maxWidth === 'number'
+        ? args.maxWidth
+        : args.hd === true
+          ? configuredWidth
+          : Math.min(640, configuredWidth)
+      const target = resolveTarget(config, {
+        mode: args.mode,
+        windowTitle: args.windowTitle,
+        processName: args.processName,
+        region: args.region,
+        maxWidth: uploadWidth,
+      })
+      const dir = framesDir()
+
+      // Fast path: the capture agent grabs and saves a frame in tens of
+      // milliseconds. When the watcher already runs it samples continuously, so
+      // the saved picture is fresh; otherwise the agent is started and stopped
+      // around this single frame.
+      try {
+        const agent = await getAgent()
+        const alreadyRunning = watcher.runningAgent
+        if (!alreadyRunning) {
+          // Raise the window for a one-off look: a hidden or minimised game shows
+          // nothing on screen, and BitBlt can only copy screen pixels.
+          const started = await agent.start({ ...agentOptions(target, 2, 12), raise: true })
+          agentState.dimension = { width: started.w, height: started.h }
+        }
+        try {
+          const saved = await saveFromAgent(agent, target.maxWidth)
+          await pruneFrames(dir, keepFrames())
+          watcher.lastPath = saved.path
+          watcher.lastFrameAt = Date.now()
+          let text = ''
+          if (ocrEngine() !== 'off') {
+            try {
+              const at = Date.now()
+              const ocr = await ocrFrameText(agent)
+              // rapidocr already reads the bottom band, so its y is relative to
+              // that band; Windows OCR reads the whole frame and needs the cut.
+              const forRecord = ocrEngine() === 'windows'
+                ? ocr.lines.filter((line) => typeof line.y !== 'number' || line.y >= 0.5)
+                : ocr.lines
+              recordOcrLines(forRecord, at, 'look')
+              text = ocr.lines
+                .filter((line) => !HOST_UI_RE.test(line.text) && !isNoiseLine(line.text))
+                .map((line) => line.text)
+                .slice(0, 24)
+                .join(' / ')
+                .slice(0, 600)
+            } catch (error) {
+              watcher.error = error instanceof Error ? error.message : String(error)
+            }
+          }
+          // The agent reports the size it actually wrote (cropping changes it).
+          const dimension = agentState.dimension || { width: 0, height: 0 }
+          const width = typeof saved.width === 'number' && saved.width > 0 ? saved.width : dimension.width
+          const height = typeof saved.height === 'number' && saved.height > 0 ? saved.height : dimension.height
+          return {
+            path: saved.path,
+            window: target.mode === 'window'
+              ? (target.windowTitle || target.processName || 'window')
+              : '(full desktop)',
+            width,
+            height,
+            bytes: saved.bytes,
+            text,
+            recent: recentSummary(10),
+          }
+        } finally {
+          if (!alreadyRunning) await agent.stop().catch(() => {})
+        }
+      } catch (error) {
+        // Fall through to the one-shot PowerShell capture (slower, but also
+        // works when the agent cannot start on this machine).
+        watcher.error = error instanceof Error ? error.message : String(error)
+      }
+
+      const payload = await captureFrame({
+        mode: 'capture',
+        target: target.mode,
+        windowTitle: target.windowTitle,
+        processName: target.processName,
+        region: target.region,
+        maxWidth: target.maxWidth,
+        outDir: dir,
+      })
+      await pruneFrames(dir, keepFrames())
+      watcher.lastPath = payload.path
+      watcher.lastFrameAt = Date.now()
+      return {
+        path: payload.path,
+        window: payload.window,
+        width: payload.output.width,
+        height: payload.output.height,
+        bytes: payload.bytes,
+        recent: recentSummary(10),
+      }
+    },
+  })
+
+  /** Watch state snapshot shared by the tool, the sidebar switch, and HTTP. */
+  function watchState() {
+    const target = watcher.settings === null ? resolveTarget(config) : watcher.settings
+    const lastChangeAge = ageMs(watcher.lastChangeAt)
+    return {
+      running: watcher.running,
+      mode: target.mode,
+      windowTitle: target.windowTitle || '',
+      processName: target.processName || '',
+      samples: watcher.samples,
+      changes: watcher.changes,
+      engine: watcher.engine,
+      audioRunning: watcher.audioRunning,
+      notifies: watcher.notifyCount,
+      inbound: inboxDepth(),
+      pet: {
+        backend: petBackendKind(),
+        said: watcher.petSaid,
+        ...(watcher.petError ? { error: watcher.petError } : {}),
+      },
+      banter: { mode: banterMode(), count: watcher.banterCount },
+      ...(lastChangeAge === null ? {} : { lastChangeAgeSeconds: Math.round(lastChangeAge / 1000) }),
+      ...(watcher.error ? { error: watcher.error } : {}),
+    }
+  }
+
+  /**
+   * The master switch: 盯屏开启 starts sampling (native engine, PowerShell
+   * fallback) and, when an audio source is configured, the audio channel with
+   * it. Every other capability (OCR text events, ASR, change notices) rides on
+   * this sampler, so switching it off effectively parks the companion.
+   */
+  async function startWatching(overrides = {}) {
+    stopWatcher()
+    stopNativeWatch()
+    const target = resolveTarget(config, {
+      mode: overrides.mode,
+      windowTitle: overrides.windowTitle,
+      processName: overrides.processName,
+    })
+    watcher.settings = {
+      mode: target.mode,
+      windowTitle: target.windowTitle,
+      processName: target.processName,
+      region: target.region,
+      intervalMs: Math.round(numberOption(readOption(config, 'intervalMs', 1500), 500, 60000, 1500)),
+      fps: fpsOption(),
+      changeThreshold: typeof overrides.threshold === 'number' && Number.isFinite(overrides.threshold)
+        ? Math.min(1, Math.max(0.001, overrides.threshold))
+        : numberOption(readOption(config, 'changeThreshold', 0.03), 0.001, 1, 0.03),
+      minGapMs: Math.round(numberOption(readOption(config, 'minGapMs', 3000), 0, 600000, 3000)),
+      maxWidth: target.maxWidth,
+    }
+    watcher.samples = 0
+    watcher.changes = 0
+    watcher.lastChangeAt = 0
+    watcher.lastFrameAt = 0
+    watcher.lastCells = null
+    watcher.lastPath = ''
+    watcher.lastRatio = 0
+    watcher.frames = []
+    watcher.error = ''
+    watcher.lastTickAt = 0
+    watcher.textEvents = []
+    watcher.lastText = ''
+    watcher.notifyAt = 0
+    watcher.dataNoticeAt = 0
+    watcher.notifySkipped = 0
+    watcher.wakeImages = 0
+    watcher.lastImageWakeAt = 0
+    watcher.lastWakeAt = 0
+    watcher.petSaid = 0
+    watcher.petLastText = ''
+    watcher.petError = ''
+    watcher.linesSinceBanter = 0
+    watcher.lastBanterAt = 0
+    watcher.banterCount = 0
+    watcher.notifyCount = 0
+    watcher.notifyWindowStart = 0
+    watcher.notifyMisses = 0
+    watcher.notifyExhausted = false
+    watcher.lastAgentCallAt = 0
+    watcher.ocrBusy = false
+    // A fresh session starts a fresh timeline; cursors from the previous run
+    // would point at ids that no longer exist. Capacity is re-read here, so a
+    // changed eventCapacity takes effect the next time 盯屏 is switched on.
+    watcher.queue = createEventQueue({ capacity: eventCapacity() })
+    watcher.seenLines = new Map()
+    watcher.repeatCounts = new Map()
+    watcher.mutedRepeats = new Set()
+    watcher.ocrBands = []
+    void cleanupOcrBands()
+    watcher.generation += 1
+    watcher.running = true
+    try {
+      await startNativeWatch(watcher.settings)
+    } catch (error) {
+      watcher.runningAgent = false
+      watcher.engine = 'powershell'
+      watcher.fps = 0
+      watcher.error = error instanceof Error ? error.message : String(error)
+      armSamplerLoop()
+    }
+    if (audioSource() !== '') {
+      try {
+        await startAudioCapture()
+      } catch (error) {
+        watcher.audioError = error instanceof Error ? error.message : String(error)
+      }
+    }
+    return watchState()
+  }
+
+  /** The master switch, off side: stop sampling, audio, and speech. */
+  async function stopWatching() {
+    stopNativeWatch()
+    stopWatcher()
+    await stopAudioCapture().catch(() => {})
+    // 关就是真的关：把音频/转写服务进程也一起收掉，后台不留任何采集通道。
+    stopAudioService()
+    watcher.audioRunning = false
+    watcher.audioEvents = []
+    watcher.lastAudioTag = ''
+    watcher.asrNextId = 0
+    watcher.ocrBusy = false
+    await cleanupOcrBands()
+    return watchState()
+  }
+
+  ctx.tools.register({
+    name: 'game_watch',
+    description:
+      'Inspect the background screen sampler. It can only be switched on or off by the player from the sidebar 盯屏 switch, so this tool never starts or '
+      + 'stops it — while the switch is off nothing is sampled at all. While running the sampler compares a coarse colour grid every few seconds '
+      + 'and saves a frame only when the scene actually changes, so an idle menu screen costs nothing. '
+      + 'Status reports the target, how long ago the scene last moved, and which frame is newest; read that frame with read_image.',
+    parameters: WATCH_PARAMETERS,
+    output: {
+      schema: WATCH_OUTPUT,
+      render: (_args, value) => {
+        const latest = value.latestPath ? `最新一帧：${value.latestPath}` : '还没有保存任何帧'
+        const lastChange = describeAge(
+          value.lastChangeAgeSeconds === undefined ? null : value.lastChangeAgeSeconds * 1000,
+        )
+        const lastTick = value.lastTickAgeSeconds === undefined
+          ? ''
+          : `；最近一次采样 ${describeAge(value.lastTickAgeSeconds * 1000)}`
+        const failure = value.error ? `；截图失败：${value.error}` : ''
+        const where = value.mode === 'window' ? '窗口' : '全屏'
+        const engineLabel = value.engine === 'native' ? `原生 ${value.fps ?? '?'}fps` : value.engine === 'powershell' ? 'PowerShell 慢速' : ''
+        const textLabel = (value.textEvents ? `、文字事件 ${value.textEvents} 条` : '')
+          + (value.notifies ? `、主动提醒 ${value.notifies} 条` : '')
+          + (value.wakeImages ? `（附图 ${value.wakeImages} 条）` : '')
+        const recentText = value.recentText ? `\n最近识别到的文字：${value.recentText}` : ''
+        const inbound = value.inbound || {}
+        const queued = Number(inbound.total) || 0
+        const imageNote = `\n附图唤醒：${wakeImageSupport() ? (wakeWithImage() ? '可用' : '已关闭') : '此 Host 不支持'}${value.wakeImages ? ` · 已发 ${value.wakeImages} 条` : ''}`
+        const petNote = value.pet && value.pet.backend !== 'off'
+          ? `\n宠物：${value.pet.backend}${value.pet.said ? ` · 已说 ${value.pet.said} 句` : ''}${value.pet.error ? ` · 失败：${value.pet.error}` : ''}`
+          : ''
+        const banterNote = value.banter && value.banter.mode !== 'off'
+          ? `\n吐槽：开（按台词${value.banter.count ? ` · 已说 ${value.banter.count} 次` : ''}）`
+          : ''
+        const backlog = queued > 0
+          ? `\n排队：本轮 ${inbound.nextTurn ?? 0} 条、下一步 ${inbound.nextStep ?? 0} 条（其中插件提醒 ${inbound.plugin ?? 0} 条）${value.skipped ? `；已跳过 ${value.skipped} 次唤醒` : ''}`
+          : (value.skipped ? `\n已跳过 ${value.skipped} 次唤醒（会话在忙）` : '')
+        return [{
+          type: 'text',
+          text: (value.running
+            ? `正在盯屏（${where}${engineLabel ? ' · ' + engineLabel : ''}）：采样 ${value.samples} 次、场景变化 ${value.changes} 次${textLabel}，最近一次变化 ${lastChange}${lastTick}。${latest}${failure}`
+            : `未在盯屏（${where}，累计采样 ${value.samples} 次、变化 ${value.changes} 次${textLabel}）。${latest}${failure}`)
+            + ` · build ${value.build}` + backlog + imageNote + petNote + banterNote + recentText,
+        }]
+      },
+    },
+    async execute(args, exec) {
+      rememberAgent(exec)
+      // 盯屏只由玩家在左侧栏手动开关：这个工具只能查状态，不能启停。
+      if (args.action !== 'status') {
+        throw new Error('盯屏只能由玩家在左侧栏手动开启或关闭，工具无法启停。')
+      }
+
+      const lastChangeAge = ageMs(watcher.lastChangeAt)
+      const newestFrameAge = ageMs(watcher.lastFrameAt)
+      const lastTickAge = ageMs(watcher.lastTickAt)
+      return {
+        running: watcher.running,
+        mode: watcher.settings === null ? resolveTarget(config).mode : watcher.settings.mode,
+        samples: watcher.samples,
+        changes: watcher.changes,
+        latestPath: watcher.lastPath,
+        engine: watcher.engine,
+        textEvents: watcher.textEvents.length,
+        notifies: watcher.notifyCount,
+        skipped: watcher.notifySkipped,
+        wakeImages: watcher.wakeImages,
+        pet: {
+          backend: petBackendKind(),
+          said: watcher.petSaid,
+          ...(watcher.petError ? { error: watcher.petError } : {}),
+        },
+        banter: { mode: banterMode(), count: watcher.banterCount },
+        inbound: inboxDepth(),
+        ...(watcher.audioRunning ? { audioTags: watcher.lastAudioTag || '' } : {}),
+        ...(watcher.lastText ? { recentText: watcher.lastText } : {}),
+        ...(watcher.fps > 0 ? { fps: watcher.fps } : {}),
+        ...(lastChangeAge === null ? {} : { lastChangeAgeSeconds: Math.round(lastChangeAge / 1000) }),
+        ...(newestFrameAge === null ? {} : { newestFrameAgeSeconds: Math.round(newestFrameAge / 1000) }),
+        ...(lastTickAge === null ? {} : { lastTickAgeSeconds: Math.round(lastTickAge / 1000) }),
+        build: BUILD,
+        ...(watcher.error ? { error: watcher.error } : {}),
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'game_events',
+    description:
+      'Read the timeline the sampler has been building: picture changes, recognized on-screen text, and speech, all with timestamps '
+      + 'and a shared id. Use lastSec for "what was said just now" (e.g. 10), or sinceId to continue where the last read stopped. '
+      + 'It returns immediately by default — do not call it in a loop to "keep watching"; that costs a turn per call.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        sinceId: { type: 'number', description: 'The nextId from the previous read; omit for a first read.' },
+        lastSec: { type: 'number', description: 'Only events from the last N seconds (overrides sinceId).' },
+        wait: { type: 'number', description: 'Long-poll up to this many seconds (0–30). Defaults to 0: return at once.' },
+        limit: { type: 'number', description: 'Maximum events to return; defaults to 60.' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          events: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          nextId: { type: 'number' },
+          staleSince: { type: 'boolean' },
+          quiet: { type: 'boolean' },
+          pending: { type: 'number' },
+          timedOut: { type: 'boolean' },
+          counts: { type: 'object', additionalProperties: true },
+        },
+        required: ['events', 'nextId'],
+      },
+      render: (_args, value) => {
+        if (value.events.length === 0) {
+          return [{
+            type: 'text',
+            text: value.staleSince
+              ? '这些事件已经被淘汰了（缓冲只留最近 500 条），从头给的是还保留的部分。'
+              : `没有新事件（此刻很安静）${value.pending ? `，还有 ${value.pending} 条待读` : ''}。`,
+          }]
+        }
+        const label = { motion: '画面', ocr: '字幕', speech: '声音' }
+        const lines = value.events.map((event) => {
+          const clock = new Date(event.at).toTimeString().slice(0, 8)
+          return `[${clock}] ${label[event.kind] || event.kind}：${event.text || ''}`
+        })
+        return [{ type: 'text', text: lines.join('\n') + `\n（nextId = ${value.nextId}）` }]
+      },
+    },
+    async execute(args, exec) {
+      rememberAgent(exec)
+      // Reading the timeline is not capture: it stays available after the switch
+      // is turned off, so "what did we see earlier" can still be answered.
+      if (watcher.queue === null) throw new Error('事件队列还没有建立，稍后再试。')
+      const limit = Math.max(1, Math.min(200, Math.round(Number(args.limit) || 60)))
+      const sinceId = Number.isFinite(args.sinceId) ? args.sinceId : null
+      const waitSec = Number.isFinite(args.wait) ? Math.max(0, Math.min(30, args.wait)) : 0
+      const read = waitSec > 0
+        ? await watcher.queue.wait({ sinceId, waitMs: waitSec * 1000, limit })
+        : watcher.queue.read({
+          sinceId,
+          lastSec: Number.isFinite(args.lastSec) ? args.lastSec : 0,
+          limit,
+        })
+      const counts = {}
+      for (const event of read.events) counts[event.kind] = (counts[event.kind] || 0) + 1
+      return {
+        events: read.events,
+        nextId: read.nextId,
+        staleSince: Boolean(read.staleSince),
+        quiet: Boolean(read.quiet),
+        pending: Number(read.pending) || 0,
+        timedOut: Boolean(read.timedOut),
+        counts,
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'game_audio',
+    description:
+      'Inspect or control the game-audio channel. It captures the system output (WASAPI loopback, i.e. the game sound) or a microphone and turns '
+      + 'loudness, bass share, tempo and silence into coarse atmosphere tags — there is no speech recognition yet. '
+      + 'Status reports the configured source, whether capture runs, and the most recent feature events with timestamps; '
+      + 'use those to judge whether the game is tense, calm, quiet or building up.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'start', 'stop'],
+          description: 'start begins capturing with the configured source; stop ends it; status reports without changing it.',
+        },
+        device: {
+          type: 'string',
+          description: 'On start: override the configured input. Use loopback for the default system output, default for the default microphone, or a device index from the audio-devices list.',
+        },
+      },
+      required: ['action'],
+    },
+    output: {
+      schema: AUDIO_OUTPUT,
+      render: (_args, value) => {
+        const lines = [
+          `音频：${value.running ? '采集中' : '未采集'}（来源：${value.source || '未配置'}${value.device ? '，设备：' + value.device : ''}）`,
+        ]
+        for (const event of value.events || []) {
+          const when = new Date(event.t).toLocaleTimeString('zh-CN', { hour12: false })
+          const tags = Array.isArray(event.tags) ? event.tags.join('/') : ''
+          lines.push(`  ${when} 响度 ${event.db}dB · 低频 ${event.bass} · ${event.bpm ? event.bpm + 'BPM · ' : ''}${tags}`)
+        }
+        if (value.error) lines.push(`错误：${value.error}`)
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    async execute(args, exec) {
+      rememberAgent(exec)
+      const action = args.action
+      if (action === 'start' && !watcher.running) throw new Error('盯屏未开启：请先在左侧栏打开「盯屏」开关。')
+      let error = ''
+      if (action === 'start') {
+        try {
+          await startAudioCapture(typeof args.device === 'string' && args.device !== '' ? args.device : undefined)
+        } catch (failure) {
+          error = failure instanceof Error ? failure.message : String(failure)
+          watcher.audioError = error
+        }
+      } else if (action === 'stop') {
+        await stopAudioCapture()
+      } else if (!watcher.running) {
+        // 盯屏关闭：不拉起音频服务、不读取任何采集状态，只报空闲。
+        watcher.audioRunning = false
+        watcher.audioEvents = []
+        watcher.lastAudioTag = ''
+      } else {
+        // Read the sidecar directly: the in-memory cache can belong to an older
+        // plugin instance, and the service is the single source of truth.
+        try {
+          await ensureAudioService()
+          const health = await fetch(`${audioUrl()}/health`, { signal: AbortSignal.timeout(4000) }).then((r) => r.json())
+          const payload = await fetch(`${audioUrl()}/events?since=0`, { signal: AbortSignal.timeout(4000) }).then((r) => r.json())
+          watcher.audioRunning = Boolean(health.running)
+          watcher.audioDevice = health.device ? String(health.device.name) : ''
+          watcher.audioEvents = Array.isArray(payload.events) ? payload.events.slice(-6) : []
+          watcher.audioError = health.error || payload.error || ''
+        } catch (failure) {
+          watcher.audioError = failure instanceof Error ? failure.message : String(failure)
+          watcher.audioRunning = false
+        }
+      }
+      return {
+        running: watcher.audioRunning,
+        source: audioSource() || '',
+        ...(watcher.audioDevice ? { device: watcher.audioDevice } : {}),
+        events: watcher.audioEvents.slice(-6),
+        ...(watcher.audioError || error ? { error: watcher.audioError || error } : {}),
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'game_speech',
+    description:
+      'Inspect or control the speech-to-text channel. It cuts the captured audio (game sound or microphone) into utterances with a silence detector '
+      + 'and transcribes each one with the configured backend: local faster-whisper by default, or any OpenAI-compatible /audio/transcriptions endpoint. '
+      + 'Status lists the most recent transcript lines with timestamps and per-utterance latency.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'start', 'stop'],
+          description: 'start begins capture plus transcription with the configured inputs; stop ends them; status reports without changing anything.',
+        },
+      },
+      required: ['action'],
+    },
+    output: {
+      schema: SPEECH_OUTPUT,
+      render: (_args, value) => {
+        const lines = [
+          '语音转写：' + (value.running ? (value.loading ? '模型加载中' : '运行中') : '未运行')
+            + '（引擎：' + (value.engine || '未配置') + '）',
+        ]
+        for (const event of value.events || []) {
+          const when = new Date(event.t).toLocaleTimeString('zh-CN', { hour12: false })
+          const label = event.source === 'ocr' ? '字幕' : event.source === 'subtitle' ? '画面文字' : '语音'
+          const timing = event.durSec ? ' [' + event.durSec + 's / ' + event.ms + 'ms]' : ''
+          const swapped = event.asrText && event.asrText !== event.text ? '（语音作「' + String(event.asrText).slice(0, 40) + '」）' : ''
+          lines.push('  ' + when + timing + ' ' + label + '：' + event.text + swapped)
+        }
+        if (value.error) lines.push('错误：' + value.error)
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    async execute(args, exec) {
+      rememberAgent(exec)
+      const action = args.action
+      if (action === 'start') {
+        if (!watcher.running) throw new Error('盯屏未开启：请先在左侧栏打开「盯屏」开关，语音转写才会启动。')
+        try { await startAudioCapture() } catch (error) { watcher.audioError = error instanceof Error ? error.message : String(error) }
+      } else if (action === 'stop') {
+        await stopAudioCapture()
+      }
+      // 盯屏关闭：不拉起音频/转写服务，也不读采集状态。
+      if (!watcher.running) {
+        return { running: false, loading: false, engine: asrEngine(), events: [] }
+      }
+      let status = { running: false, loading: false, engine: asrEngine(), error: '' }
+      let events = []
+      try {
+        await ensureAudioService()
+        status = await fetch(audioUrl() + '/asr/status', { signal: AbortSignal.timeout(4000) }).then((r) => r.json())
+        const payload = await fetch(audioUrl() + '/asr/events?since=0', { signal: AbortSignal.timeout(4000) }).then((r) => r.json())
+        const asrEvents = Array.isArray(payload.events) ? payload.events.slice(-6) : []
+        // Subtitles seen by the change sampler in the same window, used to
+        // correct transcripts (OCR reads the exact characters).
+        const subtitles = watcher.textEvents.map((event) => ({ at: event.at, text: event.text }))
+        const fused = fuseSpeechWithSubtitles(asrEvents, subtitles)
+        const usedSubtitles = new Set(fused.filter((event) => event.source === 'ocr').map((event) => normalizeForCompare(event.text)))
+        const unmatched = subtitles
+          .filter((subtitle) => !usedSubtitles.has(normalizeForCompare(subtitle.text)))
+          .filter((subtitle) => asrEvents.length === 0 || subtitle.at >= (Number(asrEvents[0].t) || 0) - 8000)
+          .map((subtitle) => ({
+            id: 0,
+            t: subtitle.at,
+            durSec: 0,
+            ms: 0,
+            text: subtitle.text,
+            source: 'subtitle',
+          }))
+        events = [...fused, ...unmatched].sort((left, right) => (left.t || 0) - (right.t || 0)).slice(-8)
+      } catch (error) {
+        status.error = error instanceof Error ? error.message : String(error)
+      }
+      return {
+        running: Boolean(status.running),
+        loading: Boolean(status.loading),
+        engine: status.engine || asrEngine(),
+        events,
+        ...(status.error ? { error: String(status.error) } : {}),
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'game_config',
+    description:
+      'Inspect or change this plugin\'s own configuration. Use action `status` to check that the Host serves the plugin\'s settings namespace '
+      + '(the configuration page needs it) and to read the current capture mode and targets. Use action `set` to persist new values; it has the '
+      + 'same effect as saving the configuration page, and every field is applied live.',
+    parameters: CONFIG_PARAMETERS,
+    output: {
+      schema: CONFIG_OUTPUT,
+      render: (_args, value) => {
+        const lines = [
+          `schema=${value.schemaLoaded ? 'loaded' : 'missing'} from ${value.schemaSource}; host namespace=${value.namespace ? 'served' : 'NOT served'}`,
+          `values: mode=${value.values?.captureMode ?? '?'}, title=${JSON.stringify(value.values?.windowTitle ?? '')}, process=${JSON.stringify(value.values?.processName ?? '')}, interval=${value.values?.intervalMs ?? '?'}ms, threshold=${value.values?.changeThreshold ?? '?'}, notify=${value.values?.autoNotify ? (value.values?.notifyUnlimited ? '实时·不限条数' : '限 ' + (value.values?.notifyMaxPer10Min ?? '?') + ' 条/10 分钟') : 'off'}${value.values?.autoNotify ? ` (间隔 ${value.values?.notifyMinGapMs ?? '?'}ms)` : ''}`,
+          `保留：磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条 · OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`,
+          `唤醒：${value.values?.autoNotify ? '开' : '关'} · ${value.values?.useCustomWakePrompt ? '自定义提示词' : '默认提示词'}${value.values?.useCustomWakePrompt && value.values?.wakePrompt ? '（' + String(value.values.wakePrompt).slice(0, 24) + '…）' : ''} · 间隔 ${Math.round(notifyMinGapMs() / 1000)} 秒`,
+        ]
+        if (value.applied === true) lines.unshift('配置已保存并立即生效。')
+        if (value.message) lines.push(value.message)
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    async execute(args, exec) {
+      rememberAgent(exec)
+      /** Current plain values of the fields this tool knows. */
+      const current = () => ({
+        captureMode: readOption(config, 'captureMode', 'screen') === 'window' ? 'window' : 'screen',
+        windowTitle: String(readOption(config, 'windowTitle', '')),
+        processName: String(readOption(config, 'processName', '')),
+        intervalMs: Math.round(numberOption(readOption(config, 'intervalMs', 1500), 500, 60000, 1500)),
+        changeThreshold: numberOption(readOption(config, 'changeThreshold', 0.03), 0.001, 1, 0.03),
+        keepFrames: keepFrames(),
+        frameHistory: frameHistory(),
+        eventCapacity: eventCapacity(),
+        keepTextEvents: keepTextEvents(),
+        keepOcrBands: keepOcrBands(),
+        ocrBatchSize: ocrBatchSize(),
+        muteAfter: muteAfter(),
+        autoNotify: autoNotify(),
+        useCustomWakePrompt: useCustomWakePrompt(),
+        wakePrompt: wakePrompt(),
+        petBackend: petBackendKind(),
+        petEndpoint: petEndpoint(),
+        petName: petName(),
+        petDurationMs: petDurationMs(),
+        petMaxChars: petMaxChars(),
+        petOnlyMarked: petOnlyMarked(),
+        petSpeak: petSpeak(),
+        petWithFrame: petWithFrame(),
+        banterMode: banterMode(),
+        banterEverySec: banterEverySec(),
+        banterWindowSec: banterWindowSec(),
+        notifyMinGapMs: notifyMinGapMs(),
+        notifyUnlimited: notifyUnlimited(),
+        notifyMaxPer10Min: notifyMaxPer10Min(),
+      })
+
+      // The settings service is optional: without it the page cannot render, but
+      // the tools and this fallback still work.
+      let namespaces = []
+      let served = false
+      const settings = ctx.get('settings')
+      if (settings && typeof settings.describe === 'function') {
+        try {
+          const rows = settings.describe()
+          namespaces = rows.map(row => String(row.ns))
+          served = namespaces.includes('game-companion')
+        } catch (error) {
+          namespaces = [`describe failed: ${error instanceof Error ? error.message : String(error)}`]
+        }
+      }
+      const schemaLoaded = Config !== undefined
+
+      if (args.action === 'status') {
+        return {
+          namespace: served,
+          schemaLoaded,
+          schemaSource,
+          values: current(),
+          namespaces: namespaces.slice(0, 60),
+          message: served
+            ? '配置页可用。'
+            : 'Host 没有暴露配置命名空间，配置页会显示“不可用”；可用 action=set 直接写入作为兜底。',
+        }
+      }
+
+      const patch = {}
+      if (args.captureMode === 'screen' || args.captureMode === 'window') patch.captureMode = args.captureMode
+      if (typeof args.windowTitle === 'string') patch.windowTitle = args.windowTitle
+      if (typeof args.processName === 'string') patch.processName = args.processName
+      if (typeof args.intervalMs === 'number') patch.intervalMs = Math.round(numberOption(args.intervalMs, 500, 60000, 1500))
+      if (typeof args.changeThreshold === 'number') patch.changeThreshold = numberOption(args.changeThreshold, 0.001, 1, 0.03)
+      if (typeof args.keepFrames === 'number') patch.keepFrames = Math.round(numberOption(args.keepFrames, 1, 200, 60))
+      if (typeof args.frameHistory === 'number') patch.frameHistory = Math.round(numberOption(args.frameHistory, 2, 200, 60))
+      if (typeof args.eventCapacity === 'number') patch.eventCapacity = Math.round(numberOption(args.eventCapacity, 50, 5000, 500))
+      if (typeof args.keepTextEvents === 'number') patch.keepTextEvents = Math.round(numberOption(args.keepTextEvents, 20, 2000, 200))
+      if (typeof args.keepOcrBands === 'number') patch.keepOcrBands = Math.round(numberOption(args.keepOcrBands, 2, 12, 6))
+      if (typeof args.ocrBatchSize === 'number') patch.ocrBatchSize = Math.round(numberOption(args.ocrBatchSize, 1, 6, 3))
+      if (typeof args.muteAfter === 'number') patch.muteAfter = Math.round(numberOption(args.muteAfter, 2, 20, 3))
+      if (typeof args.autoNotify === 'boolean') patch.autoNotify = args.autoNotify
+      if (typeof args.useCustomWakePrompt === 'boolean') patch.useCustomWakePrompt = args.useCustomWakePrompt
+      if (typeof args.wakePrompt === 'string') patch.wakePrompt = args.wakePrompt.slice(0, 300)
+      if (args.petBackend === 'off' || args.petBackend === 'dsh-pet' || args.petBackend === 'webhook') patch.petBackend = args.petBackend
+      if (typeof args.petEndpoint === 'string') patch.petEndpoint = args.petEndpoint.trim()
+      if (typeof args.petName === 'string') patch.petName = args.petName.trim() || 'main'
+      if (typeof args.petDurationMs === 'number') patch.petDurationMs = Math.round(numberOption(args.petDurationMs, 1000, 60000, 8000))
+      if (typeof args.petMaxChars === 'number') patch.petMaxChars = Math.round(numberOption(args.petMaxChars, 20, 300, 80))
+      if (typeof args.petOnlyMarked === 'boolean') patch.petOnlyMarked = args.petOnlyMarked
+      if (typeof args.petSpeak === 'boolean') patch.petSpeak = args.petSpeak
+      if (typeof args.petWithFrame === 'boolean') patch.petWithFrame = args.petWithFrame
+      if (args.banterMode === 'off' || args.banterMode === 'lines') patch.banterMode = args.banterMode
+      if (typeof args.banterEverySec === 'number') patch.banterEverySec = Math.round(numberOption(args.banterEverySec, 30, 600, 90))
+      if (typeof args.banterWindowSec === 'number') patch.banterWindowSec = Math.round(numberOption(args.banterWindowSec, 10, 120, 30))
+      if (typeof args.notifyMinGapMs === 'number') patch.notifyMinGapMs = Math.round(numberOption(args.notifyMinGapMs, 0, 3600000, 45000))
+      if (typeof args.notifyUnlimited === 'boolean') patch.notifyUnlimited = args.notifyUnlimited
+      if (typeof args.notifyMaxPer10Min === 'number') patch.notifyMaxPer10Min = Math.round(numberOption(args.notifyMaxPer10Min, 0, 1000, 10))
+      if (Object.keys(patch).length === 0) {
+        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, useCustomWakePrompt, wakePrompt, notifyMinGapMs, notifyUnlimited or notifyMaxPer10Min')
+      }
+
+      const editor = ctx.get('configEditor')
+      const entry = ctx.fiber === undefined ? undefined : ctx.fiber.entry
+      if (editor === undefined || typeof editor.edit !== 'function' || entry === undefined) {
+        throw new Error('this profile cannot persist configuration: no config editor or plugin entry is available')
+      }
+      await editor.edit(entry, existing => ({ ...(existing ?? {}), ...patch }))
+      return {
+        namespace: served,
+        schemaLoaded,
+        schemaSource,
+        applied: true,
+        values: { ...current(), ...patch },
+        namespaces: namespaces.slice(0, 60),
+        message: served ? '配置页与工具都会读取新值。' : '已直接写入 profile；配置页仍不可用。',
+      }
+    },
+  })
+
+  // The configuration page's dropdowns need the live window list, and the page
+  // is a browser surface with no tool access. One exact route on the bare
+  // webServer serves it; exact routes bypass the /api fence, so this handler
+  // admits loopback peers only — the Desktop page always is one.
+  ctx.inject(['webServer'], (webCtx) => {
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: '/dsh-game-companion/targets',
+      handler: (request, response) => {
+        const remote = String(request.socket === undefined ? '' : request.socket.remoteAddress ?? '')
+        const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
+        const sendJson = (status, body) => {
+          response.writeHead(status, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          response.end(JSON.stringify(body))
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          response.writeHead(405, { allow: 'GET' })
+          response.end()
+          return
+        }
+        if (!loopback) {
+          sendJson(403, { windows: [], error: 'this endpoint only answers loopback peers' })
+          return
+        }
+        void listWindows({ all: String(request.url ?? '').includes('detail=1') })
+          .then((windows) => sendJson(200, { windows }))
+          .catch((error) => sendJson(500, {
+            windows: [],
+            error: error instanceof Error ? error.message : String(error),
+          }))
+      },
+    }))
+
+    // Sidebar master switch: read and flip the 盯屏 state.
+    const readJsonBody = (request) => new Promise((resolve) => {
+      let raw = ''
+      request.on('data', (chunk) => { raw += chunk })
+      request.on('end', () => {
+        try { resolve(raw === '' ? {} : JSON.parse(raw)) } catch { resolve({}) }
+      })
+      request.on('error', () => resolve({}))
+    })
+
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: '/dsh-game-companion/watch-state',
+      handler: (request, response) => {
+        const sendJson = (status, body) => {
+          response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          response.end(JSON.stringify(body))
+        }
+        void sendJson(200, watchState())
+      },
+    }))
+
+    // Event timeline for the outside world (a phone panel, a script, the
+    // configuration page): same semantics as game_events, long poll included.
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: '/dsh-game-companion/events',
+      handler: (request, response) => {
+        const remote = String(request.socket === undefined ? '' : request.socket.remoteAddress ?? '')
+        const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
+        const sendJson = (status, body) => {
+          response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          response.end(JSON.stringify(body))
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          response.writeHead(405, { allow: 'GET' })
+          response.end()
+          return
+        }
+        if (!loopback) {
+          sendJson(403, { events: [], error: 'this endpoint only answers loopback peers' })
+          return
+        }
+        const url = new URL(String(request.url ?? '/'), 'http://127.0.0.1')
+        const number = (name) => {
+          const raw = url.searchParams.get(name)
+          const value = Number(raw)
+          return raw !== null && Number.isFinite(value) ? value : null
+        }
+        void (async () => {
+          try {
+            if (watcher.queue === null || !watcher.running) {
+              sendJson(200, { events: [], nextId: 0, quiet: true, running: false })
+              return
+            }
+            const waitSec = Math.max(0, Math.min(30, number('wait') ?? 0))
+            const sinceId = number('sinceId')
+            const lastSec = number('lastSec')
+            const state = waitSec > 0
+              ? await watcher.queue.wait({ sinceId, waitMs: waitSec * 1000, limit: 100 })
+              : watcher.queue.read({ sinceId, lastSec: lastSec ?? 0, limit: 100 })
+            sendJson(200, { ...state, running: true })
+          } catch (error) {
+            sendJson(500, { events: [], error: error instanceof Error ? error.message : String(error) })
+          }
+        })()
+      },
+    }))
+
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: '/dsh-game-companion/watch-toggle',
+      handler: (request, response) => {
+        const remote = String(request.socket === undefined ? '' : request.socket.remoteAddress ?? '')
+        const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
+        const sendJson = (status, body) => {
+          response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          response.end(JSON.stringify(body))
+        }
+        if (request.method !== 'POST') {
+          response.writeHead(405, { allow: 'POST' })
+          response.end()
+          return
+        }
+        if (!loopback) {
+          sendJson(403, { running: false, error: 'this endpoint only answers loopback peers' })
+          return
+        }
+        void (async () => {
+          const body = await readJsonBody(request)
+          try {
+            const state = body && body.enabled === true ? await startWatching() : await stopWatching()
+            sendJson(200, state)
+          } catch (error) {
+            sendJson(500, { running: watcher.running, error: error instanceof Error ? error.message : String(error) })
+          }
+        })()
+      },
+    }))
+
+    // Live audio level for the configuration page's meter.
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: '/dsh-game-companion/audio-level',
+      handler: (request, response) => {
+        const remote = String(request.socket === undefined ? '' : request.socket.remoteAddress ?? '')
+        const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
+        const sendJson = (status, body) => {
+          response.writeHead(status, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          response.end(JSON.stringify(body))
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          response.writeHead(405, { allow: 'GET' })
+          response.end()
+          return
+        }
+        if (!loopback) {
+          sendJson(403, { running: false, error: 'this endpoint only answers loopback peers' })
+          return
+        }
+        void (async () => {
+          try {
+            // 盯屏关闭时不拉 sidecar：没有采集就没有电平可读。
+            if (!watcher.running) {
+              sendJson(200, { running: false, level: null })
+              return
+            }
+            await ensureAudioService()
+            const upstream = await fetch(`${audioUrl()}/level`, { signal: AbortSignal.timeout(4000) })
+            if (!upstream.ok) throw new Error(`audio sidecar answered HTTP ${upstream.status}`)
+            sendJson(200, await upstream.json())
+          } catch (error) {
+            sendJson(500, { running: false, error: error instanceof Error ? error.message : String(error) })
+          }
+        })()
+      },
+    }))
+
+    // Newest frame as a plain image URL: the pet window (or any other display)
+    // can show it without knowing the frames directory.
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: '/dsh-game-companion/frame.png',
+      handler: (request, response) => {
+        const remote = String(request.socket === undefined ? '' : request.socket.remoteAddress ?? '')
+        const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          response.writeHead(405, { allow: 'GET' })
+          response.end()
+          return
+        }
+        if (!loopback || watcher.lastPath === '') {
+          response.writeHead(404, { 'cache-control': 'no-store' })
+          response.end()
+          return
+        }
+        void (async () => {
+          try {
+            const bytes = await readFile(watcher.lastPath)
+            response.writeHead(200, {
+              'content-type': 'image/png',
+              'content-length': String(bytes.length),
+              'cache-control': 'no-store',
+            })
+            response.end(bytes)
+          } catch {
+            response.writeHead(404, { 'cache-control': 'no-store' })
+            response.end()
+          }
+        })()
+      },
+    }))
+
+    // Audio device list for the configuration page's input picker.
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: '/dsh-game-companion/audio-devices',
+      handler: (request, response) => {
+        const remote = String(request.socket === undefined ? '' : request.socket.remoteAddress ?? '')
+        const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
+        const sendJson = (status, body) => {
+          response.writeHead(status, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          response.end(JSON.stringify(body))
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          response.writeHead(405, { allow: 'GET' })
+          response.end()
+          return
+        }
+        if (!loopback) {
+          sendJson(403, { loopback: [], input: [], error: 'this endpoint only answers loopback peers' })
+          return
+        }
+        void (async () => {
+          try {
+            await ensureAudioService()
+            const response2 = await fetch(`${audioUrl()}/devices`, { signal: AbortSignal.timeout(10000) })
+            if (!response2.ok) throw new Error(`audio sidecar answered HTTP ${response2.status}`)
+            sendJson(200, await response2.json())
+          } catch (error) {
+            sendJson(500, {
+              loopback: [],
+              input: [],
+              error: error instanceof Error ? error.message : String(error),
+            })
+          }
+        })()
+      },
+    }))
+  })
+
+  // 盯屏开关是陪玩功能唯一的入口：插件加载时**不**启动任何采集，即使配置里已经
+  // 填了音频来源；配置改动也只在盯屏开启时才跟随启停音频通道。关闭状态下改配置
+  // 不会拉起音频/转写服务，开启时 startWatching 会按最新配置启动。
+  let appliedAudioSource = audioSource()
+  ctx.on('settings/document-updated', (namespace) => {
+    if (namespace !== 'game-companion') return
+    const next = audioSource()
+    if (next === appliedAudioSource) return
+    appliedAudioSource = next
+    if (!watcher.running) return
+    if (next === '') {
+      void stopAudioCapture()
+    } else {
+      void startAudioCapture().catch((error) => {
+        watcher.audioError = error instanceof Error ? error.message : String(error)
+      })
+    }
+  })
+
+  /**
+   * One sampler pass: probe, compare, and save a frame only when the scene moved
+   * enough and the previous saved frame is old enough.
+   */
+  async function tick() {
+    if (!watcher.running || watcher.busy) return
+    watcher.busy = true
+    const generation = watcher.generation
+    const settings = watcher.settings
+    try {
+      const probe = await captureFrame({
+        mode: 'probe',
+        target: settings.mode,
+        windowTitle: settings.windowTitle,
+        processName: settings.processName,
+        outDir: framesDir(),
+      })
+      // A start() that landed while this probe was in flight owns the counters now.
+      if (generation !== watcher.generation) return
+      watcher.lastTickAt = Date.now()
+      watcher.samples += 1
+      watcher.error = ''
+      const previous = watcher.lastCells
+      watcher.lastCells = probe.cells
+      if (!previous) return
+
+      const ratio = changedRatio(previous, probe.cells)
+      watcher.lastRatio = ratio
+      if (ratio < settings.changeThreshold) return
+      if (Date.now() - watcher.lastFrameAt < settings.minGapMs) return
+
+      const frame = await captureFrame({
+        mode: 'capture',
+        target: settings.mode,
+        windowTitle: settings.windowTitle,
+        processName: settings.processName,
+        maxWidth: settings.maxWidth,
+        outDir: framesDir(),
+      })
+      watcher.changes += 1
+      watcher.lastChangeAt = Date.now()
+      watcher.lastFrameAt = watcher.lastChangeAt
+      watcher.lastPath = frame.path
+      watcher.frames.push({
+        path: frame.path,
+        at: watcher.lastChangeAt,
+        ratio: Number(ratio.toFixed(3)),
+      })
+      if (watcher.frames.length > frameHistory()) watcher.frames.splice(0, watcher.frames.length - frameHistory())
+      void maybeNotify({ ratio: frame.diff, text: watcher.lastText })
+      await pruneFrames(framesDir(), keepFrames())
+    } catch (error) {
+      if (generation !== watcher.generation) return
+      watcher.lastTickAt = Date.now()
+      watcher.error = error instanceof Error ? error.message : String(error)
+      // A missing or renamed game window keeps the sampler alive: the user may
+      // alt-tab back, or fix the target with another start call.
+    } finally {
+      watcher.busy = false
+    }
+  }
+
+  /**
+   * Arm the one and only sampler loop for the current generation.
+   *
+   * A self-rescheduling timeout is used instead of `setInterval` so a pass never
+   * overlaps the next one, and every handle lands in `loopTimers` for teardown.
+   * It must stay inside `apply`: it calls `tick`, which is private to the plugin
+   * instance, and an undefined reference thrown from a timer callback aborts the
+   * Host process.
+   */
+  function armSamplerLoop() {
+    const generation = watcher.generation
+    const interval = watcher.settings.intervalMs
+    const handle = setTimeout(() => {
+      loopTimers.delete(handle)
+      if (!watcher.running || generation !== watcher.generation) return
+      // Nothing may escape a timer callback: the Host aborts on an uncaught throw.
+      void Promise.resolve()
+        .then(() => tick())
+        .catch((error) => {
+          watcher.error = error instanceof Error ? error.message : String(error)
+          watcher.lastTickAt = Date.now()
+        })
+        .finally(() => {
+          if (watcher.running && generation === watcher.generation) armSamplerLoop()
+        })
+    }, interval)
+    // The sampler must never keep the Host process alive on its own.
+    if (typeof handle.unref === 'function') handle.unref()
+    loopTimers.add(handle)
+  }
+}
+
+/** Exported for tests and for the plugin detail document. */
+export const internals = { GRID_COLS, GRID_ROWS, defaultFrameDir, describeAge, readOption, resolveTarget }

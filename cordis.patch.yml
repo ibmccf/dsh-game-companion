@@ -1,0 +1,61 @@
+# dsh bundle patch: inserts the game companion tools into a profile's layer stack.
+# Every field is volatile, so the plugin's own configuration page edits them live.
+# `captureMode` is the headline switch:
+#   screen — the whole virtual desktop (multi-monitor), no window name needed
+#   window — one window, matched by `windowTitle` (regex) and/or `processName`
+- insert:
+    - id: game-companion
+      name: 'dsh-game-companion'
+      config:
+        captureMode: screen
+        windowTitle: ''
+        processName: ''
+        interpreterHint: ''
+        maxWidth: 1280
+        keepFrames: 60
+        frameHistory: 60
+        eventCapacity: 500
+        keepTextEvents: 200
+        keepOcrBands: 6
+        ocrBatchSize: 3
+        muteAfter: 3
+        showMemorySettings: false
+        intervalMs: 1500
+        fps: 8
+        autoCrop: true
+        ocrEngine: rapidocr
+        ocrLanguage: ''
+        ocrServicePort: 8765
+        audioSource: ''
+        audioServicePort: 8766
+        asrEngine: faster-whisper
+        asrModel: ''
+        asrDevice: cuda
+        asrComputeType: int8_float16
+        asrLanguage: zh
+        asrApiUrl: ''
+        asrApiKeyEnv: ''
+        asrVadThreshold: -42
+        autoNotify: false
+        wakeWithImage: true
+        petBackend: off
+        petEndpoint: ''
+        petName: main
+        petDurationMs: 8000
+        petWithFrame: false
+        petMaxChars: 80
+        petOnlyMarked: true
+        petSpeak: true
+        banterMode: off
+        banterEverySec: 90
+        banterWindowSec: 30
+        useCustomWakePrompt: false
+        wakePrompt: ''
+        notifyMinGapMs: 45000
+        # Real-time mode: notifyUnlimited drops the per-window cap entirely;
+        # notifyMaxPer10Min is the cap used while it is off (0 = unlimited).
+        notifyUnlimited: false
+        notifyMaxPer10Min: 10
+        changeThreshold: 0.03
+        minGapMs: 3000
+        outDir: ''

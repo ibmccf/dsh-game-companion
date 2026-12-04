@@ -1,0 +1,10 @@
+# Normalise line endings so the repo stays LF on every platform.
+* text=auto eol=lf
+
+# Windows scripts keep CRLF so PowerShell 5.1 does not choke on them.
+*.ps1 text eol=crlf
+
+# Binary
+*.png binary
+*.wav binary
+*.bin binary

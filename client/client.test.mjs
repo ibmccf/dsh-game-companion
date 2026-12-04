@@ -1,0 +1,291 @@
+/**
+ * Headless test of the client config page: a tiny React runtime with real hooks,
+ * enough to mount the page, assert the rendered controls, and click 保存 to see
+ * the exact Host write operations. Run with ELECTRON_RUN_AS_NODE=1.
+ */
+import { readFileSync } from 'node:fs'
+import { runInThisContext } from 'node:vm'
+
+// ---------- minimal React ----------
+let hooksByDepth = []
+const depthStack = []
+let pendingEffects = []
+let scheduled = false
+let activeHooks = null
+
+function currentHooks() {
+  if (!activeHooks) throw new Error('hook called outside a component')
+  return activeHooks
+}
+
+const React = {
+  createElement: (...args) => ({ args }),
+  useState(init) {
+    const hooks = currentHooks()
+    const index = hooks.index++
+    if (!(index in hooks.slots)) hooks.slots[index] = { value: typeof init === 'function' ? init() : init }
+    const set = (next) => {
+      const slot = hooks.slots[index]
+      const value = typeof next === 'function' ? next(slot.value) : next
+      if (Object.is(value, slot.value)) return
+      slot.value = value
+      scheduled = true
+    }
+    return [hooks.slots[index].value, set]
+  },
+  useEffect(fn, deps) {
+    const hooks = currentHooks()
+    const index = hooks.index++
+    const prev = hooks.slots[index]
+    const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length
+      || deps.some((dep, i) => !Object.is(dep, prev.deps[i]))
+    hooks.slots[index] = { deps }
+    if (changed) pendingEffects.push(fn)
+  },
+  useMemo(fn, deps) {
+    const hooks = currentHooks()
+    const index = hooks.index++
+    const prev = hooks.slots[index]
+    const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length
+      || deps.some((dep, i) => !Object.is(dep, prev.deps[i]))
+    if (changed) hooks.slots[index] = { deps, value: fn() }
+    return hooks.slots[index].value
+  },
+}
+
+/** Hook container for one nesting depth, created on first use and kept across passes. */
+function containerAt(depth) {
+  if (!hooksByDepth[depth]) hooksByDepth[depth] = { index: 0, slots: {} }
+  return hooksByDepth[depth]
+}
+
+function walk(node) {
+  if (node === null || node === undefined || typeof node !== 'object' || !node.args) return node
+  const [tag, props, ...children] = node.args
+  if (typeof tag === 'function') {
+    // A component's depth stays pushed while its returned tree is walked, so
+    // children get their own depth and siblings keep separate containers.
+    const depth = depthStack.length
+    depthStack.push(depth)
+    const hooks = containerAt(depth)
+    hooks.index = 0
+    const previous = activeHooks
+    activeHooks = hooks
+    let output
+    try {
+      output = tag({ ...(props || {}), children: children.length === 1 ? children[0] : children })
+    } finally {
+      activeHooks = previous
+    }
+    const rendered = walk(output)
+    depthStack.pop()
+    return rendered
+  }
+  const renderedChildren = []
+  for (const child of children) {
+    if (Array.isArray(child)) for (const item of child) renderedChildren.push(walk(item))
+    else renderedChildren.push(walk(child))
+  }
+  return { tag, props: props || {}, children: renderedChildren }
+}
+
+function render(factory, reset = true) {
+  // Each render() call is a fresh mount: state persists across the passes that
+  // belong to it, then the containers start clean for the next page.
+  if (reset) {
+    hooksByDepth = []
+    depthStack.length = 0
+  }
+  for (let pass = 0; pass < 20; pass += 1) {
+    pendingEffects = []
+    scheduled = false
+    const tree = walk(factory())
+    for (const effect of pendingEffects) effect()
+    if (!scheduled) return tree
+  }
+  throw new Error('render did not settle')
+}
+
+/** Depth-first search for an element whose tag and text match. */
+function find(tree, tag, label) {
+  if (!tree) return null
+  if (tree.tag === tag && (label === undefined || tree.children.includes(label))) return tree
+  for (const child of tree.children || []) {
+    const hit = find(child, tag, label)
+    if (hit) return hit
+  }
+  return null
+}
+
+/** Every element with one tag, depth first. */
+function findAll(tree, tag, out = []) {
+  if (!tree || typeof tree !== 'object') return out
+  if (tree.tag === tag) out.push(tree)
+  for (const child of tree.children || []) findAll(child, tag, out)
+  return out
+}
+
+function collectText(tree, out = []) {
+  if (typeof tree === 'string') out.push(tree)
+  for (const child of (tree && tree.children) || []) collectText(child, out)
+  return out
+}
+
+// ---------- load the plugin client module ----------
+// The page fetches the live target list from the Host; give it a fixture.
+globalThis.fetch = async (url) => {
+  if (String(url).includes('/dsh-game-companion/targets')) {
+    return {
+      ok: true,
+      json: async () => ({ windows: [
+        { title: 'Rusty Lake: Roots', process: 'RustyLake.exe', width: 1280, height: 720 },
+        { title: 'The Room (2020)', process: 'TheRoom.exe', width: 1280, height: 720 },
+      ] }),
+    }
+  }
+  throw new Error('unexpected fetch ' + url)
+}
+
+let loaded = null
+globalThis.window = { __ModuleLoader__: { load: (entry) => { loaded = entry } } }
+const source = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+runInThisContext(source, { filename: 'client.js' })
+
+const mod = loaded.factory((name) => {
+  if (name === 'react') return React
+  throw new Error('unexpected require: ' + name)
+})
+console.log('module id:', loaded.id, '| inject:', JSON.stringify(mod.inject))
+
+// ---------- Host-shaped config form ----------
+let accepted = { captureMode: 'screen', windowTitle: '', processName: '', intervalMs: 1500, changeThreshold: 0.03 }
+const writes = []
+let listeners = []
+const form = {
+  getSnapshot: () => ({ status: 'ready', value: accepted, base: {}, user: {}, revision: 7, writable: true }),
+  subscribe: (listener) => { listeners.push(listener); return () => { listeners = listeners.filter(l => l !== listener) } },
+  mutate: async (ops) => {
+    writes.push(ops)
+    for (const op of ops) accepted = { ...accepted, [op.path[0]]: op.value }
+    for (const listener of listeners) listener()
+    return true
+  },
+}
+
+const registrations = []
+const ctx = {
+  configForms: { get: (id) => { console.log('configForms.get:', id); return form } },
+  slots: {
+    inject: (owner, cb) => cb(),
+    register: (options, component) => registrations.push({ options, component }),
+  },
+}
+mod.apply(ctx)
+console.log('registrations:', registrations.map(r => r.options.name + '#' + (r.options.key || r.options.id)).join(', '))
+
+// ---------- mount the Plugins tab page ----------
+const tab = registrations.find(r => r.options.name === 'plugins.tab')
+const tree = render(() => tab.component())
+
+console.log('title present:', collectText(tree).includes('肥鱼实况'))
+console.log('mode buttons:', ['全屏', '指定窗口'].map(l => !!find(tree, 'button', l)).join(','))
+console.log('field inputs:', findAll(tree, 'input').length)
+
+// Row-config entry point renders the same fields from the host-supplied form.
+const rowReg = registrations.find(r => r.options.name === 'plugins.row.config')
+const rowTree = render(() => rowReg.component({ view: 'page', form: { state: form.getSnapshot(), mutate: (ops) => form.mutate(ops) } }))
+console.log('row page inputs:', findAll(rowTree, 'input').length)
+console.log('row page save button:', !!find(rowTree, 'button', '保存'))
+
+// Settings section entry point renders too.
+const settingsReg = registrations.find(r => r.options.name === 'settings.section')
+const settingsTree = render(() => settingsReg.component({}))
+console.log('settings page title:', collectText(settingsTree).includes('肥鱼实况'))
+
+// The target list arrives asynchronously; pump once more after it resolves and
+// assert the dropdowns actually offer the open windows. Window pickers only
+// render in window mode now, so switch modes first.
+await new Promise((resolve) => setTimeout(resolve, 10))
+const loadedTree = render(() => tab.component(), false)
+const screenModeSelects = findAll(loadedTree, 'select').length
+const modeButton = find(loadedTree, 'button', '指定窗口')
+if (!modeButton) throw new Error('mode switch button not found')
+modeButton.props.onClick()
+const windowTree = render(() => tab.component(), false)
+const selects = findAll(windowTree, 'select')
+const optionLabels = selects.flatMap(select => (select.children || []).filter(child => child && child.tag === 'option').map(option => (option.children || [])[0]))
+console.log('selects in screen mode:', screenModeSelects, '| in window mode:', selects.length)
+console.log('title option present:', optionLabels.some(label => label === 'Rusty Lake: Roots'))
+console.log('escaped exact-match value:', selects[0] && selects[0].children.some(option => option.props && option.props.value === 'The Room \\(2020\\)'))
+const processPresent = optionLabels.some(label => typeof label === 'string' && label.startsWith('RustyLake.exe'))
+console.log('process option present:', processPresent)
+if (!processPresent) throw new Error('process option missing or not prefixed with its exe name')
+console.log('refresh control:', collectText(windowTree).some(text => typeof text === 'string' && text.includes('刷新窗口')))
+const badges = findAll(windowTree, 'span').filter(node => (node.children || []).some(child => child === '?'))
+console.log('hint badges:', badges.length)
+console.log('hint text length (should be small):', collectText(windowTree).filter(t => typeof t === 'string').join('').length)
+
+// 记忆参数 is a collapsed group: hidden until its gate is switched on.
+const hiddenByDefault = !collectText(windowTree).includes('磁盘保留帧数')
+accepted = { ...accepted, showMemorySettings: true }
+for (const listener of listeners) listener()
+const memoryTree = render(() => tab.component(), false)
+const visibleWhenOn = collectText(memoryTree).includes('磁盘保留帧数')
+const sections = ['画面', '音频', '记忆参数'].map(label => collectText(memoryTree).includes(label))
+console.log('memory hidden by default:', hiddenByDefault, '| visible when on:', visibleWhenOn, '| sections:', sections.join(','))
+if (!hiddenByDefault || !visibleWhenOn) throw new Error('memory settings gate failed')
+if (sections.some(present => !present)) throw new Error('section headers missing')
+
+// 自定义唤醒提示词：先开唤醒，再开自定义，textarea 才出现。
+accepted = { ...accepted, autoNotify: true }
+for (const listener of listeners) listener()
+const wakeTree = render(() => tab.component(), false)
+const hasWakeToggle = collectText(wakeTree).includes('使用自定义唤醒提示词')
+const noCustomBox = findAll(wakeTree, 'textarea').length === 0
+accepted = { ...accepted, useCustomWakePrompt: true }
+for (const listener of listeners) listener()
+const customTree = render(() => tab.component(), false)
+const customBox = findAll(customTree, 'textarea').length
+console.log('wake toggle:', hasWakeToggle, '| textarea off:', noCustomBox, '| textarea on:', customBox)
+if (!hasWakeToggle || !noCustomBox || customBox !== 1) throw new Error('custom wake prompt gating failed')
+
+// 最短提醒间隔：清空后不能被自动填回 45，空 = 0。
+accepted = { ...accepted, autoNotify: true, notifyMinGapMs: 45000, useCustomWakePrompt: false }
+for (const listener of listeners) listener()
+const gapTree = render(() => tab.component(), false)
+const gapInput = findAll(gapTree, 'input').find(node => node.props && node.props.type === 'number' && node.props.max === 3600)
+if (!gapInput) throw new Error('notify gap input not found')
+const gapBefore = gapInput.props.value
+gapInput.props.onChange({ target: { value: '' } })
+const clearedTree = render(() => tab.component(), false)
+const clearedInput = findAll(clearedTree, 'input').find(node => node.props && node.props.type === 'number' && node.props.max === 3600)
+const saveButton = find(clearedTree, 'button', '保存')
+console.log('gap before:', JSON.stringify(gapBefore), '| after clearing:', JSON.stringify(clearedInput.props.value), '| save enabled:', saveButton ? !saveButton.props.disabled : false)
+if (gapBefore !== '45') throw new Error('gap should start at 45')
+if (clearedInput.props.value !== '') throw new Error('cleared gap must stay empty, not reset to 45')
+if (!saveButton || saveButton.props.disabled) throw new Error('clearing the gap must count as a change')
+
+// OCR / ASR 是两个开关，关掉后细节卡片收起。
+accepted = { ...accepted, ocrEngine: 'rapidocr', asrEngine: '' }
+for (const listener of listeners) listener()
+const cardsTree = render(() => tab.component(), false)
+const ocrLabel = findAll(cardsTree, 'label').find(node => collectText(node).includes('读取画面文字'))
+const asrLabel = findAll(cardsTree, 'label').find(node => collectText(node).includes('把语音转成文字'))
+if (!ocrLabel || !asrLabel) throw new Error('OCR/ASR toggles missing')
+const ocrBox = findAll(ocrLabel, 'input')[0]
+const asrBox = findAll(asrLabel, 'input')[0]
+console.log('ocr on:', ocrBox.props.checked, '| ocr card:', collectText(cardsTree).includes('识别引擎'), '| asr card:', collectText(cardsTree).includes('转写引擎'))
+if (ocrBox.props.checked !== true) throw new Error('OCR should start enabled')
+if (!collectText(cardsTree).includes('识别引擎')) throw new Error('OCR card should show while on')
+if (collectText(cardsTree).includes('转写引擎')) throw new Error('ASR card should hide while off')
+
+ocrBox.props.onChange({ target: { checked: false } })
+const ocrOffTree = render(() => tab.component(), false)
+asrBox.props.onChange({ target: { checked: true } })
+const asrOnTree = render(() => tab.component(), false)
+console.log('ocr off -> card gone:', !collectText(ocrOffTree).includes('识别引擎'), '| asr on -> card:', collectText(asrOnTree).includes('转写引擎'))
+if (collectText(ocrOffTree).includes('识别引擎')) throw new Error('OCR card should collapse when off')
+if (!collectText(asrOnTree).includes('转写引擎')) throw new Error('ASR card should appear when on')
+
+console.log('CLIENT RENDER OK')
+process.exit(0)
