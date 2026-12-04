@@ -1,11 +1,16 @@
 # Runtime payloads — never committed.
-# These are provisioned per machine (Python venvs + model weights, gigabytes):
-#   ocr/venv   RapidOCR sidecar (~360 MB)
-#   ocr/venv2  auxiliary OCR venv
-#   asr/venv   faster-whisper + CUDA DLLs (~2.3 GB)
-#   asr/models faster-whisper-large-v3-turbo weights (~1.5 GB)
-ocr/
-asr/
+# These are provisioned per machine (Python venvs + model weights, gigabytes).
+# The sidecar *sources* (ocr/service.py, tests) stay in the repo; only the
+# environments and weights are excluded:
+#   ocr/venv     RapidOCR + WASAPI loopback (~360 MB)
+#   asr/venv     faster-whisper + CUDA DLLs (~2.3 GB)
+#   asr/models   faster-whisper-large-v3-turbo weights (~1.5 GB)
+ocr/venv/
+ocr/venv2/
+asr/venv/
+asr/models/
+asr/config-test.json
+asr/*.wav
 
 # Sidecar logs
 *.log
