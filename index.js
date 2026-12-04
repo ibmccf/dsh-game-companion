@@ -42,6 +42,7 @@ import { isNoiseLine, scoreBeat } from './lib/banter-trigger.js'
 import {
   appendEvent,
   formatDigest,
+  nextSummary,
   normalizeCharacter,
   normalizeEvent,
   normalizeThread,
@@ -1120,10 +1121,18 @@ export function apply(ctx, rawConfig) {
   /** The whole space. Small by construction: caps live in lib/memory.js. */
   async function loadMemory() {
     const dir = memoryDir()
+    let summary = null
+    try {
+      const parsed = JSON.parse(await readFile(join(dir, 'summary.json'), 'utf8'))
+      if (parsed && typeof parsed === 'object' && typeof parsed.text === 'string') summary = parsed
+    } catch {
+      summary = null
+    }
     return {
       characters: await readMemoryFile(dir, 'characters.json'),
       threads: await readMemoryFile(dir, 'threads.json'),
       events: await readMemoryFile(dir, 'events.json'),
+      summary,
     }
   }
 
@@ -1133,6 +1142,7 @@ export function apply(ctx, rawConfig) {
     await writeFile(join(dir, 'characters.json'), JSON.stringify(state.characters, null, 2), 'utf8')
     await writeFile(join(dir, 'threads.json'), JSON.stringify(state.threads, null, 2), 'utf8')
     await writeFile(join(dir, 'events.json'), JSON.stringify(state.events, null, 2), 'utf8')
+    if (state.summary) await writeFile(join(dir, 'summary.json'), JSON.stringify(state.summary, null, 2), 'utf8')
   }
 
   /** The digest that rides in front of every wake and banter message. */
@@ -1164,6 +1174,17 @@ export function apply(ctx, rawConfig) {
     let created = false
     let suspected
     let closed = false
+
+    if (kind === 'summary') {
+      // A chapter recap replaces the previous one and covers everything recorded
+      // so far: those events stay on disk for a full read but stop riding in every
+      // prompt. This is the only write that shrinks the digest instead of growing it.
+      const next = nextSummary(state.summary, { text: input.text !== undefined ? input.text : input.summary }, now, state.events.length)
+      if (!next || next === state.summary) return { ok: false, reason: 'summary needs text' }
+      state.summary = next
+      await saveMemory(state)
+      return { ok: true, created: false, summary: next }
+    }
 
     if (kind === 'character') {
       const normalized = normalizeCharacter(input)
@@ -1613,7 +1634,7 @@ export function apply(ctx, rawConfig) {
     // The digest is useless if nobody writes to it: the wake says when to write,
     // once, independent of the (customisable) instruction.
     const memoryHint = memoryEnabled()
-      ? '（遇到新人物或剧情推进，用 game_memory 记一条；只记游戏明说过的。）'
+      ? '（遇到新人物或剧情推进，用 game_memory 记一条；剧情告一段落时用 kind=summary 写一段前情，旧的逐条事件就不再占位置。只记游戏明说过的。）'
       : ''
     const text = memo + prefix + instruction + markerRule + memoryHint
     // With a frame attached the model does not need the game_look round trip.
@@ -2387,18 +2408,20 @@ export function apply(ctx, rawConfig) {
       'Story memory for this game: who is who, what happened, and what is still unresolved. '
       + 'The same digest rides in front of every wake, so use this tool when you need the full records or when you learned '
       + 'something worth keeping. Write one fact at a time: kind=character (name + role), kind=event (one-line summary), '
-      + 'kind=thread (an open question), or kind=resolve (the question is answered). '
+      + 'kind=thread (an open question), kind=resolve (the question is answered), or kind=summary (a chapter recap: what has '
+      + 'happened so far, which then replaces the individual events in the digest). '
       + 'Only record what the game actually showed — no guesses, and nothing the player has not seen yet.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         action: { type: 'string', enum: ['read', 'remember'], description: 'read (default) returns the digest and the full records; remember writes one entry.' },
-        kind: { type: 'string', enum: ['character', 'event', 'thread', 'resolve'], description: 'Only for action=remember.' },
+        kind: { type: 'string', enum: ['character', 'event', 'thread', 'resolve', 'summary'], description: 'Only for action=remember.' },
         name: { type: 'string', description: 'kind=character: the name as the game shows it.' },
         role: { type: 'string', description: 'kind=character: one short role, e.g. 所长 / 实习生 / 委托人.' },
         aliases: { type: 'array', items: { type: 'string' }, description: 'kind=character: other spellings you have seen (ASR mangles names).' },
         summary: { type: 'string', description: 'kind=event: one line, e.g. 艾尔希来电让欧文带新人去事务所.' },
+        text: { type: 'string', description: 'kind=summary: the chapter recap, up to 400 characters. Say what has happened so far in the order it happened.' },
         characters: { type: 'array', items: { type: 'string' }, description: 'kind=event: names involved.' },
         question: { type: 'string', description: 'kind=thread/resolve: the open question, e.g. 那个能力到底是什么.' },
         known: { type: 'boolean', description: 'Whether the player has seen this yet. Default true; set false only for things you inferred ahead of the game.' },
@@ -2419,6 +2442,7 @@ export function apply(ctx, rawConfig) {
           events: { type: 'array', items: { type: 'object', additionalProperties: true } },
           created: { type: 'boolean' },
           suspected: { type: 'string' },
+          summary: { type: 'object', additionalProperties: true },
           reason: { type: 'string' },
         },
         required: ['ok'],
@@ -2428,6 +2452,9 @@ export function apply(ctx, rawConfig) {
           return [{ type: 'text', text: '没有写入：' + (value.reason || 'unknown') + '。' }]
         }
         if (value.action === 'remember') {
+          if (value.summary) {
+            return [{ type: 'text', text: `第 ${value.summary.chapter} 章前情已存。之后的唤醒只带这一段，旧的逐条事件不再进摘要（仍然留在文件里，可用 read 查）。\n\n${value.digest || ''}` }]
+          }
           const what = value.created ? '记下了' : '已更新'
           const hint = value.suspected
             ? `\n注意：已经有一个名字很像的角色「${value.suspected}」，如果是同一个人，下次带上 aliases 写一次就会合并。`
@@ -2448,6 +2475,7 @@ export function apply(ctx, rawConfig) {
           space: memorySpace(),
           created: result.created === true,
           ...(result.suspected ? { suspected: result.suspected } : {}),
+          ...(result.summary ? { summary: result.summary } : {}),
           ...(result.ok ? {} : { reason: result.reason || 'write failed' }),
           digest: formatDigest(state),
           counts: { characters: state.characters.length, threads: state.threads.length, events: state.events.length },

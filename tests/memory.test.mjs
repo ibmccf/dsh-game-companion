@@ -14,6 +14,7 @@ import {
   DIGEST_BUDGET,
   appendEvent,
   formatDigest,
+  nextSummary,
   normalizeCharacter,
   sameEvent,
   upsertCharacter,
@@ -129,4 +130,47 @@ test('an empty state produces no digest at all', () => {
   assert.equal(formatDigest({}), '')
   assert.equal(formatDigest({ characters: [], threads: [], events: [] }), '')
   assert.ok(DIGEST_BUDGET >= 200)
+})
+
+// ---- chapter summary -------------------------------------------------------
+
+test('a summary becomes the first line and pushes covered events out', () => {
+  const text = formatDigest({
+    summary: { chapter: 1, text: '欧文接了六年前的案子，带新人去事务所', at: 1000 },
+    characters: [{ name: '欧文', role: '主角', known: true }],
+    threads: [{ question: '那个能力是什么', status: 'open' }],
+    events: [
+      { summary: '旧事件不该出现', known: true, at: 900 },
+      { summary: '新事件', known: true, at: 1100 },
+    ],
+  })
+  assert.ok(text.startsWith('前情：欧文接了六年前的案子'))
+  assert.equal(text.includes('旧事件不该出现'), false)
+  assert.ok(text.includes('最近：新事件'))
+})
+
+test('without a summary every event stays eligible', () => {
+  const text = formatDigest({
+    events: [{ summary: '事件一', known: true, at: 1 }, { summary: '事件二', known: true, at: 2 }],
+  })
+  assert.ok(text.includes('事件一') && text.includes('事件二'))
+  assert.equal(text.includes('前情'), false)
+})
+
+test('the recap is capped so it cannot crowd out the rest', () => {
+  const text = formatDigest({
+    summary: { chapter: 1, text: '很'.repeat(400), at: 10 },
+    characters: [{ name: '欧文', role: '主角', known: true }],
+  })
+  assert.ok(text.includes('人物：欧文(主角)'))
+  assert.ok(text.split('\n')[0].length <= 164, 'recap line: ' + text.split('\n')[0].length)
+})
+
+test('chapter numbers are assigned by the plugin, not the model', () => {
+  const first = nextSummary(null, { text: '第一章的事' }, 100)
+  assert.equal(first.chapter, 1)
+  const second = nextSummary(first, { text: '第二章的事' }, 200)
+  assert.equal(second.chapter, 2)
+  assert.equal(second.text, '第二章的事')
+  assert.equal(nextSummary(second, { text: '' }, 300).chapter, 2)
 })
