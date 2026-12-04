@@ -37,6 +37,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { CaptureAgent } from './lib/agent-client.js'
+import { isSelfEcho } from './lib/echo.js'
 import { createEventQueue } from './lib/event-queue.js'
 import { createPetBackend } from './lib/pet-backend.js'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -431,6 +432,8 @@ const watcher = {
   linesSinceBanter: 0,
   lastBanterAt: 0,
   banterCount: 0,
+  /** The last few lines the model actually said (banter or wake reply). */
+  recentBanter: [],
   ocrBusy: false,
   audioRunning: false,
   audioDevice: '',
@@ -1104,14 +1107,42 @@ export function apply(ctx, rawConfig) {
   // pet; anything without it (including a bare 「无」) stays in the chat only.
   const PET_MARKER = '🐟'
 
-  /** Recent dialogue lines, the raw material for a banter beat. */
+  /** HH:MM:SS in local time, for the dialogue stamps. */
+  function clockOf(at) {
+    const d = new Date(at)
+    const pad = (n) => String(n).padStart(2, '0')
+    return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds())
+  }
+
+  /**
+   * Did this line come out of the pet's own mouth — or the model's own joke?
+   *
+   * The pet bubble sits inside the captured window, so the text we just showed
+   * is read straight back by OCR a second later. Feeding it into the next beat
+   * makes the model react to itself; it has been observed roasting its own
+   * previous line. The matching itself lives in lib/echo.js so it stays testable.
+   */
+  function isEchoOfSelf(text) {
+    return isSelfEcho(text, [watcher.petLastText, ...watcher.recentBanter])
+  }
+
+  /**
+   * Recent dialogue lines, the raw material for a banter beat.
+   *
+   * Deliberately not a flat blob: a joke usually rests on contrast ("这波我必杀他"
+   * at 14:02, "你已阵亡" at 14:05), and a blob hides which line came first. Each
+   * entry keeps its wall-clock stamp so the caller can format it.
+   */
   function recentDialogue(seconds) {
     if (watcher.queue === null) return []
     const events = watcher.queue.read({ lastSec: seconds, limit: 40 }).events || []
     return events
       .filter((event) => event.kind === 'ocr' || event.kind === 'speech')
-      .map((event) => String(event.text || '').trim())
-      .filter((text) => text !== '')
+      .map((event) => ({
+        at: Number(event.at) || 0,
+        text: String(event.text || '').trim(),
+      }))
+      .filter((line) => line.text !== '')
   }
 
   /**
@@ -1126,11 +1157,23 @@ export function apply(ctx, rawConfig) {
     const now = Date.now()
     if (now - watcher.lastBanterAt < banterEverySec() * 1000) return
     if (inboxDepth().total >= 4) return
-    const lines = recentDialogue(banterWindowSec())
+    const lines = recentDialogue(banterWindowSec()).filter((line) => !isEchoOfSelf(line.text))
     if (lines.length === 0) return
-    const material = lines.slice(-8).join(' / ').slice(0, 300)
-    const text = '[肥鱼实况·吐槽] 最近 ' + banterWindowSec() + ' 秒的台词：' + material
-      + '。用一句吐槽回应这些台词，' + PET_MARKER + '开头，40 字以内，别复述原文。'
+
+    // Keep the stamps: the most useful joke is usually the contrast between two
+    // of these lines, and a flat blob hides which one came first.
+    const material = lines.slice(-8)
+      .map((line) => (line.at > 0 ? '[' + clockOf(line.at) + '] ' : '') + line.text)
+      .join(' / ')
+      .slice(0, 320)
+    const earlier = watcher.recentBanter.slice(-5).map((line) => line.slice(0, 40))
+    const avoid = earlier.length > 0
+      ? '你刚说过：' + earlier.join(' / ') + '，不要重复这些梗或句式。'
+      : ''
+    const text = '[肥鱼实况·吐槽] 最近 ' + banterWindowSec() + ' 秒的台词（带时间码）：' + material
+      + '。' + avoid
+      + '前后若出现矛盾、预期落空或吹牛被打脸，优先吐这个反差。'
+      + '用一句吐槽回应，' + PET_MARKER + '开头，40 字以内，别复述原文，别剧透。'
     watcher.linesSinceBanter = 0
     if (await sendNotice(text)) {
       watcher.lastBanterAt = now
@@ -1418,6 +1461,10 @@ export function apply(ctx, rawConfig) {
     }
     if (value === '' || value === watcher.petLastText) return
     watcher.petLastText = value
+    // Remember it: the next beat must not reuse this joke, and OCR will read
+    // this exact string back out of the bubble a second from now.
+    watcher.recentBanter.push(value)
+    while (watcher.recentBanter.length > 5) watcher.recentBanter.shift()
     void petSay(value)
   })
 
@@ -1991,6 +2038,7 @@ export function apply(ctx, rawConfig) {
     watcher.linesSinceBanter = 0
     watcher.lastBanterAt = 0
     watcher.banterCount = 0
+    watcher.recentBanter.length = 0
     watcher.notifyCount = 0
     watcher.notifyWindowStart = 0
     watcher.notifyMisses = 0
