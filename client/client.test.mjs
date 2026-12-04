@@ -314,5 +314,18 @@ const scoreInput = findAll(eventsTree, 'input').find(isScoreInput)
 console.log('rhythm select:', !!rhythmSelect, '| score input off:', noScoreInput, '| on:', !!scoreInput)
 if (!noScoreInput || !scoreInput) throw new Error('banter threshold gating failed')
 
+// 记忆分组：打开文件夹的按钮只在记忆开着时出现。
+accepted = { ...accepted, memoryEnabled: true }
+for (const listener of listeners) listener()
+const memoryCardTree = render(() => tab.component(), false)
+const openButton = find(memoryCardTree, 'button', '打开文件夹')
+accepted = { ...accepted, memoryEnabled: false }
+for (const listener of listeners) listener()
+const memoryOffTree = render(() => tab.component(), false)
+const openButtonOff = find(memoryOffTree, 'button', '打开文件夹')
+console.log('open memory button:', !!openButton, '| hidden when off:', !openButtonOff)
+if (!openButton) throw new Error('open-memory button missing')
+if (openButtonOff) throw new Error('open-memory button should hide with memory off')
+
 console.log('CLIENT RENDER OK')
 process.exit(0)

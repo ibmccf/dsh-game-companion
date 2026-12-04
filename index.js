@@ -34,6 +34,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { spawn } from 'node:child_process'
 import { appendFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { CaptureAgent } from './lib/agent-client.js'
@@ -3093,6 +3094,54 @@ export function apply(ctx, rawConfig) {
           .then((windows) => sendJson(200, { windows }))
           .catch((error) => sendJson(500, {
             windows: [],
+            error: error instanceof Error ? error.message : String(error),
+          }))
+      },
+    }))
+
+    // "Open the memory folder" from the config page. The page is a browser
+    // surface, so it cannot touch the filesystem itself; this route creates the
+    // space on demand and hands it to Explorer. POST only: a stray prefetch or a
+    // pasted URL must not pop a window.
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: '/dsh-game-companion/open-memory',
+      handler: (request, response) => {
+        const remote = String(request.socket === undefined ? '' : request.socket.remoteAddress ?? '')
+        const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
+        const sendJson = (status, body) => {
+          response.writeHead(status, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          response.end(JSON.stringify(body))
+        }
+        if (request.method !== 'POST') {
+          response.writeHead(405, { allow: 'POST' })
+          response.end()
+          return
+        }
+        if (!loopback) {
+          sendJson(403, { ok: false, error: 'only loopback peers may open a folder' })
+          return
+        }
+        if (process.platform !== 'win32') {
+          sendJson(501, { ok: false, path: memoryDir(), error: '只支持 Windows：这里用 Explorer 打开目录' })
+          return
+        }
+        const dir = memoryDir()
+        void mkdir(dir, { recursive: true })
+          .then(() => {
+            // detached + ignore: the explorer process must not hold this host
+            // open, and its exit code is meaningless (it often returns 1 anyway).
+            const child = spawn('explorer.exe', [dir], { detached: true, stdio: 'ignore' })
+            child.on('error', () => {})
+            child.unref()
+            sendJson(200, { ok: true, path: dir, space: memorySpace() })
+          })
+          .catch((error) => sendJson(500, {
+            ok: false,
+            path: dir,
             error: error instanceof Error ? error.message : String(error),
           }))
       },

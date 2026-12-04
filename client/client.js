@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Configuration page for the game companion plugin.
  *
  * Three registrations, all pointing at the same form:
@@ -438,6 +438,7 @@ window.__ModuleLoader__.load({
       const [refreshTick, setRefreshTick] = React.useState(0)
       const [audioDevices, setAudioDevices] = React.useState({ status: 'loading', loopback: [], input: [], error: '' })
       const [audioTick, setAudioTick] = React.useState(0)
+      const [memoryOpen, setMemoryOpen] = React.useState({ status: 'idle', path: '', error: '' })
       const base = React.useMemo(
         () => (values === undefined ? null : buildDraft(values).values),
         [values, revision],
@@ -509,6 +510,25 @@ window.__ModuleLoader__.load({
       const draft = { values: current }
 
       const update = (key, value) => setEdits((existing) => ({ ...existing, [key]: value }))
+
+      // The page is a browser surface: it cannot open a folder itself. The Host
+      // creates the space on demand and reveals it in Explorer, then reports the
+      // resolved path so the player can see which space they are looking at.
+      const openMemoryFolder = () => {
+        setMemoryOpen({ status: 'busy', path: '', error: '' })
+        fetch('/dsh-game-companion/open-memory', { method: 'POST', credentials: 'same-origin' })
+          .then(async (response) => {
+            const data = await response.json().catch(() => ({}))
+            if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
+            return data
+          })
+          .then((data) => setMemoryOpen({ status: 'done', path: String(data.path || ''), error: '' }))
+          .catch((error) => setMemoryOpen({
+            status: 'error',
+            path: '',
+            error: error && error.message ? error.message : String(error),
+          }))
+      }
 
       const save = async () => {
         const ops = diffOps(draft.values, values)
@@ -1026,6 +1046,33 @@ window.__ModuleLoader__.load({
                 onChange: (event) => update('memoryWritesPer10Min', Number(event.target.value)),
                 style: inputStyle(disabled),
               })),
+
+            h(Row, { label: '打开记忆文件夹', hint: '在资源管理器里打开当前空间。文件夹不存在时会先建——第一次打开往往是空的，等模型写下第一条才会长出文件。' },
+              h('div', {
+                style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' },
+              },
+              h('button', {
+                type: 'button',
+                onClick: openMemoryFolder,
+                disabled: memoryOpen.status === 'busy',
+                style: {
+                  padding: '5px 12px',
+                  fontSize: '12px',
+                  color: text.primary,
+                  background: surface.buttonBg,
+                  border: surface.border,
+                  borderRadius: surface.radius,
+                  cursor: memoryOpen.status === 'busy' ? 'wait' : 'pointer',
+                },
+              }, memoryOpen.status === 'busy' ? '打开中…' : '打开文件夹'),
+              memoryOpen.status === 'done'
+                ? h('span', {
+                  style: { fontSize: '11.5px', color: text.secondary, wordBreak: 'break-all' },
+                }, memoryOpen.path)
+                : null,
+              memoryOpen.status === 'error'
+                ? h('span', { style: { fontSize: '11.5px', color: text.danger } }, memoryOpen.error)
+                : null)),
           ]
           : null,
 

@@ -318,7 +318,12 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
 | `memoryWritesPer10Min` | 3 | 每 10 分钟最多**新增**几条；更新已有条目和关闭伏笔不受限 |
 
 落盘位置：`outDir` 有值时在 `<outDir>/<space>/`，否则在插件目录的 `memory/<space>/`。
-三个文件：`characters.json`、`threads.json`、`events.json`。
+三个文件：`characters.json`、`threads.json`、`events.json`（章节前情另有 `summary.json`）。
+
+配置页「剧情记忆」分组里有**打开记忆文件夹**：目录不存在时先建，再交给资源管理器打开，
+返回的绝对路径直接显示在按钮旁边。配置页是浏览器页面，碰不到文件系统，所以这一步走后端的
+`POST /dsh-game-companion/open-memory`——只收 POST（防止预取或误点链接弹窗），只答回环地址，
+非 Windows 返回 501。
 
 三类记录，对应三种需求：
 
