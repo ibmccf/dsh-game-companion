@@ -39,6 +39,7 @@ import { dirname, join } from 'node:path'
 import { CaptureAgent } from './lib/agent-client.js'
 import { composeBanterMessage } from './lib/banter.js'
 import { isNoiseLine, scoreBeat } from './lib/banter-trigger.js'
+import { createPetQueue } from './lib/pet-queue.js'
 import {
   appendEvent,
   formatDigest,
@@ -1399,11 +1400,18 @@ export function apply(ctx, rawConfig) {
     if (watcher.linesSinceBanter >= 2) void maybeBanter()
   }
 
-  /** Show one short line on the configured pet backend. Never throws. */
-  async function petSay(text) {
-    if (petBackendKind() === 'off') return
-    const clean = petBubbleText(text)
-    if (clean === '') return
+  // One bubble at a time: dsh-pet replaces the bubble on every say, so two
+  // replies a few seconds apart left the player reading half a sentence.
+  let petQueue = null
+  let petTimer = null
+  const petQueueFor = () => {
+    const hold = Math.max(3000, petDurationMs())
+    if (petQueue === null || petQueue.dwellMs !== hold) petQueue = createPetQueue({ dwellMs: hold })
+    return petQueue
+  }
+
+  /** Push one line to the pet backend. Never throws. */
+  async function deliverPetLine(clean) {
     const backend = createPetBackend({
       kind: petBackendKind(),
       endpoint: petBase(),
@@ -1422,6 +1430,32 @@ export function apply(ctx, rawConfig) {
     } else if (result.error !== 'off') {
       watcher.petError = result.error
     }
+  }
+
+  /** Arm the timer that releases the queued bubble once the current one is due. */
+  function schedulePetFlush(at) {
+    if (at <= 0) return
+    if (petTimer !== null) clearTimeout(petTimer)
+    const delay = Math.max(200, at - Date.now())
+    petTimer = setTimeout(() => {
+      petTimer = null
+      if (!watcher.running) return
+      const next = petQueueFor().flush(Date.now())
+      if (next.send !== null) void deliverPetLine(next.send)
+      schedulePetFlush(next.nextAt)
+    }, delay)
+    if (typeof petTimer.unref === 'function') petTimer.unref()
+  }
+
+  /** Show one short line on the configured pet backend, one bubble at a time. */
+  async function petSay(text) {
+    if (petBackendKind() === 'off') return
+    const clean = petBubbleText(text)
+    if (clean === '' || clean === watcher.petLastText) return
+    watcher.petLastText = clean
+    const outcome = petQueueFor().push(clean, Date.now())
+    if (outcome.send !== null) await deliverPetLine(outcome.send)
+    schedulePetFlush(outcome.nextAt)
   }
   /** Replace the default wake instruction with the player's own wording. */
   const useCustomWakePrompt = () => readOption(config, 'useCustomWakePrompt', false) === true
@@ -2281,6 +2315,13 @@ export function apply(ctx, rawConfig) {
     watcher.mutedRepeats = new Set()
     watcher.ocrBands = []
     void cleanupOcrBands()
+    // A fresh session should not inherit a bubble that was still waiting when the
+    // last one was switched off.
+    petQueueFor().clear()
+    if (petTimer !== null) {
+      clearTimeout(petTimer)
+      petTimer = null
+    }
     watcher.generation += 1
     watcher.running = true
     try {
