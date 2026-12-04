@@ -287,5 +287,19 @@ console.log('ocr off -> card gone:', !collectText(ocrOffTree).includes('识别�
 if (collectText(ocrOffTree).includes('识别引擎')) throw new Error('OCR card should collapse when off')
 if (!collectText(asrOnTree).includes('转写引擎')) throw new Error('ASR card should appear when on')
 
+// 吐槽指令：宠物后端起用后才有这一组；开吐槽模式、再开自定义，指令框才出现。
+accepted = { ...accepted, petBackend: 'dsh-pet', banterMode: 'lines', useCustomBanterPrompt: false }
+for (const listener of listeners) listener()
+const banterTree = render(() => tab.component(), false)
+const hasBanterToggle = collectText(banterTree).includes('使用自定义指令')
+const banterBoxHidden = findAll(banterTree, 'textarea').length === 0
+accepted = { ...accepted, useCustomBanterPrompt: true }
+for (const listener of listeners) listener()
+const banterCustomTree = render(() => tab.component(), false)
+const banterBoxShown = findAll(banterCustomTree, 'textarea').length
+console.log('banter toggle:', hasBanterToggle, '| textarea off:', banterBoxHidden, '| textarea on:', banterBoxShown)
+if (!hasBanterToggle) throw new Error('banter custom-prompt toggle missing')
+if (!banterBoxHidden || banterBoxShown !== 1) throw new Error('custom banter prompt gating failed')
+
 console.log('CLIENT RENDER OK')
 process.exit(0)
