@@ -47,6 +47,8 @@
         petOnlyMarked: true
         petSpeak: true
         petAnimations: true
+        # Append-only decision log for debriefs (logs/decisions-YYYY-MM-DD.jsonl).
+        decisionLog: true
         banterMode: off
         banterEverySec: 90
         banterWindowSec: 30

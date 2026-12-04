@@ -34,11 +34,11 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { CaptureAgent } from './lib/agent-client.js'
 import { composeBanterMessage } from './lib/banter.js'
-import { isNoiseLine, scoreBeat } from './lib/banter-trigger.js'
+import { isNoiseLine as isChromeLine, scoreBeat } from './lib/banter-trigger.js'
 import { createPetQueue } from './lib/pet-queue.js'
 import { IDLE_ANIMATIONS, TAG_HINT, splitTag } from './lib/pet-tag.js'
 import {
@@ -173,6 +173,8 @@ export const Config = z === undefined
     petSpeak: z.boolean().default(true).volatile(),
     /** Let the pet act: trailing （吓）/（困）/… tags become dsh-pet animations. */
     petAnimations: z.boolean().default(true).volatile(),
+    /** Append-only decision log (<outDir or plugin>/logs/decisions-YYYY-MM-DD.jsonl). */
+    decisionLog: z.boolean().default(true).volatile(),
     petWithFrame: z.boolean().default(false).volatile(),
     /** Banter mode: off, or 'lines' to react to the dialogue itself. */
     banterMode: z.string().default('off').volatile(),
@@ -770,7 +772,7 @@ export function apply(ctx, rawConfig) {
     /^[\d\s.,:：;；|/\\-]+$/,
   ]
   /** Full-desktop capture also reads the host's own chrome; that is never story text. */
-  const HOST_UI_RE = /DSH|盯屏|default-workspace|完全权限|调用指令|任务浮窗|新建会话|插件市场|自动化任务|本会话|缓存命中|深度求索/
+  const HOST_UI_RE = /DSH|盯屏|default-workspace|完全权限|调用指令|任务浮窗|新建会话|插件市场|自动化任务|本会话|缓存命中|深度求索|手动播报|通知播报|恢复默认|桌宠配置|采样间隔|变化阈值|识别引擎|上下文注入|费用明细|新建任务|工作区内修改/
 
   const isNoiseLine = (text) => NOISE_LINE_RES.some((re) => re.test(text))
   const cjkCount = (text) => (String(text).match(/[\u4e00-\u9fff]/g) || []).length
@@ -790,7 +792,7 @@ export function apply(ctx, rawConfig) {
     for (const raw of lines) {
       const text = normalizeText(String(raw && raw.text !== undefined ? raw.text : '')).trim().slice(0, 200)
       if (text.length < 2) continue
-      if (isNoiseLine(text) || HOST_UI_RE.test(text)) continue
+      if (isNoiseLine(text) || isChromeLine(text) || HOST_UI_RE.test(text)) continue
       const key = normalizeForCompare(text)
       if (key.length === 0) continue
 
@@ -1085,6 +1087,7 @@ export function apply(ctx, rawConfig) {
   /** Let the pet read the line aloud through its own TTS. */
   const petSpeak = () => readOption(config, 'petSpeak', true) !== false
   const petAnimations = () => readOption(config, 'petAnimations', true) !== false
+  const decisionLog = () => readOption(config, 'decisionLog', true) !== false
 
   // ---- banter mode -------------------------------------------------------
   // "有料判断" keeps the pet quiet; banter is the opposite: it reacts to the
@@ -1161,6 +1164,28 @@ export function apply(ctx, rawConfig) {
       return formatDigest(await loadMemory())
     } catch {
       return ''
+    }
+  }
+
+  /**
+   * Append one line to today's decision log.
+   *
+   * The point is evidence, not telemetry: a debrief built from the session alone
+   * can only infer whether the model wrote memory, whether a bubble was replaced
+   * and how long a reply took. Those are decisions this plugin makes, so it
+   * records them itself. Failures are swallowed — logging must never break play.
+   */
+  async function appendDecision(entry) {
+    if (decisionLog() === false) return
+    try {
+      const out = String(readOption(config, 'outDir', '')).trim()
+      const base = out !== '' ? out : dirname(fileURLToPath(import.meta.url))
+      const dir = join(base, 'logs')
+      await mkdir(dir, { recursive: true })
+      const day = new Date().toISOString().slice(0, 10)
+      await appendFile(join(dir, 'decisions-' + day + '.jsonl'), JSON.stringify(entry) + '\n', 'utf8')
+    } catch {
+      /* a log write is never worth an error in the chat */
     }
   }
 
@@ -1361,7 +1386,7 @@ export function apply(ctx, rawConfig) {
       return
     }
 
-    const lines = recentDialogue(banterWindowSec()).filter((line) => !isEchoOfSelf(line.text) && !isNoiseLine(line.text))
+    const lines = recentDialogue(banterWindowSec()).filter((line) => !isEchoOfSelf(line.text) && !isNoiseLine(line.text) && !isChromeLine(line.text))
     if (lines.length === 0) return
 
     // Keep the stamps: the most useful joke is usually the contrast between two
@@ -1392,6 +1417,15 @@ export function apply(ctx, rawConfig) {
       // Open the echo window so the model's remark reaches the pet.
       watcher.lastWakeAt = now
       watcher.banterCount += 1
+      void appendDecision({
+        t: now,
+        kind: 'banter',
+        trigger: banterTrigger(),
+        lines: lines.length,
+        avoided: earlier.length,
+        digest: digest.length,
+        promptChars: text.length,
+      })
     }
   }
 
@@ -1403,7 +1437,7 @@ export function apply(ctx, rawConfig) {
    * nothing — see lib/banter-trigger.js.
    */
   function noteDialogueLine(text) {
-    if (isNoiseLine(text)) return
+    if (isNoiseLine(text) || isChromeLine(text)) return
     watcher.linesSinceBanter += 1
     if (watcher.linesSinceBanter >= 2) void maybeBanter()
   }
@@ -1671,10 +1705,19 @@ export function apply(ctx, rawConfig) {
     const cap = notifyUnlimited() ? 0 : notifyMaxPer10Min()
     if (cap > 0 && watcher.notifyCount >= cap) return
 
-    const uiText = String((info && info.text) || '')
+    const rawText = String((info && info.text) || '')
     // Full-screen capture also sees DSH's own UI (task badge, sidebar, composer).
     // Those repaints are not game content, so they never deserve a wake-up.
-    if (HOST_UI_RE.test(uiText)) return
+    if (HOST_UI_RE.test(rawText)) return
+    // Everything below only looks at story lines. The raw text still decides the
+    // wake (a repaint is worth a look), but counters, player chrome and the pet's
+    // own bubble must not ride along as "屏幕文字" — that is what made the model
+    // comment on "38 轮 145 步·251 tok/s".
+    const uiText = rawText
+      .split(/[\n。]+/)
+      .map((line) => line.trim())
+      .filter((line) => line !== '' && !isChromeLine(line) && !isNoiseLine(line) && !isEchoOfSelf(line))
+      .join('；')
     if (watcher.frames.length > 0) {
       const newest = watcher.frames[watcher.frames.length - 1]
       if (newest && typeof newest.ratio === 'number' && newest.ratio > 0 && newest.ratio < 0.02 && uiText.length === 0) return
@@ -1736,6 +1779,15 @@ export function apply(ctx, rawConfig) {
       watcher.dataNoticeAt = now
       watcher.lastWakeAt = now
       watcher.notifyCount += 1
+      void appendDecision({
+        t: now,
+        kind: 'wake',
+        reason: bits.join('；'),
+        screen: uiText.slice(0, 200),
+        image: wakeWithImage(),
+        digest: digest.length,
+        promptChars: text.length,
+      })
     }
   }
 
@@ -1778,6 +1830,14 @@ export function apply(ctx, rawConfig) {
     while (watcher.recentBanter.length > 5) watcher.recentBanter.shift()
     void petSay(value)
     if (tagged.anim) void sendPetAnim(tagged.anim)
+    void appendDecision({
+      t: Date.now(),
+      kind: 'reply',
+      chars: value.length,
+      tag: tagged.tag,
+      anim: tagged.anim,
+      waiting: petQueueFor().state().pending !== null,
+    })
   })
 
 
@@ -2895,6 +2955,7 @@ export function apply(ctx, rawConfig) {
         petOnlyMarked: petOnlyMarked(),
         petSpeak: petSpeak(),
         petAnimations: petAnimations(),
+        decisionLog: decisionLog(),
         petWithFrame: petWithFrame(),
         banterMode: banterMode(),
         banterEverySec: banterEverySec(),
@@ -2964,6 +3025,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.petOnlyMarked === 'boolean') patch.petOnlyMarked = args.petOnlyMarked
       if (typeof args.petSpeak === 'boolean') patch.petSpeak = args.petSpeak
       if (typeof args.petAnimations === 'boolean') patch.petAnimations = args.petAnimations
+      if (typeof args.decisionLog === 'boolean') patch.decisionLog = args.decisionLog
       if (typeof args.petWithFrame === 'boolean') patch.petWithFrame = args.petWithFrame
       if (args.banterMode === 'off' || args.banterMode === 'lines') patch.banterMode = args.banterMode
       if (typeof args.banterEverySec === 'number') patch.banterEverySec = Math.round(numberOption(args.banterEverySec, 30, 600, 90))

@@ -1,4 +1,4 @@
-# Runtime payloads — never committed.
+﻿# Runtime payloads — never committed.
 # These are provisioned per machine (Python venvs + model weights, gigabytes).
 # The sidecar *sources* (ocr/service.py, tests) stay in the repo; only the
 # environments and weights are excluded:
@@ -31,6 +31,9 @@ out/
 
 # Story memory written at runtime (one folder per game)
 memory/
+
+# Decision log written at runtime
+logs/
 
 # OS / editor
 .DS_Store

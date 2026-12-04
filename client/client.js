@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'autoNotify', 'wakeWithImage', 'useCustomWakePrompt', 'wakePrompt', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memorySpace', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min']
+    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'autoNotify', 'wakeWithImage', 'useCustomWakePrompt', 'wakePrompt', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memorySpace', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min']
 
     const text = {
       primary: 'var(--dsw-alias-text-primary, #1f2328)',
@@ -1029,6 +1029,14 @@ window.__ModuleLoader__.load({
           ]
           : null,
 
+        h(Row, { label: '决策日志', hint: '把每次唤醒、吐槽、回复和气泡排队写进 logs/decisions-日期.jsonl。复盘时不用再从会话反推「记忆有没有写」「气泡被没被覆盖」。默认开。' },
+          h(Toggle, {
+            label: '记录决策日志',
+            checked: draft.values.decisionLog !== false,
+            disabled,
+            onChange: (on) => update('decisionLog', on),
+          })),
+
         h('div', {
           style: {
             display: 'flex', alignItems: 'center', gap: '10px',
@@ -1418,6 +1426,7 @@ window.__ModuleLoader__.load({
       if (next.petOnlyMarked === undefined) next.petOnlyMarked = true
       if (next.petSpeak === undefined) next.petSpeak = true
       if (next.petAnimations === undefined) next.petAnimations = true
+      if (next.decisionLog === undefined) next.decisionLog = true
       if (next.petWithFrame === undefined) next.petWithFrame = false
       if (next.petEndpoint === undefined) next.petEndpoint = ''
       if (next.banterMode === undefined) next.banterMode = 'off'
@@ -1481,6 +1490,7 @@ window.__ModuleLoader__.load({
         if (key === 'petOnlyMarked') value = value !== false
         if (key === 'petSpeak') value = value !== false
         if (key === 'petAnimations') value = value !== false
+        if (key === 'decisionLog') value = value !== false
         if (key === 'petWithFrame') value = value === true
         if (key === 'petEndpoint') value = String(value ?? '').trim()
         if (key === 'banterMode') value = value === 'lines' ? 'lines' : 'off'
