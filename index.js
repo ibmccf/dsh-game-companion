@@ -35,7 +35,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { appendFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { access, appendFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { CaptureAgent } from './lib/agent-client.js'
 import { composeBanterMessage } from './lib/banter.js'
@@ -58,6 +58,8 @@ import { isClueLine, isFormatNoise, isHostUi } from './lib/text-filters.js'
 import { createCandidateTracker } from './lib/proper-noun.js'
 import { MODE_PUZZLE, PUZZLE_MARKER, forcedOption, resolveMode } from './lib/mode.js'
 import { extractClues } from './lib/clue-extract.js'
+import { createEvidenceStore } from './lib/evidence.js'
+import { isScanDue, scanIntervalMs } from './lib/scan.js'
 import { isScareMuted, isScareSound, noteScare, tensionFromAudio } from './lib/scare.js'
 import { clampLine, deliveryTag, formatSpeechBlock, normalizeWakeReply } from './lib/wake-input.js'
 import { resolveCaptureRect } from './lib/capture-rect.js'
@@ -87,7 +89,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 31
+export const BUILD = 32
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -673,6 +675,10 @@ const watcher = {
     scareReason: '',
     /** Coarse 0..1 tension, used to slow notices down instead of muting them. */
     tension: 0,
+    /** Static scan bookkeeping: last pass, whether one is in flight, last error. */
+    lastScanAt: 0,
+    scanBusy: false,
+    lastScanError: '',
   },
   /** Largest picture change since the last beat, 0–1; the 'events' rhythm uses it. */
   peakMotion: 0,
@@ -1090,6 +1096,18 @@ export function apply(ctx, rawConfig) {
 
       watcher.lastText = text
       const event = { text, at, band: label, hits: state.hits }
+      // In puzzle mode a subtitle line is evidence too: "the game said X at
+      // 14:02" must be checkable against a frame, exactly like a clue.
+      const lineEvidence = noteEvidence({
+        t: at,
+        source: 'ocr',
+        frame: watcher.lastPath,
+        region: label,
+        text,
+        score: typeof raw.score === 'number' ? raw.score : 0,
+        kind: 'line',
+      })
+      if (lineEvidence !== '') event.evId = lineEvidence
       if (watcher.queue !== null) watcher.queue.add('ocr', event)
       watcher.textEvents.push({ at, text })
       if (watcher.textEvents.length > keepTextEvents()) watcher.textEvents.shift()
@@ -1136,16 +1154,31 @@ export function apply(ctx, rawConfig) {
    *
    * @param {string} text the whole line, already normalized
    * @param {number} at epoch ms
-   * @param {string} [label] where it was read ('band', 'full', …)
+   * @param {string} [label] where it was read ('band', 'full', 'clue', …)
    * @param {number} [score] OCR confidence when the engine reported one
+   * @param {object} [options]
+   * @param {string} [options.frame] frame path to cite (defaults to the newest frame)
    */
-  function recordClueLine(text, at, label = 'band', score = 0) {
+  function recordClueLine(text, at, label = 'band', score = 0, options = {}) {
     const extracted = extractClues(text)
+    // One evidence entry per line: the clue values share the same moment and the
+    // same frame, and an id per value would triple the log for one observation.
+    const evidenceEntry = evidence.add({
+      t: at,
+      source: 'ocr',
+      frame: String(options.frame || watcher.lastPath || ''),
+      region: label,
+      text,
+      score,
+      kind: 'clue',
+    })
+    void appendEvidenceLog(evidenceEntry)
     const clues = []
     for (const clue of extracted) {
       watcher.puzzle.clueSeq += 1
       clues.push({
         clueId: 'c' + String(watcher.puzzle.clueSeq).padStart(4, '0'),
+        evId: evidenceEntry.evId,
         kind: clue.kind,
         value: clue.value,
         text,
@@ -1168,17 +1201,23 @@ export function apply(ctx, rawConfig) {
         text,
         at,
         band: label,
+        evId: evidenceEntry.evId,
         clues: clues.map((clue) => ({ kind: clue.kind, value: clue.value })),
       })
     }
-    void appendDecision({
-      t: Date.now(),
-      kind: 'clue',
-      band: label,
-      text: text.slice(0, 80),
-      values: clues.map((clue) => clue.value).join('/').slice(0, 80),
-    })
-    if (clues.length > 0) maybePuzzleNotify(clues, text)
+    // A scanned wall note is still evidence even when it contains no clue value;
+    // only an actual clue deserves a decision-log line and a notice.
+    if (clues.length > 0) {
+      void appendDecision({
+        t: Date.now(),
+        kind: 'clue',
+        band: label,
+        evId: evidenceEntry.evId,
+        text: text.slice(0, 80),
+        values: clues.map((clue) => clue.value).join('/').slice(0, 80),
+      })
+      maybePuzzleNotify(clues, text)
+    }
   }
 
   /**
@@ -1202,10 +1241,13 @@ export function apply(ctx, rawConfig) {
     if (puzzleTensionQuiet() && watcher.puzzle.tension >= 0.7) gapMs *= 2
     if (gapMs > 0 && now - watcher.puzzle.lastNoticeAt < gapMs) return
     const values = clues.map((clue) => clue.value).slice(0, 4).join(' / ')
+    const evidenceIds = [...new Set(clues.map((clue) => clue.evId).filter(Boolean))]
     const recent = watcher.puzzle.clues.slice(-6)
       .map((clue) => '[' + clockOf(clue.at) + '] ' + clue.value + '（' + clue.kind + '）')
       .join('；')
-    const textOut = '[谜题]\n最近线索：' + (recent || values) + '\n\n'
+    const textOut = '[谜题]\n最近线索：' + (recent || values)
+      + (evidenceIds.length > 0 ? '\n证据：' + evidenceIds.join('、') + '（需要时用 game_evidence get 取帧核对）' : '')
+      + '\n\n'
       + '[肥鱼实况·解谜] 画面/字幕里出现了线索：' + values + '。'
       + '不要直接给答案；如果它和正在解的机关有关，用一句话点出可以往哪个方向想。'
       + '（如果值得说，把这句话以 ' + PUZZLE_MARKER + ' 开头；没什么值得说的就只回「无」，不要加 ' + PUZZLE_MARKER + '。）'
@@ -1225,7 +1267,8 @@ export function apply(ctx, rawConfig) {
   /**
    * Everything the companion noticed in the last N seconds, oldest first.
    */
-  function recentSummary(seconds = 10) {    const win = Math.max(1, Math.min(300, Math.round(Number(seconds) || 10)))
+  function recentSummary(seconds = 10) {
+    const win = Math.max(1, Math.min(300, Math.round(Number(seconds) || 10)))
     const read = watcher.queue === null
       ? { events: [] }
       : watcher.queue.read({ lastSec: win, limit: 200 })
@@ -1645,6 +1688,20 @@ export function apply(ctx, rawConfig) {
   /** Hint level a puzzle starts at; advancing needs the player's own request. */
   const puzzleHintDefault = () => Math.round(numberOption(readOption(config, 'puzzleHintDefault', 2), 0, 5, 2))
 
+  /**
+   * Evidence behind every puzzle claim, with ids the model can quote.
+   *
+   * Declared after the puzzle readers on purpose: `puzzleEvidenceKeep()` is a
+   * `const` arrow, so touching it during module init would hit the temporal dead
+   * zone and take the whole plugin down (observed once in this build).
+   * Rebuilt on each watch start so the ring capacity follows the current config;
+   * `nextId` lives inside the store and never restarts, so an id from this
+   * session can never point at a different moment later.
+   */
+  let evidence = createEvidenceStore({ capacity: puzzleEvidenceKeep() })
+  /** Pending handle of the static clue scan; null while it is off. */
+  let puzzleScanTimer = null
+
   // ---- wake input knobs ---------------------------------------------------
   /** Names the transcriber should hear right; also the first cast hints for memory. */
   const asrHotwords = () => String(readOption(config, 'asrHotwords', '')).trim().slice(0, 400)
@@ -1830,6 +1887,55 @@ export function apply(ctx, rawConfig) {
 
   /** Rolling write budget so one chatty beat cannot fill the space. */
   const memoryWriteLog = []
+
+  /**
+   * Append one evidence entry to today's evidence log.
+   *
+   * The in-memory ring is bounded, but a debrief has to replay the whole session:
+   * every observation that could become a claim gets one JSONL line with its
+   * frame, region and OCR score. Failures are swallowed — logging must never
+   * break play.
+   *
+   * @param {object} entry evidence store entry
+   */
+  async function appendEvidenceLog(entry) {
+    if (decisionLog() === false) return
+    try {
+      const out = String(readOption(config, 'outDir', '')).trim()
+      const base = out !== '' ? out : dirname(fileURLToPath(import.meta.url))
+      const dir = join(base, 'logs')
+      await mkdir(dir, { recursive: true })
+      const day = new Date().toISOString().slice(0, 10)
+      await appendFile(join(dir, 'evidence-' + day + '.jsonl'), JSON.stringify(entry) + '\n', 'utf8')
+    } catch {
+      /* a log write is never worth an error in the chat */
+    }
+  }
+
+  /**
+   * Attach an evidence id to one dialogue/voice observation, in puzzle mode only.
+   *
+   * Watch mode predates evidence and must keep its exact behaviour, so this is a
+   * no-op there — including no extra log writes.
+   *
+   * @param {object} input
+   * @returns {string} the evId, or '' when not in puzzle mode
+   */
+  function noteEvidence(input) {
+    if (!puzzleMode()) return ''
+    const entry = evidence.add({
+      t: Number(input && input.t) || Date.now(),
+      source: (input && input.source) || 'ocr',
+      frame: String((input && input.frame) || watcher.lastPath || ''),
+      region: String((input && input.region) || ''),
+      text: String((input && input.text) || ''),
+      score: Number(input && input.score) || 0,
+      kind: (input && input.kind) || 'line',
+      ...(Number.isFinite(Number(input && input.legibilityPx)) ? { legibilityPx: Number(input.legibilityPx) } : {}),
+    })
+    void appendEvidenceLog(entry)
+    return entry.evId
+  }
 
   /**
    * Settings that change how a session behaves, recorded with every config write.
@@ -3044,6 +3150,16 @@ export function apply(ctx, rawConfig) {
                 if (typeof event.style === 'string' && event.style !== '' && event.style !== 'unknown') heard.style = event.style
                 if (typeof event.emotionEvent === 'string' && event.emotionEvent !== '' && event.emotionEvent !== 'unknown') heard.voiceEvent = event.emotionEvent
                 if (watcher.lastAudioTag !== '') heard.soundTags = watcher.lastAudioTag
+                const speechEvidence = noteEvidence({
+                  t: at,
+                  source: 'asr',
+                  frame: '',
+                  region: 'audio',
+                  text,
+                  score: 0,
+                  kind: 'line',
+                })
+                if (speechEvidence !== '') heard.evId = speechEvidence
                 watcher.queue.add('speech', { text, at, ...heard })
                 // Puzzle mode keeps a coarse tension estimate so a tense scene
                 // slows the clue notices down instead of muting them.
@@ -3067,6 +3183,130 @@ export function apply(ctx, rawConfig) {
     } catch (error) {
       watcher.audioError = error instanceof Error ? error.message : String(error)
     }
+  }
+
+  // ---- static clue scan (puzzle mode) ------------------------------------
+
+  /** Stop the static clue scan, if it is running. */
+  function stopPuzzleScan() {
+    if (puzzleScanTimer !== null) {
+      clearTimeout(puzzleScanTimer)
+      puzzleScanTimer = null
+    }
+  }
+
+  /**
+   * Read the clue region once and record what it says.
+   *
+   * Unlike the dialogue OCR this reads the whole frame (or a configured
+   * rectangle), because a puzzle's clue is as likely to be a number painted on a
+   * wall as a subtitle. The saved image is named `frame-clue-…` on purpose:
+   * pruneFrames() already ages out `frame-*` files, so scans cannot pile up.
+   *
+   * @param {object} agent capture agent
+   * @param {number} at epoch ms
+   * @returns {Promise<{path: string, lines: object[]}>}
+   */
+  async function ocrClueRegion(agent, at) {
+    await ensureOcrService()
+    const dir = framesDir()
+    await mkdir(dir, { recursive: true })
+    const stamp = new Date(at).toISOString().replace(/[:.]/g, '-')
+    const path = join(dir, `frame-clue-${stamp}.png`)
+    const maxWidth = watcher.settings && Number.isFinite(watcher.settings.maxWidth) ? watcher.settings.maxWidth : 1280
+    const region = puzzleClueRegion()
+    const rect = /^\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*\d+$/.test(region) ? region.split(',').map(Number) : null
+    let saved
+    if (region === 'band') saved = await agent.saveBand(path, bandOptions())
+    else if (rect) saved = await agent.save(path, maxWidth, false, { rect })
+    else saved = await agent.save(path, maxWidth, autoCropOption())
+    if (!saved || saved.ok !== true) throw new Error('could not save the clue frame')
+    const bytes = await readFile(path)
+    const payload = { image: bytes.toString('base64') }
+    if (puzzleOcrEnhance()) payload.enhance = { gamma: 1.35, clahe: true }
+    const response = await fetch(`${ocrServiceUrl()}/ocr-region`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(60000),
+    })
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '')
+      throw new Error(`clue OCR answered HTTP ${response.status}${detail ? ': ' + detail.slice(0, 120) : ''}`)
+    }
+    const result = await response.json()
+    const lines = (Array.isArray(result.lines) ? result.lines : [])
+      .map((line) => ({
+        text: normalizeText(String(line && line.text !== undefined ? line.text : '')).trim(),
+        y: line && typeof line.y === 'number' ? line.y : 0,
+        score: line && typeof line.score === 'number' ? line.score : 0,
+      }))
+      .filter((line) => line.text.length >= 2 && line.score >= 0.4)
+    return { path, lines }
+  }
+
+  /**
+   * One static scan pass.
+   *
+   * Shares `watcher.ocrBusy` with the dialogue channel on purpose: two OCR calls
+   * at once starve each other, and the dialogue is the more urgent one. A skipped
+   * scan is fine — the next tick is 20 seconds away.
+   */
+  async function puzzleScanTick() {
+    if (!puzzleMode() || !watcher.running) return
+    const agent = agentState.agent
+    if (agent === null) return
+    if (watcher.ocrBusy || watcher.puzzle.scanBusy) return
+    const at = Date.now()
+    watcher.puzzle.scanBusy = true
+    watcher.ocrBusy = true
+    try {
+      const scanned = await ocrClueRegion(agent, at)
+      for (const line of scanned.lines) {
+        recordClueLine(line.text, at, 'clue', line.score, { frame: scanned.path })
+      }
+      watcher.puzzle.lastScanAt = at
+      void appendDecision({
+        t: Date.now(),
+        kind: 'scan',
+        lines: scanned.lines.length,
+        frame: scanned.path,
+      })
+    } catch (error) {
+      watcher.puzzle.lastScanError = error instanceof Error ? error.message : String(error)
+    } finally {
+      watcher.puzzle.scanBusy = false
+      watcher.ocrBusy = false
+    }
+  }
+
+  /**
+   * Arm the next static scan, if the mode and the switch both want one.
+   *
+   * Same self-rescheduling `setTimeout` + `unref()` shape as the sampler loop: an
+   * interval can overlap itself, and a stray handle keeps the Host alive.
+   */
+  function armPuzzleScan(delayMs = null) {
+    stopPuzzleScan()
+    if (!puzzleMode() || !watcher.running) return
+    const interval = scanIntervalMs(puzzleScanSec())
+    if (interval === 0) return
+    const generation = watcher.generation
+    const wait = delayMs === null ? interval : Math.max(1000, Math.min(interval, Math.round(delayMs)))
+    const handle = setTimeout(() => {
+      puzzleScanTimer = null
+      loopTimers.delete(handle)
+      if (!watcher.running || !puzzleMode() || generation !== watcher.generation) return
+      void Promise.resolve()
+        .then(() => puzzleScanTick())
+        .catch((error) => { watcher.error = error instanceof Error ? error.message : String(error) })
+        .finally(() => {
+          if (watcher.running && puzzleMode() && generation === watcher.generation) armPuzzleScan()
+        })
+    }, wait)
+    if (typeof handle.unref === 'function') handle.unref()
+    puzzleScanTimer = handle
+    loopTimers.add(handle)
   }
 
   /** Run RapidOCR on a saved frame; only the dialogue band is sent. */
@@ -3772,7 +4012,13 @@ export function apply(ctx, rawConfig) {
       scareUntil: 0,
       scareReason: '',
       tension: 0,
+      lastScanAt: 0,
+      scanBusy: false,
+      lastScanError: '',
     }
+    // Evidence belongs to the session, not the plugin: a new switch-on starts a
+    // fresh ring (ids keep counting so an old id can never resolve to a new frame).
+    evidence = createEvidenceStore({ capacity: puzzleEvidenceKeep() })
     watcher.notifyCount = 0
     watcher.notifyWindowStart = 0
     watcher.notifyMisses = 0
@@ -3828,11 +4074,15 @@ export function apply(ctx, rawConfig) {
         watcher.audioError = error instanceof Error ? error.message : String(error)
       }
     }
+    // Puzzle mode adds a slow scan channel on top of the change-driven sampler:
+    // a number painted on a wall is a clue even when nothing moves.
+    armPuzzleScan(1000)
     return watchState()
   }
 
   /** The master switch, off side: stop sampling, audio, and speech. */
   async function stopWatching() {
+    stopPuzzleScan()
     stopNativeWatch()
     stopWatcher()
     await stopAudioCapture().catch(() => {})
@@ -4145,7 +4395,10 @@ export function apply(ctx, rawConfig) {
           // Delivery and emotion ride on the speech line itself; a line the
           // acoustic model heard as fearful reads differently from a flat one.
           const delivery = event.kind === 'speech' ? deliveryTag(event) : ''
-          return `[${clock}] ${(label[event.kind] || event.kind) + change}：${event.text || ''}${delivery}`
+          // Puzzle mode stamps an error-checkable evidence id on every line it
+          // keeps; showing it here is what lets the model cite instead of recount.
+          const evidence = typeof event.evId === 'string' && event.evId !== '' ? ` 〔${event.evId}〕` : ''
+          return `[${clock}] ${(label[event.kind] || event.kind) + change}：${event.text || ''}${delivery}${evidence}`
         })
         return [{ type: 'text', text: lines.join('\n') + `\n（nextId = ${value.nextId}）` }]
       },
@@ -4412,6 +4665,123 @@ export function apply(ctx, rawConfig) {
         events,
         ...(status.error ? { error: String(status.error) } : {}),
       }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'game_evidence',
+    description:
+      'Evidence behind what was seen: every clue and subtitle observation in horror-puzzle mode gets an id (ev_000412), a timestamp, '
+      + 'the saved frame, the region and the OCR score. Use action=get before a claim is made in a hint, or when the player asks '
+      + '"where did you see that" — then read the returned frame with read_image. '
+      + 'action=list walks the recent ring (filter by kind or window); action=search finds text by substring. '
+      + 'Available in watch mode too, but it only records in horror-puzzle mode.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['list', 'get', 'search'], description: 'list recent evidence, get one id, or search text.' },
+        evId: { type: 'string', description: 'action=get: the evidence id, e.g. ev_000412.' },
+        query: { type: 'string', description: 'action=search: substring to look for.' },
+        sinceId: { type: 'string', description: 'action=list: only entries after this id.' },
+        lastSec: { type: 'number', description: 'action=list: only the last N seconds (default 600).' },
+        kind: { type: 'string', enum: ['clue', 'line', 'sound', 'frame'], description: 'action=list: filter by kind.' },
+        limit: { type: 'integer', description: 'Maximum entries to return (1–200, default 40).' },
+      },
+      required: ['action'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean' },
+          action: { type: 'string' },
+          count: { type: 'integer' },
+          items: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          found: { type: 'boolean' },
+          reason: { type: 'string' },
+        },
+        required: ['ok'],
+      },
+      render: (_args, value) => {
+        if (!value.ok) return [{ type: 'text', text: '没有取到证据：' + (value.reason || 'unknown') + '。' }]
+        if (value.action === 'get') {
+          const item = value.items && value.items[0]
+          if (!item) return [{ type: 'text', text: '这个 id 已经不在内存环里了（会话太久或被清理）。可以 game_evidence list 看还保留着哪些。' }]
+          const clock = new Date(item.t).toTimeString().slice(0, 8)
+          const frame = item.frame ? `帧：${item.frame}${item.frameExists === false ? '（文件已被清理，只能靠文字）' : '（可 read_image 看）'}` : '帧：无（音频来源）'
+          return [{
+            type: 'text',
+            text: `[${clock}] ${item.evId} · ${item.source} · ${item.kind}${item.region ? ' · ' + item.region : ''}\n`
+              + `文字：${item.text || '（空）'}${item.score ? `（OCR ${item.score}）` : ''}\n${frame}`,
+          }]
+        }
+        const items = Array.isArray(value.items) ? value.items : []
+        if (items.length === 0) {
+          return [{
+            type: 'text',
+            text: value.action === 'search'
+              ? '没有找到包含这段文字的证据。换个更短的关键词，或先 list 看最近入库了什么。'
+              : '最近没有证据记录。解谜模式下读到的线索和字幕会自动入库。',
+          }]
+        }
+        const lines = items.map((item) => {
+          const clock = new Date(item.t).toTimeString().slice(0, 8)
+          return `[${clock}] ${item.evId} ${item.kind}/${item.source}${item.region ? '@' + item.region : ''}：${item.text || '（空）'}`
+        })
+        const withFrames = items.filter((item) => item.frame).length
+        return [{
+          type: 'text',
+          text: lines.join('\n') + `\n（共 ${value.count ?? items.length} 条，其中 ${withFrames} 条有帧；取单条用 action=get evId=…）`,
+        }]
+      },
+    },
+    async execute(args) {
+      if (!puzzleMode()) {
+        return {
+          ok: false,
+          action: 'list',
+          reason: '陪看模式不记录证据；切到恐怖解谜模式（gameMode=horror-puzzle）后才会给线索和字幕分配 evId',
+        }
+      }
+      const action = args && ['get', 'search'].includes(args.action) ? args.action : 'list'
+      const limit = Math.max(1, Math.min(200, Math.round(Number(args && args.limit) || (action === 'list' ? 40 : 10))))
+      const attach = async (entry) => {
+        if (!entry.frame) return { ...entry, frameExists: false }
+        try {
+          await access(entry.frame)
+          return { ...entry, frameExists: true }
+        } catch {
+          return { ...entry, frameExists: false }
+        }
+      }
+      if (action === 'get') {
+        const entry = evidence.get(String((args && args.evId) || ''))
+        return {
+          ok: true,
+          action,
+          found: entry !== null,
+          items: entry === null ? [] : [await attach(entry)],
+          count: entry === null ? 0 : 1,
+        }
+      }
+      if (action === 'search') {
+        const found = evidence.search(String(args.query || ''), { limit })
+        const items = []
+        for (const entry of found) items.push(await attach(entry))
+        return { ok: true, action, items, count: items.length }
+      }
+      const lastSec = Number.isFinite(args.lastSec) ? Number(args.lastSec) : 600
+      const listed = evidence.list({
+        sinceId: String(args.sinceId || ''),
+        lastSec,
+        kind: String(args.kind || ''),
+        limit,
+      })
+      const items = []
+      for (const entry of listed) items.push(await attach(entry))
+      return { ok: true, action, items, count: items.length }
     },
   })
 

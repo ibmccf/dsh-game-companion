@@ -620,3 +620,18 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
     暗图增强 / 回复上限 / 提醒间隔 / 默认提示等级 / 惊吓静音 / 降频 / 剧透日志），默认收起。
   - 测试：`mode`、`clue-extract`、`scare`、`text-filters.clue`、`mode-isolation` 共 5 个新文件；
     合计 190 条用例全绿，bench 五项不劣化。
+- **build 32**（恐怖解谜 M1：证据层）：
+  - **证据存储**（`lib/evidence.js`）：线索与字幕观测各拿一个 `evId`（`ev_000412` 形式），
+    带时刻、帧路径、区域、OCR 分数与种类。内存是定长环（`puzzleEvidenceKeep`），id 单调递增、
+    淘汰后不复用；每条同时落 `logs/evidence-YYYY-MM-DD.jsonl`，复盘可离线回放。
+  - **取证工具** `game_evidence`：`list` / `get` / `search`；`get` 返回帧路径并标注文件是否还在，
+    模型可以先取证再下结论。陪看模式下该工具明确拒绝（该模式不记录证据）。
+  - **静态巡检**（`lib/scan.js` + `puzzleScanTick`）：画面不动也按 `puzzleScanSec`（默认 20 秒）读线索区；
+    `0` 关闭；与台词 OCR 共用 `watcher.ocrBusy` 锁，忙则跳过本轮而不是排队；帧命名 `frame-clue-…`，
+    由现有 `pruneFrames` 统一清理。
+  - **线索区可配**：`puzzleClueRegion` 支持 `full`（整帧）/ `band`（字幕带）/ `x,y,w,h` 像素矩形。
+  - **暗图增强**：OCR 侧车新增 `enhance {gamma, clahe}` 与 `POST /ocr-region`（区域裁剪 + 增强 + 返回区域坐标）；
+    Node 侧仅在 `puzzleOcrEnhance` 打开时使用，普通字幕路径完全不变。
+  - **事件带 id**：解谜模式下 `queue.add('ocr'|'speech'|'clue')` 的 payload 与 `[谜题]` 提醒都带 `evId`，
+    `game_events` 行尾以 `〔ev_…〕` 显示，便于引用。
+  - 测试：`evidence`（7 条）、`scan`（4 条）；合计 201 条用例全绿。

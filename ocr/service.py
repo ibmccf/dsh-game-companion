@@ -229,6 +229,34 @@ def crop_and_scale(image, rect, max_edge=1400):
     return crop
 
 
+def enhance_image(image, enhance=None):
+    """
+    Make a dark frame readable before OCR.
+
+    Horror games are dim by design: a note on a wall can be legible to a player
+    while RapidOCR sees noise. Gamma lifts the mid-tones ('the note is lit by a
+    dying lamp') and CLAHE recovers local contrast; both are opt-in and default to
+    off, so the ordinary subtitle path is byte-identical to before.
+    """
+    if not isinstance(enhance, dict) or not enhance:
+        return image
+    import cv2
+    import numpy as np
+    out = image
+    gamma = enhance.get("gamma")
+    if isinstance(gamma, (int, float)) and 0.2 <= float(gamma) <= 3.0 and abs(float(gamma) - 1.0) > 0.01:
+        inverse = 1.0 / float(gamma)
+        table = np.array([((index / 255.0) ** inverse) * 255 for index in range(256)]).astype("uint8")
+        out = cv2.LUT(out, table)
+    if enhance.get("clahe") is True:
+        lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
+        lightness, a, b = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        lightness = clahe.apply(lightness)
+        out = cv2.cvtColor(cv2.merge([lightness, a, b]), cv2.COLOR_LAB2BGR)
+    return out
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "dsh-game-companion-ocr/1.0"
     engine = None
@@ -311,6 +339,49 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": str(exc)})
             return
         if path != "/ocr":
+            if path == "/ocr-region":
+                try:
+                    import base64
+                    import time as _time
+                    payload = self._json_body()
+                    raw = str(payload.get("image") or "")
+                    if raw == "":
+                        raise ValueError("image must be one base64 PNG/JPEG string")
+                    started = _time.time()
+                    image = decode_image(base64.b64decode(raw))
+                    height, width = image.shape[0], image.shape[1]
+                    rect = payload.get("rect")
+                    unit = str(payload.get("unit") or "px")
+                    x = y = 0
+                    w, h = width, height
+                    if rect is not None:
+                        if not isinstance(rect, list) or len(rect) != 4:
+                            raise ValueError("rect must be [x, y, w, h]")
+                        if unit == "frac":
+                            x, y, w, h = (float(value) * (width if index % 2 == 0 else height)
+                                          for index, value in enumerate(rect))
+                        else:
+                            x, y, w, h = (float(value) for value in rect)
+                    left = max(0, min(width - 1, int(round(x))))
+                    top = max(0, min(height - 1, int(round(y))))
+                    right = min(width, left + max(1, int(round(w))))
+                    bottom = min(height, top + max(1, int(round(h))))
+                    crop = image[top:bottom, left:right]
+                    if crop.size == 0:
+                        raise ValueError("the clue region is outside the image")
+                    crop = enhance_image(crop, payload.get("enhance"))
+                    result = self.engine(crop)
+                    ms = int((_time.time() - started) * 1000)
+                    self._json(200, {
+                        "lines": lines_from_result(result, crop.shape[0]),
+                        "ms": ms,
+                        "region": {"x": left, "y": top, "w": max(1, right - left), "h": max(1, bottom - top)},
+                        "w": int(width),
+                        "h": int(height),
+                    })
+                except Exception as exc:  # noqa: BLE001 - report, never crash the server
+                    self._json(400, {"error": str(exc)})
+                return
             if path in ("/ocr-batch", "/sheet"):
                 try:
                     payload = self._json_body()
@@ -334,6 +405,8 @@ class Handler(BaseHTTPRequestHandler):
                         self._png(sheet)
                         return
                     gap = payload.get("gap")
+                    if payload.get("enhance"):
+                        images = [enhance_image(image, payload.get("enhance")) for image in images]
                     stack, offsets = stack_bands(images, int(gap) if isinstance(gap, (int, float)) else 24)
                     result = self.engine(stack)
                     ms = int((time.time() - started) * 1000)
@@ -379,6 +452,19 @@ class Handler(BaseHTTPRequestHandler):
             data = self.rfile.read(length)
             started = time.time()
             image = decode_image(data)
+            # Enhancement is opt-in through the query string, so the raw-body
+            # call keeps working exactly as before for every existing caller.
+            from urllib.parse import parse_qs, urlparse
+            query = parse_qs(urlparse(self.path).query)
+            enhance = {}
+            if query.get("gamma"):
+                try:
+                    enhance["gamma"] = float(query["gamma"][0])
+                except ValueError:
+                    enhance["gamma"] = 1.0
+            if query.get("clahe", [""])[0] in ("1", "true", "on"):
+                enhance["clahe"] = True
+            image = enhance_image(image, enhance)
             height, width = image.shape[0], image.shape[1]
             result = self.engine(image)
             ms = int((time.time() - started) * 1000)
