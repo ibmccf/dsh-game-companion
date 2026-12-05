@@ -57,11 +57,13 @@ test('the memory space is never derived from the puzzle game id', () => {
 })
 
 test('the clue line is copied, then falls through to the historical filters', () => {
-  // Copy first, no diversion: the very next statement is the historical chain.
-  assert.match(
-    source,
-    /if \(puzzleMode\(\) && isClueLine\(text\)\) \{\n\s+recordClueLine\([^\n]*\n\s+\}\n\s+if \(isNoiseLine\(text\) \|\| isChromeLine\(text\) \|\| isHostUi\(text\)\) continue/,
-  )
+  // Copy first, no diversion: between the copy call and the historical filter
+  // chain there must be no `continue` (only the additive world observation).
+  const clueCall = source.indexOf('recordClueLine(text, at, label')
+  assert.notEqual(clueCall, -1)
+  const noise = source.indexOf('if (isNoiseLine(text) || isChromeLine(text) || isHostUi(text)) continue', clueCall)
+  assert.notEqual(noise, -1, 'historical filter chain missing after the clue copy')
+  assert.doesNotMatch(source.slice(clueCall, noise), /continue/)
 })
 
 test('the clue channel does not write watch state', () => {

@@ -26,7 +26,7 @@
 
 ---
 
-## 二、十个工具
+## 二、十二个工具
 
 | 工具 | 做什么 |
 |---|---|
@@ -36,6 +36,8 @@
 | `game_evidence` | 解谜模式取证：线索/字幕观测的 `evId`、时刻、帧路径、区域、OCR 分数；`get` 后可 `read_image` 复核 |
 | `game_clues` | 线索表：数字/日期/符号/颜色/方向/文字规则；观察必须带 `evId`，没证据只能记成假设（不进摘要） |
 | `game_puzzle` | 谜题表：`define` 建谜题、`read/list` 查看、`solve` 跑确定性求解器（只回状态，答案进保险箱）、`verify` 校验玩家试的答案、`advance_hint` 按玩家原话升提示等级；提示等级不能由模型自己升 |
+| `game_world` | 房间图与道具：`add_room`/`link_rooms` 维护拓扑、`here` 按台词里的房间名推断当前房间、`acquire`/`use` 记道具 |
+| `game_classify` | 内容分类：主线 / 附加内容 / 特典菜单 / 彩蛋 / 制作名单 / 调试残留；改判必须写理由，插件记 `history` |
 | `game_memory` | 读/写剧情记忆：人物、事件、伏笔、前情摘要 |
 | `game_audio` | 音频通道状态：响度、低频占比、节奏、沉默——只看气氛，不做识别；装了声音模型时还会报「响声」（敲门/脚步/警报） |
 | `game_speech` | 语音转写通道：开关、最近转写、每句延迟；还报告静音判定引擎（Silero/能量）、情绪打标是否就绪、丢掉了多少条编造转写 |
@@ -193,6 +195,10 @@
 - **确定性求解器**：排列/组合/算术/数列/进制/古典密码（凯撒/仿射/摩斯/栅栏）/滑块 BFS；`none` 的提示
   是「线索可能读错，请回看证据帧」，不是「改个约束再试」。复杂逻辑题可选 Z3 侧车（懒启动，
   未安装自动降级 `unavailable`，见 `docs/INSTALL.md` §5）。
+- **世界模型**：`game_world` 记房间/出口/道具；台词里出现已知房间名时自动把 `here` 更新过去，
+  没有证据就保持原状并标注低置信度，不瞎猜。`[世界]` 一行随提示词附录出现。
+- **内容分类**：`game_classify` 区分主线/附加内容/特典菜单/彩蛋/制作名单/调试残留；改判会写
+  `history`（谁在什么时候、凭什么证据改的），不允许静默覆盖。
 - **按需高清**：`game_look` 默认仍是 640 宽；只有 `forClue: true` 的取线索调用才全宽出图并带字高门禁，
   避免 640 宽把 `2413` 读成 `241B`，也不抬高陪看的图片 token。
 - **会话隔离**：剧情记忆空间推导不变；线索与谜题存 `memory/<space>/puzzle/<游戏ID>/<周目>/`。
@@ -221,9 +227,10 @@
 node tools/debrief.mjs \
   --session ~/.dsh/sessions/<...>/session.v4.jsonl.zstd \
   --frames ~/AppData/Local/Temp/dsh-game-companion/frames \
+  --logs ~/Documents/.../dsh-game-companion/logs \
   --out debrief-2026-12-05-round1 --title "《游戏名》"
-# → index.html（逐条时间线：提示词/附图/回复）
-# → data.json（机器可读，含统计） · images/（唤醒附图）
+# → index.html（逐条时间线：提示词/附图/回复 + 解谜维度：提示推进/剧透拦截/抑制原因）
+# → data.json（机器可读，含统计与 puzzle 段） · images/（唤醒附图）
 # → frames/（采样帧 + contact-sheet.png 联系表）
 ```
 

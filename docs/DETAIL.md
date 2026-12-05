@@ -698,3 +698,17 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
   - **bench**：新增 `spoiler-gate` 场景与 `spoilerLeakRate`、`hintOverrunRate`（均 0）；
     合计 9 个场景、9 项指标。
   - 测试：新增 `solver`（11 条）、`spoiler-gate`（10 条）、`z3-client`（3 条）；合计 268 条用例全绿。
+- **build 36**（M5 世界模型 + M6 基准收口，v0.11.0）：
+  - **世界模型**（`lib/world-model.js`）：`upsertRoom` / `linkRooms` / `acquireItem` / `useItem` /
+    `inferHere` / `formatWorldDigest`；`inferHere` 只在台词里出现已知房间名时移动 `here`，换镜但没认出
+    房间名时保持原状并给低置信度；落盘 `rooms.json` / `items.json`，与线索表同目录。
+  - **内容分类**（`lib/content-type.js`）：`classifyContent(features)` → 类型 + 置信度 + 证据；
+    `revise()` 改判必写 `history`（时间、旧类型、理由、证据）；落盘 `content-types.json`。
+  - **工具**：`game_world`（map/here/add_room/link_rooms/acquire/use）与 `game_classify`（read/set）；
+    解谜附录新增 `[世界]` / `[内容]` 两段（受同一 `puzzlePromptBudget`）。
+  - **bench**（M6）：新增 5 个场景（`clue-numbers` / `static-clue` / `scare-flash` / `solver-bench` /
+    `layer-digest`）与 7 项指标（`clueMissRate`、`clueFalseRate`、`solveAccuracy`、`layerConfusionRate`、
+    `scareMissRate`、`scareFalseRate`，加上已有的剧透/越级）；共 14 段、17 项指标全绿。
+  - **复盘**（M6-3）：`tools/debrief.mjs --logs <插件 logs>` 增加解谜维度（提示推进、剧透拦截、抑制原因、
+    内容改判、证据行/帧数），写进 `index.html` 与 `data.json`。
+  - 测试：新增 `world-model`（9 条）、`content-type`（7 条）；合计 284 条用例全绿。

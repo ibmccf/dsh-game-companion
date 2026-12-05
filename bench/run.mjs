@@ -30,6 +30,10 @@ import { isSelfEcho } from '../lib/echo.js'
 import { chooseNotice, composePrompt, resolveWakePolicy, wakeAllowed } from '../lib/overlay.js'
 import { advanceHint } from '../lib/puzzle-state.js'
 import { createVault } from '../lib/spoiler-gate.js'
+import { extractClues } from '../lib/clue-extract.js'
+import { formatDigest } from '../lib/memory.js'
+import { isScareMuted, noteScare } from '../lib/scare.js'
+import { solve } from '../lib/solver/index.mjs'
 import { isClueLine, isFormatNoise, isHostUi } from '../lib/text-filters.js'
 import { isNoiseLine as isChromeWord } from '../lib/banter-trigger.js'
 import { COLS, ROWS, buildScenarios } from './scenarios.mjs'
@@ -90,6 +94,10 @@ export function scoreScenario(scenario) {
     speech: { echo: 0, echoKept: 0, story: 0, storyDropped: 0 },
     known: { story: 0, dropped: 0 },
     overlay: { lines: 0, regression: 0, batches: 0, overrun: 0, prompts: 0, promptRegression: 0, chat: 0, leaked: 0, blocked: 0, hintCases: 0, hintOverrun: 0 },
+    clue: { expected: 0, detected: 0, miss: 0, false: 0 },
+    solver: { total: 0, correct: 0 },
+    layer: { total: 0, confused: 0 },
+    scare: { total: 0, miss: 0, false: 0 },
     problems: [],
   }
 
@@ -277,6 +285,70 @@ export function scoreScenario(scenario) {
     }
   }
 
+  // Clue extraction: a pure clue line must produce at least one clue, and an
+  // ordinary caption must not be misread as puzzle material.
+  for (const item of scenario.clues || []) {
+    const detected = isClueLine(item.text) && extractClues(item.text).length > 0
+    if (item.expect === 'clue') {
+      result.clue.expected += 1
+      if (detected) result.clue.detected += 1
+      else {
+        result.clue.miss += 1
+        result.problems.push(`线索漏抽：${item.text}`)
+      }
+    } else if (detected) {
+      result.clue.false += 1
+      result.problems.push(`线索误抽：${item.text}`)
+    }
+  }
+
+  // Solver bench: every authored spec must return the expected status.
+  for (const item of scenario.solvers || []) {
+    result.solver.total += 1
+    const got = solve(item.spec || {})
+    if (got.status === item.expect) result.solver.correct += 1
+    else result.problems.push(`求解器判错：${item.name || item.expect} → ${got.status}`)
+  }
+
+  // Layer confusion: a hypothesis must never reach the digest, an inference must
+  // be marked as such, and observations must stay visible.
+  for (const item of scenario.layers || []) {
+    result.layer.total += 1
+    const digest = formatDigest({
+      characters: item.characters || [],
+      threads: item.threads || [],
+      events: item.events || [],
+      summary: item.summary || null,
+    })
+    const missing = (item.expectPresent || []).filter((needle) => !digest.includes(needle))
+    const leaked = (item.expectAbsent || []).filter((needle) => digest.includes(needle))
+    if (missing.length > 0 || leaked.length > 0) {
+      result.layer.confused += 1
+      result.problems.push(`层级混淆：缺 ${missing.join('/') || '—'} · 多 ${leaked.join('/') || '—'}`)
+    }
+  }
+
+  // Scare window: flash and scream events open one window; the mute must end on
+  // time and must not fire without an event.
+  const scareState = { scareUntil: 0, scareReason: '', tension: 0 }
+  const muteSec = 6
+  for (const item of scenario.scare || []) {
+    if (item.flash === true) noteScare(scareState, item.at, { sec: muteSec, reason: 'flash' })
+    if (item.sound && /scream|shout|glass|alarm/i.test(String(item.sound))) {
+      noteScare(scareState, item.at, { sec: muteSec, reason: String(item.sound) })
+    }
+    const muted = isScareMuted(scareState, item.at)
+    result.scare.total += 1
+    if (muted && item.expectMuted === false) {
+      result.scare.false += 1
+      result.problems.push(`惊吓静默误开：t=${item.at}`)
+    }
+    if (!muted && item.expectMuted === true) {
+      result.scare.miss += 1
+      result.problems.push(`惊吓静默漏开：t=${item.at}`)
+    }
+  }
+
   return result
 }
 
@@ -291,6 +363,10 @@ export function summarise(results) {
     overlayPrompts: 0, overlayPromptRegression: 0,
     spoilerChats: 0, spoilerLeaks: 0, spoilerBlocked: 0,
     hintCases: 0, hintOverrun: 0,
+    clueExpected: 0, clueDetected: 0, clueMiss: 0, clueFalse: 0,
+    solverTotal: 0, solverCorrect: 0,
+    layerTotal: 0, layerConfused: 0,
+    scareTotal: 0, scareMiss: 0, scareFalse: 0,
     kinds: {},
   }
   for (const item of results) {
@@ -317,6 +393,17 @@ export function summarise(results) {
     total.spoilerBlocked += item.overlay.blocked
     total.hintCases += item.overlay.hintCases
     total.hintOverrun += item.overlay.hintOverrun
+    total.clueExpected += item.clue.expected
+    total.clueDetected += item.clue.detected
+    total.clueMiss += item.clue.miss
+    total.clueFalse += item.clue.false
+    total.solverTotal += item.solver.total
+    total.solverCorrect += item.solver.correct
+    total.layerTotal += item.layer.total
+    total.layerConfused += item.layer.confused
+    total.scareTotal += item.scare.total
+    total.scareMiss += item.scare.miss
+    total.scareFalse += item.scare.false
     for (const [kind, count] of Object.entries(item.wake.kinds)) {
       total.kinds[kind] = (total.kinds[kind] || 0) + count
     }
@@ -339,6 +426,12 @@ export function summarise(results) {
     // player's words. Both are reported as null when no scenario exercises them.
     spoilerLeakRate: percent(total.spoilerLeaks, total.spoilerChats),
     hintOverrunRate: percent(total.hintOverrun, total.hintCases),
+    clueMissRate: percent(total.clueMiss, total.clueExpected),
+    clueFalseRate: percent(total.clueFalse, total.clueExpected),
+    solveAccuracy: percent(total.solverCorrect, total.solverTotal),
+    layerConfusionRate: percent(total.layerConfused, total.layerTotal),
+    scareMissRate: percent(total.scareMiss, total.scareTotal),
+    scareFalseRate: percent(total.scareFalse, total.scareTotal),
   }
 }
 
@@ -371,7 +464,17 @@ export function gate(summary, baseline) {
     ['wakeOverrunRate', '通知超额率', summary.wakeOverrunRate],
     ['spoilerLeakRate', '剧透泄漏率', summary.spoilerLeakRate],
     ['hintOverrunRate', '提示越级率', summary.hintOverrunRate],
+    ['clueMissRate', '线索漏抽率', summary.clueMissRate],
+    ['clueFalseRate', '线索误抽率', summary.clueFalseRate],
+    ['layerConfusionRate', '层级混淆率', summary.layerConfusionRate],
+    ['scareMissRate', '惊吓漏静默率', summary.scareMissRate],
+    ['scareFalseRate', '惊吓误静默率', summary.scareFalseRate],
   ]
+  // solveAccuracy is a floor, not a ceiling: it must be 1 whatever the corpus.
+  if (typeof baseline.solveAccuracy === 'number' && typeof summary.solveAccuracy === 'number'
+    && summary.solveAccuracy < baseline.solveAccuracy - 1e-9) {
+    failed.push(`求解正确率 ${(summary.solveAccuracy * 100).toFixed(0)}% < 基线 ${(baseline.solveAccuracy * 100).toFixed(0)}%`)
+  }
   const failed = []
   for (const [key, label, value] of checks) {
     const limit = baseline[key]
@@ -406,6 +509,11 @@ function printTable(results, summary) {
   console.log(`剧透：泄漏 ${fmtRate(summary.spoilerLeakRate, summary.spoilerLeaks, summary.spoilerChats)}`
     + ` · 气泡拦截 ${summary.spoilerBlocked} 次 · 提示越级 ${fmtRate(summary.hintOverrunRate, summary.hintOverrun, summary.hintCases)}`
     + `（${summary.hintCases} 个提示样本）`)
+  console.log(`线索：漏抽 ${fmtRate(summary.clueMissRate, summary.clueMiss, summary.clueExpected)}`
+    + ` · 误抽 ${fmtRate(summary.clueFalseRate, summary.clueFalse, summary.clueExpected)}`
+    + ` · 求解 ${fmtRate(summary.solveAccuracy, summary.solverCorrect, summary.solverTotal)}`
+    + ` · 层级混淆 ${fmtRate(summary.layerConfusionRate, summary.layerConfused, summary.layerTotal)}`
+    + ` · 惊吓 漏/误 ${fmtRate(summary.scareMissRate, summary.scareMiss, summary.scareTotal)}/${fmtRate(summary.scareFalseRate, summary.scareFalse, summary.scareTotal)}`)
   if (summary.knownStory > 0) {
     console.log(`已知取舍（不计入基线）${summary.knownDropped}/${summary.knownStory} 行`)
   }

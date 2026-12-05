@@ -75,6 +75,23 @@ import { solve as solvePuzzleSpec, statusLabel as solverStatusLabel, validateSpe
 import { createZ3Client } from './lib/solver/z3-client.js'
 import { HINT_LEVELS, SPOILER_FALLBACK, createVault } from './lib/spoiler-gate.js'
 import {
+  acquireItem,
+  formatWorldDigest,
+  inferHere,
+  normalizeItem,
+  normalizeRoom,
+  linkRooms,
+  upsertRoom,
+  useItem,
+} from './lib/world-model.js'
+import {
+  classifyContent,
+  contentTypeLabel,
+  formatContentDigest,
+  normalizeClassification,
+  revise as reviseContentType,
+} from './lib/content-type.js'
+import {
   CLUE_KINDS,
   advanceHint,
   formatPuzzleDigest,
@@ -112,7 +129,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 35
+export const BUILD = 36
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -1124,6 +1141,9 @@ export function apply(ctx, rawConfig) {
       if (puzzleMode() && isClueLine(text)) {
         recordClueLine(text, at, label, typeof raw.score === 'number' ? raw.score : 0)
       }
+      // World model: a known room name in the line is evidence for "here". This
+      // is additive and gated; it never changes the subtitle verdict.
+      if (puzzleMode()) noteWorldObservation(text, at)
       if (isNoiseLine(text) || isChromeLine(text) || isHostUi(text)) continue
       const key = normalizeForCompare(text)
       if (key.length === 0) continue
@@ -2024,6 +2044,92 @@ export function apply(ctx, rawConfig) {
     puzzleVaultMeta = {}
   }
 
+  // ---- world model (rooms / items) + content classification --------------
+  /**
+   * The room graph and item list for this game.
+   *
+   * Kept beside the clue table (same nested puzzle directory) so a save slot's
+   * world does not mix with another run. The model observes; this state keeps the
+   * graph consistent.
+   */
+  let worldState = { rooms: [], here: '', items: [] }
+  /** Content-type records (main story / bonus menu / easter egg / credits / debug). */
+  let contentTypes = []
+
+  /** Read rooms.json, which stores `{rooms, here}`; tolerate old/corrupt files. */
+  async function readWorldFile() {
+    try {
+      const parsed = JSON.parse(await readFile(join(puzzleDir(), 'rooms.json'), 'utf8'))
+      if (parsed && Array.isArray(parsed.rooms)) {
+        return {
+          rooms: parsed.rooms.filter((room) => room && typeof room === 'object'),
+          here: String(parsed.here || ''),
+        }
+      }
+    } catch {
+      // missing: empty world
+    }
+    return { rooms: [], here: '' }
+  }
+
+  /** Load the world model + content records from disk. */
+  async function loadWorldState() {
+    const dir = puzzleDir()
+    const world = await readWorldFile()
+    worldState = {
+      rooms: world.rooms,
+      here: world.here,
+      items: await readPuzzleFile(dir, 'items.json'),
+    }
+    contentTypes = await readPuzzleFile(dir, 'content-types.json')
+  }
+
+  /** Persist the world model + content records. */
+  async function saveWorldState(reason = 'update') {
+    try {
+      const dir = puzzleDir()
+      await mkdir(dir, { recursive: true })
+      await writeFile(join(dir, 'rooms.json'), JSON.stringify({ rooms: worldState.rooms, here: worldState.here }, null, 2), 'utf8')
+      await writeFile(join(dir, 'items.json'), JSON.stringify(worldState.items, null, 2), 'utf8')
+      await writeFile(join(dir, 'content-types.json'), JSON.stringify(contentTypes, null, 2), 'utf8')
+      void appendDecision({
+        t: Date.now(),
+        kind: 'world-save',
+        reason,
+        rooms: worldState.rooms.length,
+        items: worldState.items.length,
+        classifications: contentTypes.length,
+      })
+    } catch (error) {
+      watcher.error = error instanceof Error ? error.message : String(error)
+    }
+  }
+
+  /** One-line world state for the prompt appendix. */
+  const worldDigestLine = () => formatWorldDigest(worldState, { budget: 160 })
+
+  /** One-line content classification for the prompt appendix. */
+  const contentDigestLine = () => formatContentDigest(contentTypes, { budget: 120 })
+
+  /**
+   * Is a known room name in this line? If it moved us, persist and log it.
+   *
+   * Cheap, additive and overlay-only: the subtitle channel's verdict is untouched.
+   *
+   * @param {string} text
+   * @param {number} at
+   */
+  function noteWorldObservation(text, at) {
+    if (!puzzleMode() || worldState.rooms.length === 0) return
+    const inferred = inferHere(worldState, { text })
+    if (inferred.roomId && inferred.roomId !== worldState.here) {
+      worldState.here = inferred.roomId
+      void saveWorldState('here-observed')
+      void appendDecision({ t: at, kind: 'world-here', roomId: inferred.roomId, confidence: inferred.confidence })
+    }
+  }
+
+
   /** Merge a seal result into the metadata (keeping reveal history). */
   function rememberVaultMeta(puzzleId, meta) {
     if (!meta) return
@@ -2185,6 +2291,7 @@ export function apply(ctx, rawConfig) {
     for (const puzzle of puzzleState.puzzles) {
       if (puzzle && puzzle.vault && puzzle.puzzleId) puzzleVaultMeta[puzzle.puzzleId] = puzzle.vault
     }
+    await loadWorldState()
     puzzleLoaded = true
     refreshPuzzleDigest()
     return puzzleState
@@ -3474,7 +3581,10 @@ export function apply(ctx, rawConfig) {
     const puzzleAppendix = puzzleMode()
       ? '\n\n【解谜扩展·叠加在陪看上，不改变上面的陪看规则】\n'
         + (puzzleDigestCache !== '' ? '[谜题]\n' + puzzleDigestCache + '\n' : '')
+        + (worldDigestLine() !== '' ? '[世界]\n' + worldDigestLine() + '\n' : '')
+        + (contentDigestLine() !== '' ? '[内容]\n' + contentDigestLine() + '\n' : '')
         + '数字/符号/日期/颜色/方向是线索：记录用 game_clues（观察必须带 game_evidence 的 evId），登记机关用 game_puzzle。'
+        + '房间/道具用 game_world，内容类型用 game_classify；改判必须写理由，插件会记 history。'
         + '三层要分开：观察=游戏明确给出，推断=由观察推出，假设=未验证且不进摘要。'
         + '同一时刻既值得吐槽又值得说线索时，先说线索、吐槽让位；一次只发一句。'
         + '句首用 ' + PUZZLE_MARKER + ' 表示解谜句，用 ' + PET_MARKER + ' 表示陪看句。'
@@ -4306,6 +4416,7 @@ export function apply(ctx, rawConfig) {
           + 'open a watch sentence with ' + PET_MARKER + ' and a puzzle sentence with ' + PUZZLE_MARKER + ', never both. When the overlay policy suppresses a watch remark, do not try to smuggle it back into the puzzle line. '
           + 'Numbers, symbols, dates, colours and directions that appear on screen are clues, not scenery; the clue channel reports them separately from dialogue. '
           + 'Record what you find with game_clues (every observation needs an evId from game_evidence) and define what the clues belong to with game_puzzle. '
+          + 'Track rooms and items with game_world; classify a room as story, bonus menu, easter egg, credits or debug with game_classify (a revision must carry a reason and is recorded). '
           + (puzzleDigestCache !== '' ? '\n[谜题]\n' + puzzleDigestCache + '\n' : '')
           + 'Keep three layers apart: observation (what the screen or the audio plainly shows), inference (a guess built on observations) and hypothesis (unverified). '
           + 'Never say a guess as if it were a setting. '
@@ -5880,6 +5991,238 @@ export function apply(ctx, rawConfig) {
       await savePuzzleState('puzzle-solved-done')
       void appendDecision({ t: Date.now(), kind: 'puzzle-solved', puzzleId: puzzle.puzzleId, reason: 'solve_done' })
       return { ok: true, action: 'solve_done', puzzleId: puzzle.puzzleId, status: 'solved', hintLevel: puzzle.hintLevel }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'game_world',
+    description:
+      'Rooms, exits and items for the game in progress. action=map lists the room graph; action=here reports (or re-infers from an observation with evidence) '
+      + 'which room the player is in; action=add_room registers a room with evidence; action=link_rooms connects two rooms; action=acquire records an item the player picked up; '
+      + 'action=use marks an item as used. The model observes, the plugin keeps the graph consistent. Only available in horror-puzzle mode.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['map', 'here', 'add_room', 'link_rooms', 'acquire', 'use'], description: 'read the map / current room, or write one observation.' },
+        roomId: { type: 'string', description: 'Room id or name (add_room uses name; others may use either).' },
+        name: { type: 'string', description: 'action=add_room: room name as the game shows it, e.g. 书房.' },
+        otherRoomId: { type: 'string', description: 'action=link_rooms: the other room id or name.' },
+        itemId: { type: 'string', description: 'action=acquire/use: item id or name.' },
+        itemName: { type: 'string', description: 'action=acquire: item name as the game shows it.' },
+        evidence: { type: 'array', items: { type: 'string' }, description: 'evIds supporting this observation (recommended for observations).' },
+        text: { type: 'string', description: 'action=here: the dialogue/OCR text to infer the room from.' },
+        changeKind: { type: 'string', description: 'action=here: the sampler change kind (cut/partial/…), if known.' },
+      },
+      required: ['action'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean' },
+          action: { type: 'string' },
+          reason: { type: 'string' },
+          created: { type: 'boolean' },
+          rooms: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          items: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          item: { type: 'object', additionalProperties: true },
+          room: { type: 'object', additionalProperties: true },
+          here: { type: 'string' },
+          confidence: { type: 'number' },
+          digest: { type: 'string' },
+        },
+        required: ['ok'],
+      },
+      render: (_args, value) => {
+        if (!value.ok) {
+          const reason = String(value.reason || 'unknown').replace(/[。.!！?？]+$/, '')
+          return [{ type: 'text', text: '没有执行：' + reason + '。' }]
+        }
+        if (value.action === 'here') {
+          return [{ type: 'text', text: (value.here ? '当前房间：' + value.here : '还判断不出在哪个房间') + '（置信度 ' + (value.confidence ?? 0) + '）\n' + (value.digest || '') }]
+        }
+        if (value.action === 'map') {
+          const rooms = Array.isArray(value.rooms) ? value.rooms : []
+          if (rooms.length === 0) return [{ type: 'text', text: '还没有房间。看到新房间用 action=add_room 记一个（带 evidence）。' }]
+          const lines = rooms.map((room) => `- ${room.name}${value.here && (value.here === room.roomId || value.here === room.name) ? '（当前）' : ''}${(room.links || []).length ? ' → ' + (room.links || []).length + ' 个出口' : ''}`)
+          return [{ type: 'text', text: lines.join('\n') + (value.digest ? '\n' + value.digest : '') }]
+        }
+        if (value.action === 'acquire' || value.action === 'use') {
+          return [{ type: 'text', text: (value.action === 'acquire' ? (value.created ? '已记下道具：' : '已更新道具：') : '已标记使用：') + ((value.item && value.item.name) || '') + (value.digest ? '\n' + value.digest : '') }]
+        }
+        return [{ type: 'text', text: (value.created ? '已登记房间：' : '已更新房间：') + ((value.room && value.room.name) || value.here || '') + (value.digest ? '\n' + value.digest : '') }]
+      },
+    },
+    async execute(args) {
+      if (!puzzleMode()) return { ok: false, action: args.action || 'map', reason: '世界模型只在恐怖解谜模式下可用：先用 game_config 把 gameMode 切到 horror-puzzle' }
+      await ensurePuzzleLoaded()
+      const action = ['map', 'here', 'add_room', 'link_rooms', 'acquire', 'use'].includes(args.action) ? args.action : 'map'
+      const byId = (key) => worldState.rooms.find((room) => room.roomId === key || room.name === key)
+      if (action === 'map') {
+        return { ok: true, action, rooms: worldState.rooms, items: worldState.items, here: worldState.here, digest: worldDigestLine() }
+      }
+      if (action === 'here') {
+        const inferred = inferHere(worldState, {
+          changeKind: String(args.changeKind || ''),
+          text: String(args.text || ''),
+          evidence: Array.isArray(args.evidence) ? args.evidence : [],
+        })
+        if (inferred.roomId && inferred.roomId !== worldState.here) {
+          worldState.here = inferred.roomId
+          await saveWorldState('here-inferred')
+          void appendDecision({ t: Date.now(), kind: 'world-here', roomId: inferred.roomId, confidence: inferred.confidence })
+        } else if (inferred.confidence < 0.5 && inferred.reason) {
+          void appendDecision({ t: Date.now(), kind: 'world-here-unsure', reason: inferred.reason })
+        }
+        return {
+          ok: true,
+          action,
+          here: worldState.here,
+          confidence: inferred.confidence,
+          reason: inferred.reason,
+          rooms: worldState.rooms,
+          digest: worldDigestLine(),
+        }
+      }
+      const budget = spendPuzzleWrite()
+      if (!budget.ok) return { ok: false, action, reason: budget.reason }
+      if (action === 'add_room') {
+        const result = upsertRoom(worldState.rooms, { name: args.name || args.roomId, evidence: args.evidence }, Date.now())
+        if (!result.room) return { ok: false, action, reason: '房间需要 name。' }
+        worldState.rooms = result.rooms
+        if (worldState.here === '') worldState.here = result.room.roomId
+        await saveWorldState('room-added')
+        return { ok: true, action, created: result.created, room: result.room, here: worldState.here, rooms: worldState.rooms, digest: worldDigestLine() }
+      }
+      if (action === 'link_rooms') {
+        const linked = linkRooms(worldState.rooms, String(args.roomId || ''), String(args.otherRoomId || ''))
+        if (!linked.ok) return { ok: false, action, reason: linked.reason }
+        worldState.rooms = linked.rooms
+        await saveWorldState('rooms-linked')
+        return { ok: true, action, rooms: worldState.rooms, digest: worldDigestLine() }
+      }
+      if (action === 'acquire') {
+        const result = acquireItem(worldState.items, { name: args.itemName || args.itemId, evidence: args.evidence }, Date.now())
+        if (!result.item) return { ok: false, action, reason: '道具需要 itemName。' }
+        worldState.items = result.items
+        await saveWorldState('item-acquired')
+        return { ok: true, action, created: result.created, item: result.item, digest: worldDigestLine() }
+      }
+      // use
+      const used = useItem(worldState.items, String(args.itemId || args.itemName || ''), Date.now())
+      if (!used.ok) return { ok: false, action, reason: used.reason }
+      worldState.items = used.items
+      await saveWorldState('item-used')
+      const item = worldState.items.find((row) => row.itemId === (args.itemId || '') || row.name === (args.itemName || '')) || null
+      return { ok: true, action, item, digest: worldDigestLine() }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'game_classify',
+    description:
+      'Content classification for a room: main_story, bonus, bonus_menu, easter_egg, credits or debug. '
+      + 'action=read lists the records; action=set classifies one room (explicit contentType, or observed features such as menu/credits/debug/fourthWall/bonus) with evidence. '
+      + 'A revision is allowed but never silent: changing a type writes history. Only available in horror-puzzle mode.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['read', 'set'], description: 'read records or classify one room.' },
+        roomId: { type: 'string', description: 'Room id or name.' },
+        name: { type: 'string', description: 'Human-readable room name for the record.' },
+        contentType: { type: 'string', enum: ['main_story', 'bonus', 'bonus_menu', 'easter_egg', 'credits', 'debug'], description: 'Explicit classification.' },
+        features: { type: 'object', additionalProperties: true, description: 'Alternative to contentType: observed features (debug/credits/menu/bonus/fourthWall booleans).' },
+        confidence: { type: 'number', description: 'Confidence 0–1; omitted derives from the evidence.' },
+        evidence: { type: 'array', items: { type: 'string' }, description: 'evIds supporting the classification.' },
+        reason: { type: 'string', description: 'Why this classification, one short line.' },
+      },
+      required: ['action'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean' },
+          action: { type: 'string' },
+          reason: { type: 'string' },
+          record: { type: 'object', additionalProperties: true },
+          records: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          changed: { type: 'boolean' },
+          from: { type: 'string' },
+          digest: { type: 'string' },
+        },
+        required: ['ok'],
+      },
+      render: (_args, value) => {
+        if (!value.ok) {
+          const reason = String(value.reason || 'unknown').replace(/[。.!！?？]+$/, '')
+          return [{ type: 'text', text: '没有执行：' + reason + '。' }]
+        }
+        if (value.action === 'read') {
+          const records = Array.isArray(value.records) ? value.records : []
+          if (records.length === 0) return [{ type: 'text', text: '还没有内容分类记录。' }]
+          const lines = records.map((record) => `- ${record.name || record.roomId}：${contentTypeLabel(record.contentType)}（${record.confidence}）${record.history && record.history.length ? ' · 改判过 ' + record.history.length + ' 次' : ''}`)
+          return [{ type: 'text', text: lines.join('\n') }]
+        }
+        const record = value.record || {}
+        const changedNote = value.changed ? `（由「${contentTypeLabel(value.from)}」改判，已写入 history）` : ''
+        return [{ type: 'text', text: `已记录：${record.name || record.roomId} = ${contentTypeLabel(record.contentType)}（置信度 ${record.confidence}）${changedNote}` }]
+      },
+    },
+    async execute(args) {
+      if (!puzzleMode()) return { ok: false, action: args.action || 'read', reason: '内容分类只在恐怖解谜模式下可用：先用 game_config 把 gameMode 切到 horror-puzzle' }
+      await ensurePuzzleLoaded()
+      if (args.action !== 'set') {
+        return { ok: true, action: 'read', records: contentTypes, digest: contentDigestLine() }
+      }
+      const budget = spendPuzzleWrite()
+      if (!budget.ok) return { ok: false, action: 'set', reason: budget.reason }
+      const roomKey = String(args.roomId || '').trim()
+      if (roomKey === '') return { ok: false, action: 'set', reason: '需要 roomId（或房间名）。' }
+      const previous = contentTypes.find((record) => record.roomId === roomKey || record.name === roomKey) || null
+      const room = worldState.rooms.find((row) => row.roomId === roomKey || row.name === roomKey) || null
+      const roomId = previous ? previous.roomId : (room ? room.roomId : roomKey)
+      const name = String(args.name || (previous && previous.name) || (room && room.name) || roomKey).slice(0, 40)
+      let classification
+      if (args.features && typeof args.features === 'object') {
+        classification = classifyContent({
+          ...args.features,
+          name,
+          evidence: Array.isArray(args.evidence) ? args.evidence : args.features.evidence,
+        })
+      } else {
+        const type = String(args.contentType || '')
+        if (!['main_story', 'bonus', 'bonus_menu', 'easter_egg', 'credits', 'debug'].includes(type)) {
+          return { ok: false, action: 'set', reason: 'contentType 不合法：需要 main_story/bonus/bonus_menu/easter_egg/credits/debug，或传 features。' }
+        }
+        classification = {
+          contentType: type,
+          confidence: Number.isFinite(Number(args.confidence)) ? Number(args.confidence) : 0.8,
+          evidence: Array.isArray(args.evidence) ? args.evidence : [],
+          reason: String(args.reason || ''),
+        }
+      }
+      const revised = reviseContentType(previous, {
+        roomId,
+        name,
+        contentType: classification.contentType,
+        confidence: classification.confidence,
+        evidence: classification.evidence,
+        reason: String(args.reason || classification.reason || ''),
+      }, Date.now())
+      if (revised.record === null) return { ok: false, action: 'set', reason: '分类记录不合法（需要 roomId）。' }
+      contentTypes = contentTypes.filter((record) => record.roomId !== roomId)
+      contentTypes.push(revised.record)
+      if (contentTypes.length > 40) contentTypes = contentTypes.slice(-40)
+      await saveWorldState('content-classified')
+      if (revised.changed) {
+        void appendDecision({ t: Date.now(), kind: 'content-revised', roomId, from: revised.from, to: revised.record.contentType })
+      }
+      return { ok: true, action: 'set', record: revised.record, changed: revised.changed, from: revised.from || '', digest: contentDigestLine() }
     },
   })
 

@@ -48,6 +48,8 @@ Options:
                          (fallback: $DSH_PYTHON, then ${DEFAULT_PYTHON})
   --limit <n>            reply length limit counted in stats (default 45)
   --cols <n>             contact sheet columns (default 6)
+  --logs <dir>           plugin logs directory (decisions-*.jsonl / evidence-*.jsonl);
+                         adds the puzzle dimension: hints, spoiler blocks, suppressions
   -h, --help             show this help
 `
 
@@ -307,8 +309,83 @@ function median(values) {
   return sorted[Math.floor(sorted.length / 2)]
 }
 
-function buildStats(items, manifest, limit) {
-  const wakes = items.filter((item) => item.kind === 'wake')
+/**
+ * Read every JSONL log of one kind from the plugin logs directory.
+ *
+ * @param {string} dir
+ * @param {RegExp} pattern
+ * @returns {object[]}
+ */
+function readJsonlLogs(dir, pattern) {
+  const rows = []
+  let names = []
+  try {
+    names = readdirSync(dir).filter((name) => pattern.test(name)).sort()
+  } catch {
+    return rows
+  }
+  for (const name of names) {
+    let text = ''
+    try {
+      text = readFileSync(join(dir, name), 'utf8').replace(/^\uFEFF/, '')
+    } catch {
+      continue
+    }
+    for (const line of text.split(/\r?\n/)) {
+      if (line.trim() === '') continue
+      try {
+        rows.push(JSON.parse(line))
+      } catch {
+        // one broken line should not lose the whole log
+      }
+    }
+  }
+  return rows
+}
+
+/**
+ * The puzzle dimension of a debrief: every hint the player asked for, every
+ * blocked spoiler, every suppressed watch action, and the evidence index.
+ *
+ * @param {{decisions?: object[], evidence?: object[]}} logs
+ * @returns {object}
+ */
+function buildPuzzleStats({ decisions = [], evidence = [] } = {}) {
+  const hints = decisions.filter((row) => row.kind === 'hint')
+  const blocks = decisions.filter((row) => row.kind === 'spoiler-block')
+  const suppresses = decisions.filter((row) => row.kind === 'puzzle-suppress')
+  const suppressedByReason = {}
+  for (const row of suppresses) {
+    const key = String(row.reason || row.suppressed || 'unknown')
+    suppressedByReason[key] = (suppressedByReason[key] || 0) + 1
+  }
+  const frames = new Set(evidence.map((row) => String(row.frame || '')).filter((path) => path !== ''))
+  return {
+    hints: hints.map((row) => ({
+      time: row.t,
+      puzzleId: row.puzzleId || '',
+      from: row.from ?? 0,
+      to: row.hintLevel ?? row.to ?? 0,
+      playerRequest: String(row.playerRequest || '').slice(0, 120),
+    })),
+    hintAdvances: hints.length,
+    spoilerBlocks: blocks.map((row) => ({ time: row.t, outlet: row.outlet || '', puzzleId: row.puzzleId || '' })),
+    spoilerBlockCount: blocks.length,
+    suppressed: suppresses.length,
+    suppressedByReason,
+    notices: decisions.filter((row) => row.kind === 'puzzle-notice').length,
+    solvableNotices: decisions.filter((row) => row.kind === 'puzzle-solvable').length,
+    solved: decisions.filter((row) => row.kind === 'puzzle-solved').length,
+    contentRevisions: decisions
+      .filter((row) => row.kind === 'content-revised')
+      .map((row) => ({ time: row.t, roomId: row.roomId || '', from: row.from || '', to: row.to || '' })),
+    worldHereChanges: decisions.filter((row) => row.kind === 'world-here').length,
+    evidenceLines: evidence.length,
+    evidenceFrames: frames.size,
+  }
+}
+
+function buildStats(items, manifest, limit) {  const wakes = items.filter((item) => item.kind === 'wake')
   const replies = wakes.map((item) => item.reply).filter((reply) => reply !== '')
   const markedLengths = replies.filter(isMarked).map(charLength)
   return {
@@ -330,7 +407,7 @@ function buildStats(items, manifest, limit) {
   }
 }
 
-function renderHtml({ title, stats, items, limit }) {
+function renderHtml({ title, stats, items, limit, puzzle = null }) {
   const cards = items.map((item, index) => {
     const kindLabel = item.kind === 'wake' ? '唤醒 · 含附图' : '对话'
     const head = item.kind === 'wake'
@@ -358,6 +435,22 @@ function renderHtml({ title, stats, items, limit }) {
   }).join('\n')
 
   const day = items.length > 0 ? new Date(items[0].time).toLocaleDateString('zh-CN') : ''
+  const puzzleHtml = puzzle
+    ? `<section class="card puzzle"><header><b>解谜维度</b></header>
+  <div class="stats">
+    <div class="stat">提示推进 <b>${puzzle.hintAdvances}</b></div>
+    <div class="stat">剧透拦截 <b>${puzzle.spoilerBlockCount}</b></div>
+    <div class="stat">已解 <b>${puzzle.solved}</b></div>
+    <div class="stat">抑制 <b>${puzzle.suppressed}</b></div>
+    <div class="stat">可解通知 <b>${puzzle.solvableNotices}</b></div>
+    <div class="stat">证据 <b>${puzzle.evidenceLines}</b> 行 / ${puzzle.evidenceFrames} 帧</div>
+  </div>
+  ${puzzle.hints.length > 0 ? `<ul>${puzzle.hints.slice(-10).map((row) => `<li>L${escapeHtml(String(row.from))}→L${escapeHtml(String(row.to))} · ${escapeHtml(row.playerRequest || '（无原话）')}</li>`).join('')}</ul>` : '<p class="meta">这一局没有提高过提示等级。</p>'}
+  ${puzzle.spoilerBlocks.length > 0 ? `<p class="meta">拦截出口：${puzzle.spoilerBlocks.map((row) => escapeHtml(row.outlet)).join('、')}</p>` : ''}
+  ${puzzle.contentRevisions.length > 0 ? `<p class="meta">内容改判：${puzzle.contentRevisions.map((row) => escapeHtml(row.roomId + ':' + row.from + '→' + row.to)).join('、')}</p>` : ''}
+  ${puzzle.suppressedByReason && Object.keys(puzzle.suppressedByReason).length > 0 ? `<p class="meta">抑制原因：${escapeHtml(Object.entries(puzzle.suppressedByReason).map(([reason, count]) => reason + '×' + count).join('、'))}</p>` : ''}
+</section>`
+    : ''
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>${escapeHtml(title)} · 陪看复盘 ${escapeHtml(day)}</title>
 <style>
@@ -402,6 +495,7 @@ pre.raw{white-space:pre-wrap;word-break:break-word;background:#12151c;border:1px
   <div class="stat">超 ${limit} 字 <b>${stats.overLimit}</b></div>
   <div class="stat">采样帧 <b>${stats.samplerFrames}</b></div>
 </div>
+${puzzleHtml}
 ${cards}
 </main></body></html>`
 }
@@ -422,6 +516,7 @@ function main() {
   const title = opts.title === undefined ? '陪看复盘' : String(opts.title)
   const limit = opts.limit === undefined ? 45 : Math.max(1, Math.round(Number(opts.limit) || 45))
   const cols = opts.cols === undefined ? 6 : Math.max(1, Math.round(Number(opts.cols) || 6))
+  const logsDir = opts.logs === undefined ? '' : resolve(String(opts.logs))
 
   const events = loadEvents(sessionPath)
   const session = events.find((event) => event.type === 'session')
@@ -441,6 +536,12 @@ function main() {
   const sheet = renderContactSheet(join(OUT_DIR, 'frames'), manifest, python, cols)
 
   const stats = buildStats(items, manifest, limit)
+  const puzzleStats = logsDir === ''
+    ? null
+    : buildPuzzleStats({
+      decisions: readJsonlLogs(logsDir, /^decisions-.*\.jsonl$/),
+      evidence: readJsonlLogs(logsDir, /^evidence-.*\.jsonl$/),
+    })
   const exported = items.map((item) => ({
     time: item.time,
     clock: clock(item.time),
@@ -454,12 +555,13 @@ function main() {
     frame: item.frame ?? null,
   }))
 
-  writeFileSync(join(OUT_DIR, 'index.html'), renderHtml({ title, stats, items: exported, limit }), 'utf8')
+  writeFileSync(join(OUT_DIR, 'index.html'), renderHtml({ title, stats, items: exported, limit, puzzle: puzzleStats }), 'utf8')
   writeFileSync(join(OUT_DIR, 'data.json'), JSON.stringify({
     generatedAt: new Date().toISOString(),
     session: sessionId,
     sessionFile: sessionPath,
     stats,
+    ...(puzzleStats === null ? {} : { puzzle: puzzleStats }),
     items: exported,
     frames: manifest,
   }, null, 2), 'utf8')

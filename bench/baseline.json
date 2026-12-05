@@ -1,5 +1,5 @@
 {
-  "_note": "bench/run.mjs 的回退闸门：任何一项超过这里就退出非 0。数字是人工语料上的当前水平，不是质量目标；加进真实录屏后按新基线重记。overlayRegressionRate / wakeOverrunRate / spoilerLeakRate / hintOverrunRate 必须为 0。",
+  "_note": "bench/run.mjs 的回退闸门：任何一项超过这里就退出非 0。数字是人工语料上的当前水平，不是质量目标；加进真实录屏后按新基线重记。overlayRegressionRate / wakeOverrunRate / spoilerLeakRate / hintOverrunRate / clueMissRate / clueFalseRate / layerConfusionRate / scareMissRate / scareFalseRate 必须为 0，solveAccuracy 必须为 1。",
   "wakeMissRate": 0,
   "wakeFalseRate": 0,
   "ocrMissRate": 0,
@@ -8,5 +8,11 @@
   "overlayRegressionRate": 0,
   "wakeOverrunRate": 0,
   "spoilerLeakRate": 0,
-  "hintOverrunRate": 0
+  "hintOverrunRate": 0,
+  "clueMissRate": 0,
+  "clueFalseRate": 0,
+  "solveAccuracy": 1,
+  "layerConfusionRate": 0,
+  "scareMissRate": 0,
+  "scareFalseRate": 0
 }

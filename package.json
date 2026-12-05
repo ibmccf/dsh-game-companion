@@ -1,6 +1,6 @@
 {
   "name": "dsh-game-companion",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "private": true,
   "type": "module",
   "description": "Let a model watch a story-driven puzzle game with you: fast native capture of a window or the desktop, on-demand frames, and a scene-change log.",
