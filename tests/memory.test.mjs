@@ -31,6 +31,7 @@ test('a character needs a name', () => {
     role: '所长',
     aliases: [],
     known: true,
+    layer: 'observation',
   })
 })
 
@@ -193,4 +194,46 @@ test('a rewrite has to wait out the floor', () => {
 
 test('a summary without a timestamp is not blocked', () => {
   assert.deepEqual(summaryGuard({ text: '旧文件手改的' }, 5000), { ok: true, waitMs: 0 })
+})
+
+test('hypotheses never reach the digest, inferences are marked', () => {
+  const text = formatDigest({
+    characters: [
+      { name: '欧文', role: '主角', known: true, layer: 'observation' },
+      { name: '神秘人', role: '?', known: true, layer: 'hypothesis' },
+      { name: '艾尔希', role: '所长', known: true, layer: 'inference' },
+    ],
+    threads: [
+      { question: '钥匙在哪', status: 'open', layer: 'observation' },
+      { question: '是他吗', status: 'open', layer: 'hypothesis' },
+    ],
+    events: [
+      { summary: '看到血', known: true, at: 1, layer: 'observation' },
+      { summary: '猜是谋杀', known: true, at: 2, layer: 'hypothesis' },
+      { summary: '可能有人来过', known: true, at: 3, layer: 'inference' },
+    ],
+  })
+  assert.ok(text.includes('欧文'))
+  assert.equal(text.includes('神秘人'), false)
+  assert.equal(text.includes('是他吗'), false)
+  assert.equal(text.includes('猜是谋杀'), false)
+  assert.ok(text.includes('艾尔希(所长)（推断）'))
+  assert.ok(text.includes('可能有人来过（推断）'))
+})
+
+test('a later observation upgrades a hypothesis', () => {
+  const first = upsertCharacter([], { name: '欧文', layer: 'hypothesis' })
+  assert.equal(first.characters[0].layer, 'hypothesis')
+  const second = upsertCharacter(first.characters, { name: '欧文', layer: 'observation' })
+  assert.equal(second.characters[0].layer, 'observation')
+  assert.ok(formatDigest({ characters: second.characters }).includes('欧文'))
+})
+
+test('an event repeat with stronger evidence upgrades in place', () => {
+  const first = appendEvent([], { summary: '走廊有人', layer: 'hypothesis' }, 1)
+  const second = appendEvent(first.events, { summary: '走廊有人', layer: 'observation' }, 2)
+  assert.equal(second.added, false)
+  assert.equal(second.updated, true)
+  assert.equal(second.events.length, 1)
+  assert.equal(second.events[0].layer, 'observation')
 })

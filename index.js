@@ -60,6 +60,13 @@ import { MODE_PUZZLE, PUZZLE_MARKER, forcedOption, resolveMode } from './lib/mod
 import { extractClues } from './lib/clue-extract.js'
 import { createEvidenceStore } from './lib/evidence.js'
 import { isScanDue, scanIntervalMs } from './lib/scan.js'
+import {
+  CLUE_KINDS,
+  formatPuzzleDigest,
+  linkClueToPuzzle,
+  upsertClue,
+  upsertPuzzle,
+} from './lib/puzzle-state.js'
 import { isScareMuted, isScareSound, noteScare, tensionFromAudio } from './lib/scare.js'
 import { clampLine, deliveryTag, formatSpeechBlock, normalizeWakeReply } from './lib/wake-input.js'
 import { resolveCaptureRect } from './lib/capture-rect.js'
@@ -89,7 +96,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 32
+export const BUILD = 33
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -1193,6 +1200,21 @@ export function apply(ctx, rawConfig) {
       if (watcher.puzzle.clues.length > 200) {
         watcher.puzzle.clues.splice(0, watcher.puzzle.clues.length - 200)
       }
+      // Persist into the game's clue table as an observation (it cites evidence).
+      // Duplicates merge, so a clue that stays on screen is one row, not fifty.
+      let added = false
+      for (const clue of clues) {
+        const merged = upsertClue(puzzleState.clues, {
+          kind: clue.kind,
+          value: clue.value,
+          evidence: [clue.evId],
+          layer: 'observation',
+        }, at)
+        puzzleState.clues = merged.clues
+        if (merged.created) added = true
+      }
+      if (added) void savePuzzleState('clue-observed')
+      else refreshPuzzleDigest()
     }
     watcher.puzzle.lastClueAt = at
     watcher.lastText = text
@@ -1242,10 +1264,11 @@ export function apply(ctx, rawConfig) {
     if (gapMs > 0 && now - watcher.puzzle.lastNoticeAt < gapMs) return
     const values = clues.map((clue) => clue.value).slice(0, 4).join(' / ')
     const evidenceIds = [...new Set(clues.map((clue) => clue.evId).filter(Boolean))]
+    const digest = puzzleDigestCache !== '' ? puzzleDigestCache : ''
     const recent = watcher.puzzle.clues.slice(-6)
       .map((clue) => '[' + clockOf(clue.at) + '] ' + clue.value + '（' + clue.kind + '）')
       .join('；')
-    const textOut = '[谜题]\n最近线索：' + (recent || values)
+    const textOut = '[谜题]\n' + (digest || '最近线索：' + (recent || values))
       + (evidenceIds.length > 0 ? '\n证据：' + evidenceIds.join('、') + '（需要时用 game_evidence get 取帧核对）' : '')
       + '\n\n'
       + '[肥鱼实况·解谜] 画面/字幕里出现了线索：' + values + '。'
@@ -1702,6 +1725,92 @@ export function apply(ctx, rawConfig) {
   /** Pending handle of the static clue scan; null while it is off. */
   let puzzleScanTimer = null
 
+  // ---- puzzle state (persisted next to the story memory) -----------------
+  /**
+   * Clues and puzzles for this game/playthrough.
+   *
+   * Split from the story memory on purpose: the answer vault and the clue table
+   * are puzzle artifacts, and a spoiler rule that mixes them with "who is who"
+   * is a spoiler rule that leaks.
+   */
+  let puzzleState = { clues: [], puzzles: [] }
+  /** The `[谜题]` block, cached so the synchronous system prompt can read it. */
+  let puzzleDigestCache = ''
+  /** Write budget for model-driven clue/puzzle writes, separate from story memory. */
+  const puzzleWriteLog = []
+
+  /** Directory holding clues.json / puzzles.json for the current space. */
+  const puzzleDir = () => join(memoryDir(), 'puzzle')
+
+  /** Read one JSON array, tolerating a missing or hand-edited file. */
+  async function readPuzzleFile(dir, name) {
+    try {
+      const parsed = JSON.parse(await readFile(join(dir, name), 'utf8'))
+      return Array.isArray(parsed) ? parsed : []
+    } catch {
+      return []
+    }
+  }
+
+  /** Load the clue/puzzle tables and refresh the digest cache. */
+  async function loadPuzzleState() {
+    const dir = puzzleDir()
+    puzzleState = {
+      clues: await readPuzzleFile(dir, 'clues.json'),
+      puzzles: await readPuzzleFile(dir, 'puzzles.json'),
+    }
+    refreshPuzzleDigest()
+    return puzzleState
+  }
+
+  /** Persist the tables, refresh the digest cache, and keep one decision-log line. */
+  async function savePuzzleState(reason = 'update') {
+    refreshPuzzleDigest()
+    try {
+      const dir = puzzleDir()
+      await mkdir(dir, { recursive: true })
+      await writeFile(join(dir, 'clues.json'), JSON.stringify(puzzleState.clues, null, 2), 'utf8')
+      await writeFile(join(dir, 'puzzles.json'), JSON.stringify(puzzleState.puzzles, null, 2), 'utf8')
+      void appendDecision({
+        t: Date.now(),
+        kind: 'puzzle-save',
+        reason,
+        clues: puzzleState.clues.length,
+        puzzles: puzzleState.puzzles.length,
+      })
+    } catch (error) {
+      watcher.error = error instanceof Error ? error.message : String(error)
+    }
+  }
+
+  /** Rebuild the cached `[谜题]` block. */
+  function refreshPuzzleDigest() {
+    try {
+      puzzleDigestCache = puzzleMode() ? formatPuzzleDigest(puzzleState) : ''
+    } catch {
+      puzzleDigestCache = ''
+    }
+  }
+
+  /**
+   * Consume one unit of the model's puzzle write budget.
+   *
+   * Clue observations recorded from the screen bypass this: they are deduplicated
+   * and cheap, and suppressing evidence would be worse than a long file. The
+   * budget exists for model-authored updates, where a chatty loop is a real risk.
+   *
+   * @returns {{ok: boolean, reason?: string}}
+   */
+  function spendPuzzleWrite() {
+    const now = Date.now()
+    while (puzzleWriteLog.length > 0 && now - puzzleWriteLog[0] > 600_000) puzzleWriteLog.shift()
+    if (puzzleWriteLog.length >= puzzleWritesPer10Min()) {
+      return { ok: false, reason: '解谜写入预算用完了（' + puzzleWritesPer10Min() + ' 条/10 分钟）；先复用已有线索，或等一会儿再写。' }
+    }
+    puzzleWriteLog.push(now)
+    return { ok: true }
+  }
+
   // ---- wake input knobs ---------------------------------------------------
   /** Names the transcriber should hear right; also the first cast hints for memory. */
   const asrHotwords = () => String(readOption(config, 'asrHotwords', '')).trim().slice(0, 400)
@@ -1803,6 +1912,17 @@ export function apply(ctx, rawConfig) {
   const memoryWritesPer10Min = () => Math.round(numberOption(readOption(config, 'memoryWritesPer10Min', 3), 1, 20, 3))
   /** One folder per game; the name has to be safe as a path segment. */
   const memorySpace = () => {
+    // Puzzle mode isolates by game and playthrough, not by whatever window is in
+    // front: chapter two of a second run must not inherit the first run's answers.
+    if (puzzleMode()) {
+      const gameId = puzzleGameId()
+      if (gameId !== '') {
+        const play = puzzlePlaythrough()
+        const scoped = play === '' ? gameId : gameId + '__' + play
+        const cleaned = scoped.toLowerCase().replace(/[^\p{L}\p{N}_-]+/gu, '_').replace(/^_+|_+$/g, '')
+        if (cleaned !== '') return cleaned.slice(0, 40)
+      }
+    }
     const raw = String(readOption(config, 'memorySpace', '')).trim()
     const source = raw !== ''
       ? raw
@@ -3556,6 +3676,8 @@ export function apply(ctx, rawConfig) {
       const puzzleSection = puzzleMode()
         ? ' This session is in horror-puzzle mode: the player is solving a puzzle game and you are a companion, not a walkthrough. '
           + 'Numbers, symbols, dates, colours and directions that appear on screen are clues, not scenery; the clue channel reports them separately from dialogue. '
+          + 'Record what you find with game_clues (every observation needs an evId from game_evidence) and define what the clues belong to with game_puzzle. '
+          + (puzzleDigestCache !== '' ? '\n[谜题]\n' + puzzleDigestCache + '\n' : '')
           + 'Keep three layers apart: observation (what the screen or the audio plainly shows), inference (a guess built on observations) and hypothesis (unverified). '
           + 'Never say a guess as if it were a setting. '
           + 'When the player asks for help, start one hint level below the answer and only reveal more when they ask again: '
@@ -4075,7 +4197,9 @@ export function apply(ctx, rawConfig) {
       }
     }
     // Puzzle mode adds a slow scan channel on top of the change-driven sampler:
-    // a number painted on a wall is a clue even when nothing moves.
+    // a number painted on a wall is a clue even when nothing moves. The clue and
+    // puzzle tables are loaded first, so the scan can merge into them.
+    await loadPuzzleState()
     armPuzzleScan(1000)
     return watchState()
   }
@@ -4225,6 +4349,7 @@ export function apply(ctx, rawConfig) {
         characters: { type: 'array', items: { type: 'string' }, description: 'kind=event: names involved.' },
         question: { type: 'string', description: 'kind=thread/resolve: the open question, e.g. 那个能力到底是什么.' },
         known: { type: 'boolean', description: 'Whether the player has seen this yet. Default true; set false only for things you inferred ahead of the game.' },
+        layer: { type: 'string', enum: ['observation', 'inference', 'hypothesis'], description: 'How sure this record is. observation = the game plainly showed it; inference = follows from observations; hypothesis = a guess. Hypotheses never ride in the digest, so an unproven guess cannot be quoted back as a setting.' },
       },
     },
     output: {
@@ -4665,6 +4790,239 @@ export function apply(ctx, rawConfig) {
         events,
         ...(status.error ? { error: String(status.error) } : {}),
       }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'game_clues',
+    description:
+      'Structured clues for the puzzle in progress: numbers, dates, Roman numerals, symbols, colours, directions and written rules. '
+      + 'Every clue must cite the evidence it came from (evId from game_evidence, or cl: an already-recorded clue). '
+      + 'A clue with no evidence can only be stored as a hypothesis (layer=hypothesis), and hypotheses are never shown in the prompt. '
+      + 'action=add records one clue, list shows the table, link attaches a clue to a puzzle, drop removes a wrong reading. '
+      + 'Only available in horror-puzzle mode.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['list', 'add', 'link', 'drop'], description: 'list the clue table, add one clue, link a clue to a puzzle, or drop a clue.' },
+        kind: { type: 'string', enum: CLUE_KINDS, description: 'What kind of clue this is.' },
+        value: { type: 'string', description: 'The clue itself, e.g. "2413", "MMXX", "△□", "红色", "顺时针".' },
+        location: { type: 'string', description: 'Where it was seen, e.g. 书房 / 走廊. Optional but useful in the digest.' },
+        evidence: { type: 'array', items: { type: 'string' }, description: 'Required for an observation: evIds from game_evidence (ev_000412).' },
+        layer: { type: 'string', enum: ['observation', 'inference', 'hypothesis'], description: 'observation = has evidence; inference = follows from observations; hypothesis = a guess (no evidence).' },
+        clueId: { type: 'string', description: 'action=link/drop: the clue id, e.g. c_003.' },
+        puzzleId: { type: 'string', description: 'action=link: the puzzle id, e.g. p_001.' },
+        limit: { type: 'integer', description: 'action=list: how many clues to show (1–100, default 40).' },
+      },
+      required: ['action'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean' },
+          action: { type: 'string' },
+          reason: { type: 'string' },
+          created: { type: 'boolean' },
+          updated: { type: 'boolean' },
+          clue: { type: 'object', additionalProperties: true },
+          clues: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          puzzles: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          digest: { type: 'string' },
+        },
+        required: ['ok'],
+      },
+      render: (_args, value) => {
+        if (!value.ok) return [{ type: 'text', text: '没有写入：' + (value.reason || 'unknown') + '。' }]
+        if (value.action === 'add') {
+          const clue = value.clue || {}
+          const note = value.created ? '已记下' : '已更新'
+          const layer = clue.layer === 'hypothesis' ? '（假设，不进摘要）' : clue.layer === 'inference' ? '（推断）' : '（观察）'
+          return [{ type: 'text', text: `${note}线索 ${clue.clueId || ''} ${clue.kind || ''}：${clue.value || ''}${layer}\n${value.digest || ''}` }]
+        }
+        if (value.action === 'link') {
+          return [{ type: 'text', text: '已把线索连到谜题。\n' + (value.digest || '') }]
+        }
+        if (value.action === 'drop') {
+          return [{ type: 'text', text: '已删除这条线索。\n' + (value.digest || '') }]
+        }
+        const clues = Array.isArray(value.clues) ? value.clues : []
+        if (clues.length === 0) return [{ type: 'text', text: '还没有线索。看到数字/符号先用 game_evidence 取证，再用 action=add 记一条。' }]
+        const lines = clues.map((clue) => {
+          const layer = clue.layer === 'hypothesis' ? '假设' : clue.layer === 'inference' ? '推断' : '观察'
+          const links = (clue.linkedPuzzles || []).join(',')
+          return `- ${clue.clueId} ${clue.kind}：${clue.value}${clue.location ? '（' + clue.location + '）' : ''} · ${layer}${links ? ' · 谜题 ' + links : ''} · 证据 ${(clue.evidence || []).join(',') || '无'}`
+        })
+        return [{ type: 'text', text: lines.join('\n') + '\n\n' + (value.digest || '') }]
+      },
+    },
+    async execute(args) {
+      if (!puzzleMode()) {
+        return { ok: false, action: args.action || 'list', reason: '线索表只在恐怖解谜模式下可用：先用 game_config 把 gameMode 切到 horror-puzzle' }
+      }
+      const action = ['add', 'link', 'drop'].includes(args.action) ? args.action : 'list'
+      if (action === 'list') {
+        const limit = Math.max(1, Math.min(100, Math.round(Number(args.limit) || 40)))
+        return {
+          ok: true,
+          action,
+          clues: puzzleState.clues.slice(-limit),
+          puzzles: puzzleState.puzzles,
+          digest: puzzleDigestCache,
+        }
+      }
+      if (action === 'link') {
+        const linked = linkClueToPuzzle(puzzleState.puzzles, puzzleState.clues, String(args.puzzleId || ''), String(args.clueId || ''))
+        if (!linked.ok) return { ok: false, action, reason: linked.reason }
+        puzzleState.puzzles = linked.puzzles
+        puzzleState.clues = linked.clues
+        await savePuzzleState('clue-linked')
+        return { ok: true, action, digest: puzzleDigestCache }
+      }
+      if (action === 'drop') {
+        const id = String(args.clueId || '').trim()
+        const before = puzzleState.clues.length
+        puzzleState.clues = puzzleState.clues.filter((clue) => clue.clueId !== id)
+        puzzleState.puzzles = puzzleState.puzzles.map((puzzle) => ({
+          ...puzzle,
+          clues: (puzzle.clues || []).filter((clueId) => clueId !== id),
+        }))
+        if (puzzleState.clues.length === before) {
+          return { ok: false, action, reason: '没有这条线索：' + (id || '(空)') }
+        }
+        await savePuzzleState('clue-dropped')
+        return { ok: true, action, digest: puzzleDigestCache }
+      }
+      // add
+      const budget = spendPuzzleWrite()
+      if (!budget.ok) return { ok: false, action: 'add', reason: budget.reason }
+      const evidenceIds = Array.isArray(args.evidence) ? args.evidence.map((id) => String(id)) : []
+      const missing = evidenceIds.filter((id) => evidence.get(id) === null)
+      const layer = typeof args.layer === 'string' ? args.layer : (evidenceIds.length > 0 ? 'observation' : 'hypothesis')
+      if (evidenceIds.length === 0 && layer !== 'hypothesis') {
+        return {
+          ok: false,
+          action: 'add',
+          reason: '没有证据的判断只能写 hypothesis：先用 game_evidence 找到 evId，或把 layer 改成 hypothesis。',
+        }
+      }
+      if (missing.length > 0) {
+        return {
+          ok: false,
+          action: 'add',
+          reason: '这些 evId 不在证据环里：' + missing.join('、') + '（会话太久被清理，或 id 写错了）。用 game_evidence list 重新查。',
+        }
+      }
+      const result = upsertClue(puzzleState.clues, {
+        kind: args.kind,
+        value: args.value,
+        location: args.location,
+        evidence: evidenceIds,
+        layer,
+      })
+      if (result.clue === null) return { ok: false, action: 'add', reason: '这条线索没有值：value 不能为空。' }
+      puzzleState.clues = result.clues
+      await savePuzzleState('clue-added')
+      return {
+        ok: true,
+        action: 'add',
+        created: result.created,
+        updated: result.updated,
+        clue: result.clue,
+        digest: puzzleDigestCache,
+        ...(result.coerced ? { reason: '没有证据，已强制按 hypothesis 存（不进摘要）。' } : {}),
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'game_puzzle',
+    description:
+      'The puzzle list for the game in progress. action=define creates or updates one puzzle (location + description + clueIds); '
+      + 'action=read shows a puzzle with its clues; action=list shows all open puzzles and the digest. '
+      + 'This tool does not solve anything yet: define what the player is facing so clues have somewhere to belong. '
+      + 'Only available in horror-puzzle mode.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['list', 'read', 'define'], description: 'list puzzles, read one, or define/update one.' },
+        puzzleId: { type: 'string', description: 'action=read: the puzzle id, e.g. p_001.' },
+        description: { type: 'string', description: 'action=define: what the puzzle is, e.g. "四位数密码锁".' },
+        location: { type: 'string', description: 'action=define: where it is, e.g. 书房.' },
+        clues: { type: 'array', items: { type: 'string' }, description: 'action=define: clue ids that belong to this puzzle.' },
+        hintLevel: { type: 'integer', description: 'action=define: starting hint level 0–5 (defaults to puzzleHintDefault).' },
+      },
+      required: ['action'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean' },
+          action: { type: 'string' },
+          reason: { type: 'string' },
+          created: { type: 'boolean' },
+          puzzle: { type: 'object', additionalProperties: true },
+          puzzles: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          clues: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          digest: { type: 'string' },
+        },
+        required: ['ok'],
+      },
+      render: (_args, value) => {
+        if (!value.ok) return [{ type: 'text', text: '没有执行：' + (value.reason || 'unknown') + '。' }]
+        if (value.action === 'read') {
+          const puzzle = value.puzzle || {}
+          const clues = Array.isArray(value.clues) ? value.clues : []
+          const lines = clues.map((clue) => `- ${clue.clueId} ${clue.kind}：${clue.value}${clue.location ? '（' + clue.location + '）' : ''}`)
+          return [{
+            type: 'text',
+            text: `${puzzle.puzzleId} ${puzzle.location ? puzzle.location + '·' : ''}${puzzle.description}（提示 L${puzzle.hintLevel ?? 0}，${puzzle.status || 'unsolved'}）`
+              + (lines.length > 0 ? '\n线索：\n' + lines.join('\n') : '\n还没有线索连到这个谜题。'),
+          }]
+        }
+        const puzzles = Array.isArray(value.puzzles) ? value.puzzles : []
+        if (puzzles.length === 0) return [{ type: 'text', text: '还没有登记谜题。看到锁/机关先用 action=define 建一个，再把线索 link 进去。' }]
+        const lines = puzzles.map((puzzle) => `- ${puzzle.puzzleId} ${puzzle.location ? puzzle.location + '·' : ''}${puzzle.description} · ${puzzle.status || 'unsolved'} · L${puzzle.hintLevel ?? 0} · 线索 ${(puzzle.clues || []).length}`)
+        return [{ type: 'text', text: lines.join('\n') + (value.digest ? '\n\n' + value.digest : '') }]
+      },
+    },
+    async execute(args) {
+      if (!puzzleMode()) {
+        return { ok: false, action: args.action || 'list', reason: '谜题表只在恐怖解谜模式下可用：先用 game_config 把 gameMode 切到 horror-puzzle' }
+      }
+      const action = ['read', 'define'].includes(args.action) ? args.action : 'list'
+      if (action === 'read') {
+        const puzzle = puzzleState.puzzles.find((row) => row.puzzleId === String(args.puzzleId || ''))
+        if (!puzzle) return { ok: false, action, reason: '没有这个谜题：' + (args.puzzleId || '(空)') }
+        const byId = new Map(puzzleState.clues.map((clue) => [clue.clueId, clue]))
+        return {
+          ok: true,
+          action,
+          puzzle,
+          clues: (puzzle.clues || []).map((id) => byId.get(id)).filter(Boolean),
+          digest: puzzleDigestCache,
+        }
+      }
+      if (action === 'list') {
+        return { ok: true, action, puzzles: puzzleState.puzzles, digest: puzzleDigestCache }
+      }
+      const budget = spendPuzzleWrite()
+      if (!budget.ok) return { ok: false, action: 'define', reason: budget.reason }
+      const result = upsertPuzzle(puzzleState.puzzles, {
+        description: args.description,
+        location: args.location,
+        clues: args.clues,
+        hintLevel: Number.isFinite(Number(args.hintLevel)) ? Number(args.hintLevel) : puzzleHintDefault(),
+      })
+      if (result.puzzle === null) return { ok: false, action: 'define', reason: 'description 不能为空：一句话说清这是什么机关。' }
+      puzzleState.puzzles = result.puzzles
+      await savePuzzleState('puzzle-defined')
+      return { ok: true, action: 'define', created: result.created, puzzle: result.puzzle, digest: puzzleDigestCache }
     },
   })
 

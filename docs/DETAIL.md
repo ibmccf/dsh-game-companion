@@ -635,3 +635,17 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
   - **事件带 id**：解谜模式下 `queue.add('ocr'|'speech'|'clue')` 的 payload 与 `[谜题]` 提醒都带 `evId`，
     `game_events` 行尾以 `〔ev_…〕` 显示，便于引用。
   - 测试：`evidence`（7 条）、`scan`（4 条）；合计 201 条用例全绿。
+- **build 33**（恐怖解谜 M2：线索与谜题状态 + 三层认知，MVP 收尾）：
+  - **状态机**（`lib/puzzle-state.js`，纯函数）：线索按 `kind + value` 精确去重（数字不模糊合并）、
+    带证据才配 `observation`（没证据自动降为 `hypothesis`，且永不进摘要）；谜题按「地点 + 描述」合并；
+    线索与谜题双向 link；已解谜题不会被重新打开。
+  - **提示闸门**：`advanceHint` 必须带玩家原话（`playerRequest`），否则拒绝——权限模型是「玩家问了」，
+    并把原话写进 `hintHistory`；L5 封顶。
+  - **落盘**：`memory/<space>/puzzle/clues.json`、`puzzles.json`；解谜模式的记忆空间优先取
+    `puzzleGameId`（+ `_周目`），切周目不串档。模型驱动的写入走独立预算 `puzzleWritesPer10Min`；
+    屏幕观测到的线索去重后不受该预算限制。
+  - **三层认知**（`lib/memory.js`）：人物/事件/伏笔加 `layer`；`formatDigest` 过滤 `hypothesis`，
+    `inference` 在摘要里标「（推断）」；重复写入时证据只能升级不能降级。
+  - **工具**：`game_clues`（list/add/link/drop，add 校验 evId 必须存在于证据环）、
+    `game_puzzle`（list/read/define）。解谜模式下 `[谜题]` 摘要同时进系统提示与线索提醒。
+  - 测试：`puzzle-state`（15 条）+ `memory` 新增 4 条；合计 219 条用例全绿。
