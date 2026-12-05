@@ -1,4 +1,4 @@
-﻿# Runtime payloads — never committed.
+# Runtime payloads — never committed.
 # These are provisioned per machine (Python venvs + model weights, gigabytes).
 # The sidecar *sources* (ocr/service.py, tests) stay in the repo; only the
 # environments and weights are excluded:
@@ -28,6 +28,13 @@ npm-debug.log*
 # Capture output
 frames/
 out/
+
+# Debrief folders produced by tools/debrief.mjs
+debrief-*/
+
+# Raw session logs copied out for offline parsing
+_session*.jsonl
+*.session.jsonl
 
 # Story memory written at runtime (one folder per game)
 memory/

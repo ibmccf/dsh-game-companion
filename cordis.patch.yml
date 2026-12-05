@@ -1,4 +1,4 @@
-﻿# dsh bundle patch: inserts the game companion tools into a profile's layer stack.
+# dsh bundle patch: inserts the game companion tools into a profile's layer stack.
 # Every field is volatile, so the plugin's own configuration page edits them live.
 # `captureMode` is the headline switch:
 #   screen — the whole virtual desktop (multi-monitor), no window name needed
@@ -36,6 +36,27 @@
         asrApiUrl: ''
         asrApiKeyEnv: ''
         asrVadThreshold: -42
+        # Names the transcriber should get right (ASR prompt + auto-memory hints).
+        asrHotwords: ''
+        # OCR band inside the captured window (fractions), or an explicit pixel
+        # rect 'x,y,w,h' that wins over the two fractions.
+        ocrBandTop: 0.55
+        ocrBandBottom: 0.90
+        ocrBandRect: ''
+        # Optional pixel crop applied to saved frames (the video area). Disabled
+        # automatically when the window size changes after it was measured.
+        captureRect: ''
+        # Process/title names painted black in every frame (empty = off; a
+        # transparent overlay would otherwise erase real picture).
+        maskWindows: ''
+        # Keep sampling the same window handle instead of re-matching each frame.
+        lockWindow: true
+        # How much recent speech rides in front of a wake, and the wake-line cap.
+        wakeSpeechSec: 15
+        wakeSpeechLines: 4
+        wakeMaxChars: 45
+        # Record a character the first time its name is seen (bracket/hotword).
+        memoryAutoCharacter: true
         autoNotify: false
         wakeWithImage: true
         petBackend: off

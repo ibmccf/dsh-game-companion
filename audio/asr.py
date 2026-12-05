@@ -96,7 +96,7 @@ class FasterWhisperBackend:
     name = "faster-whisper"
 
     def __init__(self, model="large-v3-turbo", device="cpu", compute_type="int8",
-                 language=None, download_root=None):
+                 language=None, download_root=None, hotwords=None):
         from faster_whisper import WhisperModel
         started = time.time()
         self.model = WhisperModel(
@@ -107,16 +107,30 @@ class FasterWhisperBackend:
         )
         self.load_ms = int((time.time() - started) * 1000)
         self.language = language or None
+        self.hotwords = [str(word).strip() for word in (hotwords or []) if str(word).strip()]
+        # Whisper has no real vocabulary bias, but an initial prompt steers the
+        # decoder towards these names: this is the cheap fix for the 松崎 →
+        # 宋奇/宋起/冲击 class of errors seen in the first round.
+        self.initial_prompt = "、".join(self.hotwords) if self.hotwords else None
 
     def transcribe(self, pcm):
         started = time.time()
-        segments, info = self.model.transcribe(
-            pcm,
-            language=self.language,
-            vad_filter=False,
-            beam_size=5,
-            condition_on_previous_text=False,
-        )
+        kwargs = {
+            "language": self.language,
+            "vad_filter": False,
+            "beam_size": 5,
+            "condition_on_previous_text": False,
+        }
+        if self.initial_prompt:
+            kwargs["initial_prompt"] = self.initial_prompt
+        if self.hotwords:
+            kwargs["hotwords"] = self.hotwords
+        try:
+            segments, info = self.model.transcribe(pcm, **kwargs)
+        except TypeError:
+            # Older faster-whisper builds do not accept `hotwords`.
+            kwargs.pop("hotwords", None)
+            segments, info = self.model.transcribe(pcm, **kwargs)
         text = "".join(segment.text for segment in segments).strip()
         return {
             "text": text,
@@ -171,12 +185,26 @@ class HttpApiBackend:
         }
 
 
+def parse_hotwords(value):
+    """Accept 'a,b、c d' / ['a','b'] and return a clean name list."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw = value.replace("，", ",").replace("、", ",").replace("；", ",").replace(" ", ",").split(",")
+    elif isinstance(value, (list, tuple)):
+        raw = [str(item) for item in value]
+    else:
+        return []
+    return [item.strip() for item in raw if str(item).strip()][:20]
+
+
 def create_backend(config):
     """Build the backend named by the configuration, or raise with a clear error."""
     engine = str(config.get("engine") or "").lower()
     if engine in ("", "off", "none"):
         return None
     language = (config.get("language") or "").strip() or None
+    hotwords = parse_hotwords(config.get("hotwords"))
     if engine == "faster-whisper":
         model = (config.get("model") or "large-v3-turbo").strip()
         return FasterWhisperBackend(
@@ -185,6 +213,7 @@ def create_backend(config):
             compute_type=(config.get("computeType") or "int8").strip(),
             language=language,
             download_root=(config.get("modelDir") or None),
+            hotwords=hotwords,
         )
     if engine == "http-api":
         return HttpApiBackend(

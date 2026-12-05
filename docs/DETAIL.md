@@ -45,7 +45,11 @@
 
 - 引擎：`rapidocr`（自己装的 Python venv，127.0.0.1:8765，见 [INSTALL.md](INSTALL.md)）或 `windows`（系统 OCR，零安装），
   也可以 `off`。
-- 只读**底部 50%** 的对话带：整屏识别会把标题栏、按钮、侧边栏一起读进来，反而更难筛。
+- 只读**对话框区域**，尺寸可配：`ocrBandTop`/`ocrBandBottom`（默认 0.55–0.90，正好避开浏览器播放器
+  控件条），或直接用 `ocrBandRect: 'x,y,w,h'` 指定像素矩形（优先级更高）。整屏识别会把标题栏、按钮、
+  侧边栏一起读进来，第一轮就是这些「字草 / 字莫 / 倍速字幕1」混进了字幕事件。
+- 保存帧也可以按像素矩形裁：`captureRect: 'x,y,w,h'`（相对捕获窗口），用来把整帧裁到视频区域——
+  页面的侧边栏和悬浮的桌宠面板就不会进画面，模型也就不会把自己的气泡当成游戏文字读回来。
 - **一次读三个时刻**：每次画面变化存一张对话带 `ocr-band-*.png`，把最近 3 秒内最多 3 张竖拼成一张送
   `/ocr-batch`，一次调用读三个时刻；失败自动回退单张 `/ocr`。
 - OCR 是**异步**的（一次只跑一路），不阻塞采样和存帧。
@@ -83,6 +87,10 @@
 - 语音转写：`faster-whisper` 本地（默认 large-v3-turbo）或任意 OpenAI 兼容 `/audio/transcriptions`。
   按静音切句，模型加载在第一个请求时发生。
 - 字幕融合：同一时间窗里 OCR 和 ASR 描述同一句时，用 OCR 的精确文字，ASR 原文留作对照。
+- 热词：`asrHotwords`（逗号分隔）作为 `initial_prompt` / `hotwords` 交给 faster-whisper，专有名词
+  （松崎小百合 → 宋奇/冲击 这类）会明显好一些；同一份词表也用来做「人物首次出现自动记忆」。
+- 落盘：每条转写追加到 `<插件或 outDir>/logs/speech-YYYY-MM-DD.jsonl`（`t / text / id`），
+  复盘工具因此可以离线回放和标注。
 
 ## 盯屏开关（唯一入口）
 
@@ -101,7 +109,17 @@
 
 - 最小间隔 `notifyMinGapMs`（默认 45 秒，**0 或留空 = 不设间隔**），每 10 分钟最多 `notifyMaxPer10Min` 条
   （`notifyUnlimited` 关掉条数上限，实时模式用）。
-- 消息**只发一句指令**：变化摘要 + 「先调 `game_look` 看画面」，不复述事件——事件已经在时间线里。
+- 消息**只发一句指令**：变化摘要 + 最近的语音台词 + 一句对话提示，不复述事件——事件已经在时间线里。
+- **语音进唤醒**：`wakeSpeechSec`（默认 15 秒）/ `wakeSpeechLines`（默认 4 句）把最近的转写拼进唤醒，
+  并与同窗 OCR 字幕做融合校正（OCR 有精确名字时就采用 OCR 的文字）。视觉小说的大量信息在配音里，
+  只给 OCR 时模型会对着一句台词回「无」。
+- **一句话契约**：默认提示词要求 15–45 字、禁止复述画面/台词、禁止元描述；`wakeMaxChars`（默认 45）
+  在发宠物前再硬裁一次，`「无」`必须整条（带说明的会被归一成「无」）。
+- **窗口锁定**：`lockWindow` 默认开——第一次匹配成功就锁住 HWND，只在窗口消失/标题失效时重新匹配，
+  避免 msedge 多窗口时抓到 DSH 自己的窗口。`maskWindows` 可把指定窗口涂黑（默认关）。
+- **`captureRect` 失效保护**：像素裁剪只对「量的那一刻的窗口尺寸」有效。插件会记住首次使用时的捕获尺寸
+  （物理像素），之后每帧比对：尺寸变了（容差 4px）或矩形超出窗口，就**停用裁剪、改用整帧**，
+  并在 `game_watch status` 里打一行「画面裁剪：窗口尺寸变了（…），已停用」；重新开始盯屏或改配置会重新锚定。
 - **不排队**：发之前先读目标会话的 `agent.inbox`（`nextTurn` / `nextStep`），队列里已有本插件的提醒就先删掉旧的，
   只保留最新一条；队列总长 ≥4 条时干脆跳过这次唤醒（计入「已跳过」）。所以模型忙的时候最多积一条，
   不会越积越多。`game_watch status` 会显示当前排队数。
@@ -141,6 +159,17 @@
     asrApiUrl: ''
     asrApiKeyEnv: ''
     asrVadThreshold: -42
+    asrHotwords: ''            # 逗号分隔的专有名词（ASR 提示 + 人物自动记忆）
+    ocrBandTop: 0.55           # OCR 对话带：上边界（捕获高度的比例）
+    ocrBandBottom: 0.90        # OCR 对话带：下边界
+    ocrBandRect: ''            # 'x,y,w,h' 像素矩形，优先于上面两个分数
+    captureRect: ''            # 'x,y,w,h' 保存帧裁剪（视频区域）
+    maskWindows: ''            # 逗号分隔的进程/标题，帧内涂黑；默认关（桌宠面板大部分透明，整窗涂黑会吃掉画面）
+    lockWindow: true           # 锁定窗口句柄，不再逐帧重新匹配
+    wakeSpeechSec: 15          # 唤醒里带多少秒的语音
+    wakeSpeechLines: 4         # 唤醒里带最近几句语音
+    wakeMaxChars: 45           # 一条播报的硬上限（字数）
+    memoryAutoCharacter: true  # 名字首次出现（尖括号说话人/热词）自动建人物档
     autoNotify: false
     wakeWithImage: true        # 唤醒消息里直接附带当前帧
     petBackend: off            # off | dsh-pet | webhook
@@ -447,3 +476,14 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
   用它的 TTS 念出来；`petWithFrame` 默认改为关。
 - **build 23**：新增「吐槽模式」（`banterMode = lines`）。按台词节拍触发——每攒 2 句新台词、间隔够、队列不忙才吐槽一次，
   素材是最近 30 秒的台词；模型带 🐟 的回复走原有回显链路进宠物（气泡 + TTS）。配置页「宠物」组里有开关、间隔、取词窗口。
+- **build 24**（第二轮复盘后）：唤醒输入/输出一起修。
+  - **语音进提示词**：`wakeSpeechSec` / `wakeSpeechLines`，与 OCR 字幕融合校正；这是第二轮 65%「无」的主因。
+  - **一句话契约**：默认提示词改成 15–45 字、禁复述/禁元描述 + few-shot；`wakeMaxChars` 在宠物前硬裁；
+    带说明的「无」归一成「无」。
+  - **OCR band 可配**（`ocrBandTop/Bottom/Rect`，默认 0.55–0.90），`captureRect` 把保存帧裁到视频区
+    （带失效保护：窗口尺寸一变就自动停用并在 `game_watch status` 提示）；
+    `maskWindows` 可涂黑桌面宠物窗口（默认关，避免整窗遮罩吃掉画面）。
+  - **窗口句柄锁定**（`lockWindow`），排除标题含 deepseek/dsh 的窗口，修 msedge 多窗口漂移。
+  - **记忆自动化**：`memoryAutoCharacter`——尖括号说话人或热词首次出现自动建人物档。
+  - **ASR 热词**（`asrHotwords`）与**语音事件落盘**（`logs/speech-*.jsonl`）；`tools/debrief.mjs`
+    一条命令出一整套复盘（时间线 HTML / data.json / images / 采样帧 / 联系表）。

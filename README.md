@@ -1,30 +1,302 @@
 # 肥鱼实况 / Fat Fish Live
 
-Screen access for a model playing a **story-driven puzzle game** with you — it looks, you play.
+让 AI 坐在你旁边一起看游戏：它看画面、听语音、记剧情，然后像搭子一样说一句话。
 
-- `game_look` — capture the game window now, return a PNG path for `read_image`; `frames:2–9` returns a grid of the last few moments, `hd` keeps the full width.
-- `game_watch` — report the background sampler that saves a frame only when the scene changes, and remembers when it last moved.
-- `game_events` — read the timestamped timeline of picture changes, on-screen text and speech (`lastSec` for "just now", `sinceId` to continue).
+给你的游戏窗口（或整个桌面）装一双**只读**的眼睛和耳朵——不控制键鼠、不注入游戏进程。
+采集、识别、记忆全部在本机完成，只有进入唤醒的那点材料会随对话发给模型。
 
-The sidebar **盯屏** switch is the single entry point for every capture feature: only the player turns it on or off. While it is off, nothing samples the screen, transcribes audio, or wakes the model — and no tool can start it.
+- **你盯着屏幕玩，它盯着画面里在变的部分**：变化、屏幕上的字、配音里的台词。
+- **值得说才开口**：默认一条播报不超过 45 字，没内容就回「无」，不刷屏。
+- **有记忆**：谁是谁、发生过什么、还有什么没解开，每段剧情都记得住。
+- **能复盘**：一句命令把一局陪看导出成可回看的 HTML 时间线 + 采样帧 + 语音转写。
 
-No input control, no packaging of native modules, Windows only. See [docs/DETAIL.md](docs/DETAIL.md) for configuration and limits,
-and [docs/INSTALL.md](docs/INSTALL.md) for the optional OCR / speech-to-text sidecars (they live in `ocr/` and `asr/`, not in this repo).
+> 目前仅支持 **Windows**。导航：[详细说明](docs/DETAIL.md) · [安装 OCR/ASR 侧车](docs/INSTALL.md) · [参考项目分析](docs/REFERENCE-watch-along.md)
 
-## Install
+---
 
-Installed as a local directory through the app: **Plugins → Add plugin**, or the profile's patch layer:
+## 一、玩家怎么用
+
+1. 装好插件（见下文「安装」），侧栏出现 **盯屏** 开关。
+2. 打开要看的游戏/视频窗口，打开 **盯屏**。
+3. 玩你的。场景一变，它就收到一条唤醒；值得说的会通过桌面宠物说一句，不值得说的就安静。
+4. 想让它细看时，直接问「你看到了什么」——它会现场截一张图。
+
+**盯屏是唯一入口，而且只属于你**：插件加载时不会自动采集，任何工具都**不能**替你打开它。
+开关关闭时，不截图、不录音、不转写、不唤醒，后台不留进程。
+
+---
+
+## 二、七个工具
+
+| 工具 | 做什么 |
+|---|---|
+| `game_look` | 立刻截一张当前画面，返回 PNG 路径让模型 `read_image`；`frames:2–9` 拿最近几帧拼图，`hd` 保留高分辨率 |
+| `game_watch` | 看采样器状态：目标窗口、多久没动、最新帧、排队唤醒、画面裁剪是否失效 |
+| `game_events` | 读时间线：画面变化、屏幕文字、语音，全部带时间戳；支持 `lastSec` 和 `sinceId` |
+| `game_memory` | 读/写剧情记忆：人物、事件、伏笔、前情摘要 |
+| `game_audio` | 音频通道状态：响度、低频占比、节奏、沉默——只看气氛，不做识别 |
+| `game_speech` | 语音转写通道：开关、最近转写、每句延迟 |
+| `game_config` | 读/改插件配置，效果等同配置页保存，但不依赖配置页是否可用 |
+
+除了 `game_watch` / `game_events` / `game_memory` 这几个只读或状态类工具，其余采集类工具在盯屏关闭时一律拒绝执行。
+
+---
+
+## 三、实现思路
+
+整条链路是「**采集 → 理解 → 判断值不值得说 → 说一句**」。每一段都为下一段省事：
+
+```
+┌──────────────────────── DSH 插件（Node，index.js） ──────────────────────┐
+│  采样调度 · 变化检测 · OCR 编排 · 事件队列 · 唤醒器 · 记忆 · 宠物广播    │
+│  七个工具 · 侧栏开关 · 配置页（client/client.js）                         │
+└──────┬──────────────────────┬───────────────────────┬─────────────────────┘
+       │ JSON 命令文件         │ HTTP 127.0.0.1:8765    │ HTTP 127.0.0.1:8766
+┌──────▼───────────────┐ ┌────▼──────────────────┐ ┌──▼──────────────────────┐
+│ 捕获 agent            │ │ OCR sidecar           │ │ 音频/ASR sidecar         │
+│ 常驻 PowerShell + GDI │ │ RapidOCR（可选）       │ │ WASAPI 环路 + faster-whisper│
+└──────────────────────┘ └───────────────────────┘ └─────────────────────────┘
+```
+
+### 1. 截图：常驻 agent，而不是每帧起一个进程
+
+每帧启动一次 `powershell.exe` 要 0.6–1.5 秒，采不到 8fps。所以插件起一个**常驻 PowerShell 进程**
+（`lib/capture-agent.ps1`），内部用 `Add-Type` 编译一段 C#，直接走 **GDI BitBlt** 抓屏：
+
+- Node 侧把命令写成一行 JSON 到临时文件，agent 读取后删除并回一行 JSON —— 不走 stdin/pipe，
+  因为受限宿主可能禁止管道，而文件方式在不同权限下都稳定。
+- 进程启动时声明 **per-monitor DPI 感知**，之后所有坐标都是物理像素，150% 缩放下不会只抓到左上角。
+- 抓到的画面留在内存 DC 里，变化检测和存 PNG 都直接用它，不用重复抓屏。
+
+`autoCrop` 会检测上下是否真有**厚黑边**（letterbox）再裁；只有单侧黑条时不裁——深色游戏场景
+（比如有纯黑墙面）不能被误当成黑边。
+
+### 2. 变化检测：只在画面真的动了才存图
+
+- 把画面缩成 **64×36** 的颜色网格，逐格和上一帧比较；超过 `changeThreshold`（默认 3%）才算「变了」。
+- 变了才存 PNG，并且两次存帧至少间隔 `minGapMs`（默认 3 秒），避免动画把磁盘塞满。
+- 帧按数量上限滚动保留（`keepFrames`，默认 60，可调 200），拼图和时间线都从这里取。
+
+**只抓一个窗口，而且锁住它**：窗口按标题正则和/或进程名匹配，第一次匹配成功后记住窗口句柄
+（`lockWindow`），只在句柄失效时才重新匹配——否则 `msedge` 这类多窗口进程会在浏览器和 DSH 自己之间来回跳。
+标题里带 `deepseek`、或以 `dsh-pet` 开头的窗口永远不作为采集目标。
+
+### 3. 文字（OCR）：只读对话框，读三帧做一次
+
+- 整屏 OCR 会把标题栏、按钮、侧边栏、播放器控件一起读进来（第一版就吃过「字草 / 字莫 / 倍速字幕1」
+  混进字幕的亏）。所以只把**对话带**送给 OCR：默认取捕获高度的 **55%–90%**，可用 `ocrBandTop/Bottom`
+  调（浏览器里常把下界收到 0.86 挤掉播放器控件条），或用 `ocrBandRect` 直接给像素矩形。
+- 引擎二选一：`rapidocr`（本地 Python 侧车，效果更好，需要安装）或 `windows`（系统自带 OCR，零安装）。
+- 按变化存下对话带，把最近 3 秒内最多 **3 张竖拼**成一张送 `/ocr-batch`，一次调用读三个时刻；
+  失败自动回退单张。
+- **行级去重**：与历史行做 bigram 相似度 ≥0.82 就归并（治 OCR 错字变体）；同一句 4 秒内不重复；
+  同一行反复出现且几乎没有汉字 → 判定为水印/控件并静音；纯格式噪音（时间码、1080P、URL、纯数字）
+  和 DSH 自己的界面文字直接丢弃。
+
+### 4. 语音：环路采集 + 静音切句 + 热词 + 字幕融合
+
+视觉小说的大量信息在配音里，而画面上可能只有一个对话框甚至没有字，所以语音是独立一路：
+
+- 音频侧车用 **WASAPI 环路**抓系统输出（不占麦克风），产出粗粒度标签：响度、低频占比、节奏、沉默。
+- ASR 侧车按**静音**把音频切成一句一句，逐句送 `faster-whisper`（默认本地 large-v3-turbo）
+  或任意 OpenAI 兼容接口。模型在第一次请求时加载，不阻塞采样。
+- **热词**：`asrHotwords` 会作为 `initial_prompt`/`hotwords` 交给模型，人名、公司名、术语错得少很多
+  （「松崎」被听成「宋奇/宋起/冲击」就是没有热词的典型事故）。
+- **字幕融合**：同一时间窗里 OCR 字幕和 ASR 转写描述的是同一句时，采用 OCR 的精确文字（OCR 读的是
+  画面上的字，名字不会错），ASR 原文留作对照；对不上就各留各的。
+- 每条转写除了进事件队列，还会落盘到 `logs/speech-YYYY-MM-DD.jsonl`，方便离线复盘和标注。
+
+### 5. 唤醒：把「变化 + 文字 + 语音 + 记忆」压成一条短指令
+
+采样器发现场景变化后，组装一条消息发给模型，结构固定：
+
+```
+[记忆]                       ← 前情摘要（谁是谁、发生过什么、还有什么没解开）
+[肥鱼实况] 画面变化 8.0%；语音 4 句；屏幕文字：…；音频：人声/语音。
+最近语音：[02:32:31]是唐小姐吗 / [02:32:34]之前一直是邮件联络。
+你是一句看剧搭子……（行为约束）＋ 正反示例
+（值得说就以 🐟 开头；没什么值得说的就只回「无」）
+```
+
+关键设计：
+
+- **语音进提示词**：只给 OCR 的话，模型会对着没读出字的台词回「无」。默认带最近 **15 秒 / 4 句**。
+- **一句话契约**：默认提示词要求 15–45 字，禁止复述画面/台词、禁止元描述（「画面/旁白/主角」这类词）；
+  另给正反 few-shot 锚定语气。
+- **🐟 门控**：只有以 `🐟` 开头的回复才会进桌宠气泡，避免「无」和闲聊刷屏；`wakeMaxChars` 再硬裁一次。
+- **防自嗨**：唤醒前先检查模型上一轮有没有真的看过（工具调用或附图唤醒）；连续几次不看图就只发
+  「先看图」的提醒，不喂数据——否则等于让模型凭空写观后感。
+- **不排队**：发之前读目标会话的收件队列，已有本插件的提醒就替换成最新一条；队列太忙就跳过。
+- **自听回声过滤**：桌宠气泡本身也在画面里，OCR 会把自己刚说的话读回来。文本层用
+  `lib/echo.js` 按去标点后的包含关系过滤；画面层可用 `captureRect` 把帧裁到视频区，
+  或 `maskWindows` 把覆盖窗涂黑（后者默认关，见「已知限制」）。
+
+### 6. 记忆：三类记录 + 一段前情
+
+- 一个游戏一个空间（`memory/<space>/`），四份文件：
+  - `characters.json`：人物（名字、身份、别名——ASR 常把名字听错，别名就是给合并用的）
+  - `events.json`：发生过什么（一行一条）
+  - `threads.json`：还没解开的伏笔
+  - `summary.json`：一段前情摘要；写了摘要后，旧的逐条事件就不再挤进摘要区
+- 每次唤醒前把摘要拼在消息最前面，所以模型不需要从零认人。
+- 写入有额度（`memoryWritesPer10Min`，默认 3 条/10 分钟；更新已有条目不受限），防止一场戏写满。
+- **人物自动建档**：屏幕上的尖括号说话人（`〈唐天香〉`）或热词里的名字第一次出现时，插件自动记一条
+  人物档，role 先占位，等模型后续补全——真人记性没那么快，先把名字留住。
+
+### 7. 宠物：把回复变成一句气泡
+
+- 只有带 `🐟` 的回复会送到 `dsh-pet` 桌面宠物（或自建 webhook 后端），默认还会用宠物自己的 TTS 念出来。
+- **气泡排队**：上一句没播完时新的一句先等，不会把话说一半掐掉。
+- **动作标签**：句尾 `（吓）（困）（吃）（乐）（尬）（疑）` 会触发对应动作；不写标签也正常说话。
+- 回复会洗掉 Markdown、代码块、链接，按句子边界裁到 `petMaxChars`（默认 80）。
+
+### 8. 吐槽模式（可选）
+
+`banterMode = lines` 时，不依赖「画面值不值得说」的判断，而是按台词节拍单独吐槽：
+两种节奏——`lines`（攒够 2 句新台词就说，话痨）或 `events`（台词量 + 画面变化 + 音频峰值够高才说，安静）。
+和唤醒是两个独立开关，互不抢占。
+
+### 9. 时间线、日志与复盘
+
+- 所有事件（`motion` / `ocr` / `speech`）进同一个环形队列，`game_events` 按时间戳读，
+  判断「刚刚发生了什么」只需一次调用。
+- 决策日志 `logs/decisions-YYYY-MM-DD.jsonl` 记录每次唤醒/回复的输入、字数、是否附图、记忆长度；
+  语音日志 `logs/speech-YYYY-MM-DD.jsonl` 记录逐句转写。
+- `tools/debrief.mjs` 把一局会话变成复盘包：
+
+```bash
+node tools/debrief.mjs \
+  --session ~/.dsh/sessions/<...>/session.v4.jsonl.zstd \
+  --frames ~/AppData/Local/Temp/dsh-game-companion/frames \
+  --out debrief-2026-12-05-round1 --title "《游戏名》"
+# → index.html（逐条时间线：提示词/附图/回复）
+# → data.json（机器可读，含统计） · images/（唤醒附图）
+# → frames/（采样帧 + contact-sheet.png 联系表）
+```
+
+---
+
+## 四、目录结构
+
+```
+index.js                 插件入口：工具注册、采样调度、唤醒器、记忆、宠物广播
+client/client.js         配置页 + 侧栏「盯屏」开关（注入到 DSH Web UI）
+lib/
+  capture-agent.ps1      常驻捕获 agent（PowerShell + C# GDI BitBlt）
+  capture.js             捕获脚本、窗口枚举、一次性截图
+  agent-client.js        与常驻 agent 的 JSON 命令协议
+  event-queue.js         motion/ocr/speech 三合一环形队列
+  memory.js              记忆文件读写、摘要格式、去重
+  wake-input.js          唤醒输入格式：语音块、一句话校验、字数裁剪
+  capture-rect.js        像素裁剪的失效保护
+  echo.js                自听回声检测
+  banter.js              吐槽文案拼装
+  banter-trigger.js      台词节拍与噪音判定
+  pet-backend.js         宠物后端（dsh-pet / webhook）
+  pet-queue.js           气泡排队
+  pet-tag.js             动作标签白名单
+ocr/                      OCR 侧车（Python，可选）
+asr/                      ASR 模型目录占位（权重不入库，见 .gitignore）
+audio/                    音频/ASR 侧车（Python）
+docs/                     详细说明、安装、参考分析
+tools/                    复盘工具（debrief.mjs + contact_sheet.py）
+tests/                    单元测试（node --test）
+```
+
+---
+
+## 五、安装
+
+### 1. 插件本体
+
+作为本地目录插件安装：DSH 里 **插件 → 添加插件**，或写进 profile 的 patch 层：
 
 ```yaml
 - insert:
     - id: game-companion
       name: 'dsh-game-companion'
       config:
-        windowTitle: 'The Room|Rusty Lake'
+        captureMode: window
+        processName: msedge
+        windowTitle: ''
 ```
 
-Set the game to borderless-windowed: exclusive fullscreen often captures black.
+装好后侧栏出现 **盯屏** 开关，配置页可直接改所有字段（`cordis.patch.yml` 里的字段都是示例默认值）。
 
-## License
+### 2. OCR / ASR 侧车（可选，但强烈建议）
 
-MIT — see [LICENSE](LICENSE).
+不装也能用：文字走 Windows 自带 OCR，语音通道关闭。装了以后识别效果更好。
+安装步骤、venv、模型下载见 [docs/INSTALL.md](docs/INSTALL.md)；两个侧车都只监听 `127.0.0.1`，
+模型权重和 venv 体积大，已被 `.gitignore` 排除，不会进仓库。
+
+---
+
+## 六、配置速览
+
+完整字段见 [docs/DETAIL.md](docs/DETAIL.md)。最常调的几项：
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `captureMode` | `screen` | `screen` 全桌面 / `window` 指定窗口 |
+| `processName` / `windowTitle` | `''` | 窗口匹配（进程名支持 `*` 通配） |
+| `fps` / `intervalMs` | 8 / 1500 | 原生采样帧率 / 回退采样间隔 |
+| `changeThreshold` | 0.03 | 变化格占比，越大越安静 |
+| `keepFrames` | 60 | 磁盘保留帧数（1–200） |
+| `ocrEngine` | `rapidocr` | `rapidocr` / `windows` / `off` |
+| `ocrBandTop` / `ocrBandBottom` | 0.55 / 0.90 | OCR 只读这一条横向带 |
+| `captureRect` | `''` | 保存帧裁剪（视频区），窗口尺寸变了会自动停用并提示 |
+| `asrHotwords` | `''` | 逗号分隔的人名/术语，提升 ASR 准确率 |
+| `wakeSpeechSec` / `wakeSpeechLines` | 15 / 4 | 唤醒里带多少秒、几句语音 |
+| `wakeMaxChars` | 45 | 一条播报的硬上限 |
+| `memoryWritesPer10Min` | 3 | 每 10 分钟最多新增几条记忆 |
+| `autoNotify` | `false` | 打开才会主动唤醒 |
+| `notifyMinGapMs` | 45000 | 两条提醒的最小间隔（0 = 不限） |
+| `petBackend` | `off` | `off` / `dsh-pet` / `webhook` |
+| `banterMode` | `off` | `off` / `lines`（吐槽模式） |
+
+---
+
+## 七、已知限制
+
+- **仅 Windows**：捕获用 GDI，音频用 WASAPI 环路。
+- **全屏独占经常抓不到**：请用**无边框窗口化**。
+- **窗口被遮挡时截到的是遮挡物**：走的是屏幕像素，不是进程渲染。
+- **游戏最小化时帧会黑**：窗口句柄还在，但没有画面。
+- **`maskWindows` 默认关闭**：桌面宠物面板大部分是透明的，整窗涂黑会连带抹掉真实画面；
+  想排除它优先用 `captureRect` 裁到视频区。
+- **`captureRect` 是静态像素值**：只在量它时的窗口尺寸下准确；尺寸一变会自动停用（不会静默裁错），
+  在 `game_watch status` 里提示你重新量。
+- **插件不做输入控制**：不能点鼠标、不能按键，永远只是看。
+
+---
+
+## 八、开发与测试
+
+```bash
+node --test                      # 全部单元测试（当前 99 条），一次跑完
+node tools/debrief.mjs --help    # 复盘工具用法
+```
+
+- 代码约定：ESM、无构建步骤、无 TypeScript；所有 Host 相关的 import 都可失败降级
+  （没有配置页也能用工具）。
+- 侧车协议：OCR 走 `POST /ocr`、`POST /ocr-batch`；音频走 `/start`、`/events`、`/asr/*`，
+  全部只绑 `127.0.0.1`。
+
+---
+
+## 九、版本
+
+- **build 24**：唤醒输入重做——语音进提示词（15 秒/4 句，OCR 字幕融合校正）、一句话契约
+  （15–45 字 + few-shot + 硬裁）、OCR 对话带可配、`captureRect` 带失效保护、窗口句柄锁定、
+  ASR 热词、人物首次出现自动建档、语音事件落盘、复盘工具 `tools/debrief.mjs`。
+- **build 23**：吐槽模式（两种节奏）。
+- **build 20–22**：宠物后端（dsh-pet / webhook）、气泡排队、动作标签、TTS。
+- 更早的版本（统一事件流、帧容量、配置分组、主动提醒防堆积等）见 [docs/DETAIL.md](docs/DETAIL.md#版本)。
+
+---
+
+## 十、License
+
+MIT — 见 [LICENSE](LICENSE)。
+
+键盘在你手里，它只负责看和听。

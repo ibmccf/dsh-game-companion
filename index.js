@@ -54,6 +54,8 @@ import {
   upsertThread,
 } from './lib/memory.js'
 import { isSelfEcho } from './lib/echo.js'
+import { clampLine, formatSpeechBlock, normalizeWakeReply } from './lib/wake-input.js'
+import { resolveCaptureRect } from './lib/capture-rect.js'
 import { createEventQueue } from './lib/event-queue.js'
 import { createPetBackend, DSH_PET_ROUTE } from './lib/pet-backend.js'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -72,7 +74,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 23
+export const BUILD = 24
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -162,6 +164,31 @@ export const Config = z === undefined
     asrApiUrl: z.string().default('').volatile(),
     asrApiKeyEnv: z.string().default('').volatile(),
     asrVadThreshold: z.number().default(-42).volatile(),
+    /** Comma-separated names the transcriber should hear correctly (and that
+     *  auto-character memory treats as cast on first sighting). */
+    asrHotwords: z.string().default('').volatile(),
+    /** OCR band: the dialogue box inside the captured window, as height fractions
+     *  of the capture. The default keeps bilibili's player chrome out of the read. */
+    ocrBandTop: z.number().default(0.55).volatile(),
+    ocrBandBottom: z.number().default(0.9).volatile(),
+    /** 'x,y,w,h' relative to the capture; wins over the two fractions when set. */
+    ocrBandRect: z.string().default('').volatile(),
+    /** 'x,y,w,h' relative to the capture, used for every saved frame: crop to the
+     *  video area so page chrome and a floating pet panel never reach the model. */
+    captureRect: z.string().default('').volatile(),
+    /** Process names whose windows are painted black in every frame and OCR band.
+     *  Off by default: the desktop-pet panel is mostly transparent, so painting
+     *  its whole rect black would erase real picture. Crop with captureRect
+     *  instead; keep this for small overlays that really cover the game. */
+    maskWindows: z.string().default('').volatile(),
+    /** Keep sampling the same window handle instead of re-matching every frame. */
+    lockWindow: z.boolean().default(true).volatile(),
+    /** How much recent speech rides in front of a wake, and its hard caps. */
+    wakeSpeechSec: z.number().default(15).volatile(),
+    wakeSpeechLines: z.number().default(4).volatile(),
+    wakeMaxChars: z.number().default(45).volatile(),
+    /** Record a character the first time a name is seen (bracket speaker or hotword). */
+    memoryAutoCharacter: z.boolean().default(true).volatile(),
     autoNotify: z.boolean().default(false).volatile(),
     wakeWithImage: z.boolean().default(true).volatile(),
     /** Where the companion's one-liners are shown: off | dsh-pet | webhook. */
@@ -294,6 +321,16 @@ const WATCH_OUTPUT = {
     notifies: { type: 'integer' },
     skipped: { type: 'integer' },
     wakeImages: { type: 'integer' },
+    captureRect: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        configured: { type: 'string' },
+        status: { type: 'string' },
+        note: { type: 'string' },
+      },
+      required: ['configured', 'status'],
+    },
     pet: {
       type: 'object',
       additionalProperties: false,
@@ -404,6 +441,17 @@ const CONFIG_PARAMETERS = {
     notifyMinGapMs: { type: 'number', description: 'Minimum gap between two proactive reminders, in milliseconds (0–3600000). 0 means no minimum: every qualifying change may wake the model.' },
     notifyUnlimited: { type: 'boolean', description: 'Drop the per-window reminder cap entirely: real-time mode, one wake per change.' },
     notifyMaxPer10Min: { type: 'number', description: 'Reminder cap per ten-minute window while notifyUnlimited is off; 0 also means unlimited.' },
+    asrHotwords: { type: 'string', description: 'Comma-separated names the transcriber should get right (also used as cast hints for auto-memory).' },
+    ocrBandTop: { type: 'number', description: 'OCR band top edge as a fraction of the capture (0–1). Default 0.55.' },
+    ocrBandBottom: { type: 'number', description: 'OCR band bottom edge as a fraction of the capture (0–1). Default 0.9.' },
+    ocrBandRect: { type: 'string', description: "'x,y,w,h' OCR band relative to the capture; wins over the fractions when set." },
+    captureRect: { type: 'string', description: "'x,y,w,h' crop applied to every saved frame (the video area). Empty keeps the whole window." },
+    maskWindows: { type: 'string', description: "Comma-separated process/title names painted black in every frame. Empty by default: the desktop-pet panel is mostly transparent, so crop with captureRect instead." },
+    lockWindow: { type: 'boolean', description: 'Sample one window handle until it disappears instead of re-matching the window every frame.' },
+    wakeSpeechSec: { type: 'number', description: 'How many seconds of recent speech ride in front of a wake (5–120).' },
+    wakeSpeechLines: { type: 'number', description: 'How many recent speech lines ride in front of a wake (1–10).' },
+    wakeMaxChars: { type: 'number', description: 'Hard cap for one wake line, in characters (20–120). Default 45.' },
+    memoryAutoCharacter: { type: 'boolean', description: 'Record a character automatically the first time its name is seen (bracket speaker or ASR hotword).' },
   },
   required: ['action'],
 }
@@ -672,6 +720,7 @@ export function apply(ctx, rawConfig) {
     const region = target.region
       ? String(target.region).split(',').map(Number)
       : null
+    const masks = maskWindows().map((proc) => ({ proc }))
     return {
       title: target.windowTitle,
       proc: target.processName,
@@ -679,7 +728,30 @@ export function apply(ctx, rawConfig) {
       fps,
       grid: [GRID_COLS, GRID_ROWS],
       tolerance,
+      // Sample one handle: re-matching by process name every frame is what made
+      // the sampler jump to DSH's own window while the browser was in front.
+      lock: lockWindow(),
+      // The pet bubble floats above the game; painting it black keeps its own
+      // previous line out of both the picture and the OCR read.
+      mask: masks,
     }
+  }
+
+  /**
+   * Validity state of the static pixel crop.
+   *
+   * `captureRect` is measured against one window size; after a resize the same
+   * numbers would silently crop the wrong slice, so the guard in
+   * lib/capture-rect.js drops it and records why. `status`/`note` surface in
+   * `game_watch status`.
+   */
+  const captureRectState = { anchor: null, status: 'off', note: '' }
+
+  /** Re-anchor after a fresh start: the window may have moved or resized. */
+  function resetCaptureRectAnchor() {
+    captureRectState.anchor = null
+    captureRectState.status = 'off'
+    captureRectState.note = ''
   }
 
   /** Save the agent's newest frame into the frames directory. */
@@ -688,7 +760,21 @@ export function apply(ctx, rawConfig) {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
     const path = join(dir, `frame-${stamp}.png`)
     await mkdir(dir, { recursive: true })
-    const saved = await agent.save(path, maxWidth, autoCropOption())
+    const dimension = agentState.dimension
+    const size = dimension && dimension.width > 0 && dimension.height > 0
+      ? { width: dimension.width, height: dimension.height }
+      : null
+    const resolved = resolveCaptureRect({
+      rectString: String(readOption(config, 'captureRect', '')).trim(),
+      size,
+      anchor: captureRectState.anchor,
+    })
+    captureRectState.anchor = resolved.anchor
+    captureRectState.status = resolved.status
+    captureRectState.note = resolved.note
+    const saved = resolved.rect === null
+      ? await agent.save(path, maxWidth, autoCropOption())
+      : await agent.save(path, maxWidth, false, { rect: resolved.rect })
     if (!saved || saved.ok !== true) throw new Error('capture agent could not save the frame')
     return { path, bytes: saved.bytes, content: saved.content, width: saved.w, height: saved.h }
   }
@@ -832,6 +918,7 @@ export function apply(ctx, rawConfig) {
       if (watcher.textEvents.length > keepTextEvents()) watcher.textEvents.shift()
       accepted.push(text)
       noteDialogueLine(text)
+      void maybeAutoCharacters(text)
     }
     // Keep the de-dupe table bounded; long sessions would otherwise grow it.
     if (watcher.seenLines.size > 400) {
@@ -853,8 +940,8 @@ export function apply(ctx, rawConfig) {
     const clock = (event) => new Date(event.at).toTimeString().slice(0, 8)
     return {
       seconds: win,
-      ocr: events.filter((event) => event.kind === 'ocr').slice(-20).map((event) => ({ clock: clock(event), t: event.t, text: event.text })),
-      speech: events.filter((event) => event.kind === 'speech').slice(-20).map((event) => ({ clock: clock(event), t: event.t, text: event.text })),
+      ocr: events.filter((event) => event.kind === 'ocr').slice(-20).map((event) => ({ clock: clock(event), at: Number(event.at) || 0, text: event.text })),
+      speech: events.filter((event) => event.kind === 'speech').slice(-20).map((event) => ({ clock: clock(event), at: Number(event.at) || 0, text: event.text })),
       motionCount: events.filter((event) => event.kind === 'motion').length,
     }
   }
@@ -870,7 +957,7 @@ export function apply(ctx, rawConfig) {
     const dir = framesDir()
     await mkdir(dir, { recursive: true })
     const path = join(dir, `ocr-band-${Date.now()}-${Math.random().toString(16).slice(2, 6)}.png`)
-    const band = await agent.saveBand(path, { top: 0.5, bottom: 1, maxWidth: 1280 })
+    const band = await agent.saveBand(path, bandOptions())
     if (!band || band.ok !== true) throw new Error('could not save the OCR band')
     watcher.ocrBands.push({ path, at })
     while (watcher.ocrBands.length > keepOcrBands()) {
@@ -900,8 +987,7 @@ export function apply(ctx, rawConfig) {
     if (ocrEngine() === 'off') return []
     if (ocrEngine() === 'windows') {
       const ocr = await ocrFromAgent(agent)
-      const dialogue = ocr.lines.filter((line) => typeof line.y !== 'number' || line.y >= 0.5)
-      return recordOcrLines(dialogue, at, 'windows')
+      return recordOcrLines(windowsDialogueLines(ocr.lines), at, 'windows')
     }
     await captureBand(agent, at)
     const batchSize = Math.max(1, Math.min(6, ocrBatchSize()))
@@ -1070,6 +1156,66 @@ export function apply(ctx, rawConfig) {
   /** Attach the newest frame to the wake message, so no game_look round trip is needed. */
   const wakeWithImage = () => readOption(config, 'wakeWithImage', true) !== false
 
+  // ---- wake input knobs ---------------------------------------------------
+  /** Names the transcriber should hear right; also the first cast hints for memory. */
+  const asrHotwords = () => String(readOption(config, 'asrHotwords', '')).trim().slice(0, 400)
+  const hotwordList = () => asrHotwords().split(/[,，;；、\s]+/).map((name) => name.trim()).filter((name) => name.length >= 2).slice(0, 20)
+  /** How much recent speech rides in front of a wake; the dialogue lives there. */
+  const wakeSpeechSec = () => Math.round(numberOption(readOption(config, 'wakeSpeechSec', 15), 5, 120, 15))
+  const wakeSpeechLines = () => Math.round(numberOption(readOption(config, 'wakeSpeechLines', 4), 1, 10, 4))
+  /** Hard cap for one wake line: a搭子 one-liner, not a report. */
+  const wakeMaxChars = () => Math.round(numberOption(readOption(config, 'wakeMaxChars', 45), 20, 120, 45))
+  /** Windows painted black before OCR/capture. Empty by default (see Config note). */
+  const maskWindows = () => String(readOption(config, 'maskWindows', '')).split(/[,，;；\s]+/).map((name) => name.trim()).filter((name) => name.length > 0)
+  const lockWindow = () => readOption(config, 'lockWindow', true) !== false
+  const autoCharacter = () => readOption(config, 'memoryAutoCharacter', true) !== false
+
+  /**
+   * How the dialogue band is cut out of the capture.
+   *
+   * `ocrBandRect` wins when it parses; otherwise the two fractions describe a
+   * slice of the captured window. The defaults (0.55–0.90) keep a browser
+   * player's control strip out of the band, which is what fed 「字草/字莫/倍速
+   * 字幕1」 back as if it were dialogue.
+   */
+  function bandOptions() {
+    const rect = String(readOption(config, 'ocrBandRect', '')).trim()
+    if (/^\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*\d+$/.test(rect)) {
+      const [x, y, w, h] = rect.split(',').map((value) => Math.round(Number(value)))
+      if (w > 8 && h > 8) return { rect: [x, y, w, h], maxWidth: 1280 }
+    }
+    const top = numberOption(readOption(config, 'ocrBandTop', 0.55), 0, 1, 0.55)
+    const bottom = numberOption(readOption(config, 'ocrBandBottom', 0.9), 0, 1, 0.9)
+    return { top: Math.min(top, bottom - 0.05), bottom: Math.max(bottom, top + 0.05), maxWidth: 1280 }
+  }
+
+  /**
+   * The dialogue band as a vertical fraction range of the full frame.
+   *
+   * Windows OCR reads the whole window, so its line y values are fractions of
+   * the frame while the band itself may be an explicit pixel rect; convert the
+   * rect against the capture size reported at start().
+   */
+  function bandFractionRange() {
+    const band = bandOptions()
+    if (Array.isArray(band.rect)) {
+      const height = Number(agentState.dimension && agentState.dimension.height) || 0
+      if (height > 0) {
+        return { floor: band.rect[1] / height, ceiling: (band.rect[1] + band.rect[3]) / height }
+      }
+    }
+    return {
+      floor: typeof band.top === 'number' ? band.top : 0.5,
+      ceiling: typeof band.bottom === 'number' ? band.bottom : 1,
+    }
+  }
+
+  /** Keep only the OCR lines that fall inside the dialogue band. */
+  function windowsDialogueLines(lines) {
+    const { floor, ceiling } = bandFractionRange()
+    return lines.filter((line) => typeof line.y !== 'number' || (line.y >= floor && line.y <= ceiling))
+  }
+
   // ---- pet display -------------------------------------------------------
   // The companion can hand its one-liners to an external window. `dsh-pet` is
   // the shipped backend; `webhook` exists so a hand-written Live2D window can
@@ -1194,6 +1340,27 @@ export function apply(ctx, rawConfig) {
   const memoryWriteLog = []
 
   /**
+   * Append one transcribed line to today's speech log.
+   *
+   * The ASR sidecar keeps transcripts in memory only, which made a past session
+   * impossible to replay or annotate offline. One JSONL line per utterance is
+   * cheap and gives the debrief tool a real transcript to work from.
+   */
+  async function appendSpeech(entry) {
+    if (decisionLog() === false) return
+    try {
+      const out = String(readOption(config, 'outDir', '')).trim()
+      const base = out !== '' ? out : dirname(fileURLToPath(import.meta.url))
+      const dir = join(base, 'logs')
+      await mkdir(dir, { recursive: true })
+      const day = new Date().toISOString().slice(0, 10)
+      await appendFile(join(dir, 'speech-' + day + '.jsonl'), JSON.stringify(entry) + '\n', 'utf8')
+    } catch {
+      /* a transcript log is never worth an error in the chat */
+    }
+  }
+
+  /**
    * Apply one memory write.
    *
    * New entries are rate-limited; updates and thread closures always go through,
@@ -1268,6 +1435,51 @@ export function apply(ctx, rawConfig) {
     await saveMemory(state)
     return { ok: true, created, suspected, closed }
   }
+  /**
+   * Record a character the moment its name is first seen.
+   *
+   * A visual novel introduces people far faster than a model remembers to call
+   * game_memory, so the cast entry is made for it: a bracketed speaker on screen
+   * (「〈唐天香〉」) or one of the configured ASR hotwords (「松崎小百合」) is enough.
+   * The role stays a placeholder until the model fills it in — an entry with a
+   * name is already worth more than an empty cast.
+   *
+   * Called on both OCR and speech lines; failures are swallowed on purpose.
+   */
+  const autoCharacterSeen = new Set()
+  let autoCharacterChain = Promise.resolve()
+  // Memory is read-modify-write; two names seen in the same second would lose
+  // one write, so passes run one after another.
+  function maybeAutoCharacters(text) {
+    autoCharacterChain = autoCharacterChain.then(() => autoCharacterPass(text)).catch(() => {})
+    return autoCharacterChain
+  }
+  async function autoCharacterPass(text) {
+    if (memoryEnabled() === false || autoCharacter() === false) return
+    const names = []
+    for (const match of String(text || '').matchAll(/[<〈《]([^>〉》\s]{2,12})[>〉》]/g)) names.push(match[1])
+    for (const name of hotwordList()) if (String(text || '').includes(name)) names.push(name)
+    for (const raw of names) {
+      const name = String(raw).trim()
+      if (name === '' || autoCharacterSeen.has(name)) continue
+      autoCharacterSeen.add(name)
+      try {
+        const state = await loadMemory()
+        const known = state.characters.some((entry) => String(entry && entry.name ? entry.name : '') === name)
+        if (known) continue
+        const result = await applyMemoryWrite({ kind: 'character', name, role: '（首次出现，待补）' })
+        if (result.ok) {
+          void appendDecision({ t: Date.now(), kind: 'auto-character', name })
+        } else {
+          // Budget hit: forget the marker so a later line can try again.
+          autoCharacterSeen.delete(name)
+        }
+      } catch {
+        autoCharacterSeen.delete(name)
+      }
+    }
+  }
+
   const petWithFrame = () => readOption(config, 'petWithFrame', false) === true
 
   /** The Host's web port, which is where our own routes (and the pet) live. */
@@ -1299,24 +1511,12 @@ export function apply(ctx, rawConfig) {
    * Turn a model reply into something a pet bubble can actually show: no code
    * fences, no markdown marks, one line, cut at a sentence boundary.
    */
+  function clampText(raw, limit) {
+    return clampLine(raw, limit)
+  }
+
   function petBubbleText(raw) {
-    let text = String(raw === undefined || raw === null ? '' : raw)
-      .replace(/```[\s\S]*?```/g, ' ')
-      .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
-      .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
-      .replace(/[`*_#>]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-    const limit = petMaxChars()
-    if (text.length > limit) {
-      const cut = text.slice(0, limit)
-      const stop = Math.max(
-        cut.lastIndexOf('。'), cut.lastIndexOf('！'), cut.lastIndexOf('？'),
-        cut.lastIndexOf('；'), cut.lastIndexOf('. '),
-      )
-      text = stop >= Math.floor(limit * 0.4) ? cut.slice(0, stop + 1) : cut + '…'
-    }
-    return text
+    return clampText(raw, petMaxChars())
   }
 
   // The model prefixes a wake reply with this when it is worth showing on the
@@ -1340,6 +1540,32 @@ export function apply(ctx, rawConfig) {
    */
   function isEchoOfSelf(text) {
     return isSelfEcho(text, [watcher.petLastText, ...watcher.recentBanter])
+  }
+
+  /**
+   * Recent dialogue from the voice track, fused with on-screen subtitles.
+   *
+   * Fusing matters: ASR mangles names (松崎→宋奇/宋起/冲击), while a subtitle read
+   * off the screen carries the exact characters. Each entry keeps a wall-clock
+   * stamp so the model can tie a line to the picture it is looking at.
+   *
+   * @returns {Array<{clock: string, text: string}>} oldest first
+   */
+  function recentSpeechLines() {
+    if (watcher.queue === null) return []
+    const recent = recentSummary(wakeSpeechSec())
+    if (recent.speech.length === 0) return []
+    const fused = fuseSpeechWithSubtitles(
+      recent.speech.map((item) => ({ t: Number(item.at) || 0, durSec: 0, text: item.text })),
+      recent.ocr.map((item) => ({ at: Number(item.at) || 0, text: item.text })),
+    )
+    return fused
+      .filter((item) => {
+        const text = String(item.text || '').trim()
+        return text !== '' && !isNoiseLine(text) && !isChromeLine(text) && !isEchoOfSelf(text) && !HOST_UI_RE.test(text)
+      })
+      .slice(-wakeSpeechLines())
+      .map((item) => ({ clock: clockOf(Number(item.t) || Date.now()), text: String(item.text).trim().slice(0, 48) }))
   }
 
   /**
@@ -1719,15 +1945,17 @@ export function apply(ctx, rawConfig) {
       .map((line) => line.trim())
       .filter((line) => line !== '' && !isChromeLine(line) && !isNoiseLine(line) && !isEchoOfSelf(line))
       .join('；')
+    const speechLines = recentSpeechLines()
     if (watcher.frames.length > 0) {
       const newest = watcher.frames[watcher.frames.length - 1]
-      if (newest && typeof newest.ratio === 'number' && newest.ratio > 0 && newest.ratio < 0.02 && uiText.length === 0) return
+      if (newest && typeof newest.ratio === 'number' && newest.ratio > 0 && newest.ratio < 0.02 && uiText.length === 0 && speechLines.length === 0) return
     }
 
     const bits = []
     if (info && typeof info.ratio === 'number') bits.push('画面变化 ' + (info.ratio * 100).toFixed(1) + '%')
-    if (uiText) bits.push('屏幕文字：' + uiText.slice(0, 80))
+    if (uiText) bits.push('屏幕文字：' + uiText.slice(0, 60))
     if (watcher.lastAudioTag) bits.push('音频：' + watcher.lastAudioTag)
+    if (speechLines.length > 0) bits.push('语音 ' + speechLines.length + ' 句')
     if (bits.length === 0) return
 
     // "Did the model look?" A look made after the last data notice counts, and
@@ -1752,12 +1980,21 @@ export function apply(ctx, rawConfig) {
     }
 
     watcher.notifyMisses = 0
-    // Default wake instruction. Two sentences keep it compact: how to talk, and
-    // what counts as worth saying. The 🐟 marker rule is appended separately.
-    const defaultInstruction = '请先调用 game_look 看当前画面。有值得说的就用日常口语说一句，总字数不超过80字，不要用「场景：」「线索：」这类标签式写法；分两段：第一段以🐟开头、20字以内给结论，第二段另起一行补细节。新的人物立绘、场景、剧情线索、人物关系、人物自我介绍、文本里的幽默、情绪变化、音乐或环境氛围的变化，都算值得说；没有就不必开口。'
+    // One reaction, not a report. The old two-paragraph instruction ("第一段
+    // 事件标题，第二段补细节") produced picture-observation reports instead of a
+    // companion sitting next to the player; the few-shot pair anchors the tone.
+    const defaultInstruction = '你是坐在玩家旁边的看剧搭子，不是解说员，也不是复盘作者。'
+      + '只说当下这一下的反应：一句话，15~45字，最多45字；'
+      + '禁止复述台词或画面内容、禁止解释人物心理和剧情作用、禁止列举外观和场景布局、禁止使用「画面/旁白/字幕/主播/主角」这类词；'
+      + '优先吐槽、玩梗、短问句、轻微拆台；没把握就只回「无」。'
+    const fewShot = '示例——好：' + PET_MARKER + ' 这哪是工作电话，这是心动来电。 好：' + PET_MARKER + ' 电话还没拨，先把日语判死刑了。'
+      + ' 坏：' + PET_MARKER + ' 画面切回拨号那一拍了：工位旁冒出个气泡…（复述画面，不要学）'
     const customInstruction = useCustomWakePrompt() ? wakePrompt() : ''
     const instruction = customInstruction !== '' ? customInstruction : defaultInstruction
     const prefix = '[肥鱼实况] ' + bits.join('；') + '。'
+    // The dialogue itself, newest last. Timestamps let the model tie a line to
+    // the picture it is looking at, and 48 chars per line keeps the prompt small.
+    const speechBlock = formatSpeechBlock(speechLines, { maxChars: 48 })
     // The marker rule is what keeps the pet quiet: only a marked line is shown,
     // so "无" and other chatter never reach it.
     const markerRule = '（如果值得说，把这句话以 ' + PET_MARKER + ' 开头；没什么值得说的就只回「无」，不要加 ' + PET_MARKER + '。）' + TAG_HINT
@@ -1770,11 +2007,11 @@ export function apply(ctx, rawConfig) {
     const memoryHint = memoryEnabled()
       ? '（遇到新人物或剧情推进，用 game_memory 记一条；剧情告一段落时用 kind=summary 写一段前情，旧的逐条事件就不再占位置。只记游戏明说过的。）'
       : ''
-    const text = memo + prefix + instruction + markerRule + memoryHint
+    const text = memo + prefix + speechBlock + instruction + fewShot + markerRule + memoryHint
     // With a frame attached the model does not need the game_look round trip.
     // The note goes last so it wins over a custom instruction that still says
     // "call game_look first".
-    const textWithImage = memo + prefix + instruction + '（本条消息已附图，直接看，不必再调 game_look。）' + markerRule + memoryHint
+    const textWithImage = memo + prefix + speechBlock + instruction + fewShot + '（本条消息已附图，直接看，不必再调 game_look。）' + markerRule + memoryHint
     if (await sendNotice(text, { withImage: true, textWithImage })) {
       watcher.notifyAt = now
       watcher.dataNoticeAt = now
@@ -1785,6 +2022,7 @@ export function apply(ctx, rawConfig) {
         kind: 'wake',
         reason: bits.join('；'),
         screen: uiText.slice(0, 200),
+        speech: speechLines.map((line) => line.clock + ' ' + line.text).join(' | ').slice(0, 400),
         image: wakeWithImage(),
         digest: digest.length,
         promptChars: text.length,
@@ -1812,6 +2050,10 @@ export function apply(ctx, rawConfig) {
     const block = [...content].reverse().find((item) => item && item.type === 'text' && typeof item.text === 'string')
     if (!block) return
     let value = block.text.trim()
+    // A note glued to 「无」 is still a no-op line: 「无」 is one token, and the
+    // explanation belongs in the chat, not in a pet bubble.
+    const normalized = normalizeWakeReply(value)
+    if (normalized.kind === 'none') value = normalized.text
     // A trailing （吓）/（困）/… becomes an animation; unknown brackets stay as text.
     const tagged = splitTag(value)
     value = tagged.text
@@ -1822,6 +2064,9 @@ export function apply(ctx, rawConfig) {
         return
       }
       value = value.slice(PET_MARKER.length).trim()
+      // Hard cap: even when told to be short, the model occasionally runs long.
+      // Cut at a sentence boundary instead of letting the bubble recite a paragraph.
+      value = clampText(value, wakeMaxChars())
     }
     if (value === '' || value === watcher.petLastText) return
     watcher.petLastText = value
@@ -1860,6 +2105,9 @@ export function apply(ctx, rawConfig) {
       device: String(readOption(config, 'asrDevice', 'cuda')),
       computeType: String(readOption(config, 'asrComputeType', 'int8_float16')),
       language: String(readOption(config, 'asrLanguage', 'zh')),
+      // Names are where Whisper fails hardest; feeding the cast back as a prompt
+      // is the cheapest fix (松崎→宋奇/宋起/冲击 in the first round).
+      hotwords: asrHotwords(),
       apiUrl: String(readOption(config, 'asrApiUrl', '')),
       apiKeyEnv: String(readOption(config, 'asrApiKeyEnv', '')),
       vadThreshold: numberOption(readOption(config, 'asrVadThreshold', -42), -80, 0, -42),
@@ -2021,8 +2269,11 @@ export function apply(ctx, rawConfig) {
             for (const event of spoken.events) {
               const text = String((event && event.text) || '').trim()
               if (text !== '' && watcher.queue !== null) {
-                watcher.queue.add('speech', { text, at: Number(event.t) || Date.now() })
+                const at = Number(event.t) || Date.now()
+                watcher.queue.add('speech', { text, at })
                 noteDialogueLine(text)
+                void maybeAutoCharacters(text)
+                void appendSpeech({ t: at, text, id: Number(event && event.id) || 0 })
               }
               watcher.asrNextId = Math.max(watcher.asrNextId, Number(event && event.id) || 0)
             }
@@ -2039,7 +2290,7 @@ export function apply(ctx, rawConfig) {
     await ensureOcrService()
     const bandPath = join(framesDir(), 'ocr-band.png')
     await mkdir(framesDir(), { recursive: true })
-    const band = await agent.saveBand(bandPath, { top: 0.5, bottom: 1, maxWidth: 1280 })
+    const band = await agent.saveBand(bandPath, bandOptions())
     if (!band || band.ok !== true) throw new Error('could not save the OCR band')
     const bytes = await readFile(bandPath)
     await rm(bandPath, { force: true }).catch(() => {})
@@ -2276,7 +2527,7 @@ export function apply(ctx, rawConfig) {
               // rapidocr already reads the bottom band, so its y is relative to
               // that band; Windows OCR reads the whole frame and needs the cut.
               const forRecord = ocrEngine() === 'windows'
-                ? ocr.lines.filter((line) => typeof line.y !== 'number' || line.y >= 0.5)
+                ? windowsDialogueLines(ocr.lines)
                 : ocr.lines
               recordOcrLines(forRecord, at, 'look')
               text = ocr.lines
@@ -2445,6 +2696,10 @@ export function apply(ctx, rawConfig) {
     }
     watcher.generation += 1
     watcher.running = true
+    // A fresh start is the only moment the window geometry is known to be new:
+    // re-anchor captureRect here so a resize between sessions is re-measured
+    // against the new size instead of being reported as stale forever.
+    resetCaptureRectAnchor()
     try {
       await startNativeWatch(watcher.settings)
     } catch (error) {
@@ -2517,6 +2772,10 @@ export function apply(ctx, rawConfig) {
         const memoryNote = value.values?.memoryEnabled === false
           ? '\n记忆：关'
           : `\n记忆：开 · 空间 ${value.values?.memorySpace || '（自动）'} · 每 10 分钟最多新增 ${value.values?.memoryWritesPer10Min ?? '?'} 条`
+        const crop = value.captureRect || {}
+        const cropNote = crop.note
+          ? `\n画面裁剪：${crop.note}`
+          : (crop.configured ? `\n画面裁剪：${crop.configured}（${crop.status}）` : '')
         const backlog = queued > 0
           ? `\n排队：本轮 ${inbound.nextTurn ?? 0} 条、下一步 ${inbound.nextStep ?? 0} 条（其中插件提醒 ${inbound.plugin ?? 0} 条）${value.skipped ? `；已跳过 ${value.skipped} 次唤醒` : ''}`
           : (value.skipped ? `\n已跳过 ${value.skipped} 次唤醒（会话在忙）` : '')
@@ -2525,7 +2784,7 @@ export function apply(ctx, rawConfig) {
           text: (value.running
             ? `正在盯屏（${where}${engineLabel ? ' · ' + engineLabel : ''}）：采样 ${value.samples} 次、场景变化 ${value.changes} 次${textLabel}，最近一次变化 ${lastChange}${lastTick}。${latest}${failure}`
             : `未在盯屏（${where}，累计采样 ${value.samples} 次、变化 ${value.changes} 次${textLabel}）。${latest}${failure}`)
-            + ` · build ${value.build}` + backlog + imageNote + petNote + banterNote + memoryNote + recentText,
+            + ` · build ${value.build}` + backlog + imageNote + petNote + banterNote + memoryNote + cropNote + recentText,
         }]
       },
     },
@@ -2550,6 +2809,11 @@ export function apply(ctx, rawConfig) {
         notifies: watcher.notifyCount,
         skipped: watcher.notifySkipped,
         wakeImages: watcher.wakeImages,
+        captureRect: {
+          configured: String(readOption(config, 'captureRect', '')).trim(),
+          status: captureRectState.status,
+          ...(captureRectState.note ? { note: captureRectState.note } : {}),
+        },
         pet: {
           backend: petBackendKind(),
           said: watcher.petSaid,
@@ -2743,7 +3007,7 @@ export function apply(ctx, rawConfig) {
     name: 'game_audio',
     description:
       'Inspect or control the game-audio channel. It captures the system output (WASAPI loopback, i.e. the game sound) or a microphone and turns '
-      + 'loudness, bass share, tempo and silence into coarse atmosphere tags — there is no speech recognition yet. '
+      + 'loudness, bass share, tempo and silence into coarse atmosphere tags; speech-to-text lives in the separate game_speech channel. '
       + 'Status reports the configured source, whether capture runs, and the most recent feature events with timestamps; '
       + 'use those to judge whether the game is tense, calm, quiet or building up.',
     parameters: {
@@ -2923,6 +3187,7 @@ export function apply(ctx, rawConfig) {
           `values: mode=${value.values?.captureMode ?? '?'}, title=${JSON.stringify(value.values?.windowTitle ?? '')}, process=${JSON.stringify(value.values?.processName ?? '')}, interval=${value.values?.intervalMs ?? '?'}ms, threshold=${value.values?.changeThreshold ?? '?'}, notify=${value.values?.autoNotify ? (value.values?.notifyUnlimited ? '实时·不限条数' : '限 ' + (value.values?.notifyMaxPer10Min ?? '?') + ' 条/10 分钟') : 'off'}${value.values?.autoNotify ? ` (间隔 ${value.values?.notifyMinGapMs ?? '?'}ms)` : ''}`,
           `保留：磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条 · OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`,
           `唤醒：${value.values?.autoNotify ? '开' : '关'} · ${value.values?.useCustomWakePrompt ? '自定义提示词' : '默认提示词'}${value.values?.useCustomWakePrompt && value.values?.wakePrompt ? '（' + String(value.values.wakePrompt).slice(0, 24) + '…）' : ''} · 间隔 ${Math.round(notifyMinGapMs() / 1000)} 秒`,
+          `语音进唤醒 ${value.values?.wakeSpeechSec ?? '?'} 秒 / ${value.values?.wakeSpeechLines ?? '?'} 句 · 播报上限 ${value.values?.wakeMaxChars ?? '?'} 字 · OCR band ${value.values?.ocrBandRect ? value.values.ocrBandRect : (value.values?.ocrBandTop ?? '?') + '~' + (value.values?.ocrBandBottom ?? '?')} · 遮罩 ${JSON.stringify(value.values?.maskWindows ?? '')} · 锁窗 ${value.values?.lockWindow ? '开' : '关'} · 热词 ${(value.values?.asrHotwords || '(空)').slice(0, 40)}`,
         ]
         if (value.applied === true) lines.unshift('配置已保存并立即生效。')
         if (value.message) lines.push(value.message)
@@ -2971,6 +3236,17 @@ export function apply(ctx, rawConfig) {
         notifyMinGapMs: notifyMinGapMs(),
         notifyUnlimited: notifyUnlimited(),
         notifyMaxPer10Min: notifyMaxPer10Min(),
+        asrHotwords: asrHotwords(),
+        ocrBandTop: numberOption(readOption(config, 'ocrBandTop', 0.55), 0, 1, 0.55),
+        ocrBandBottom: numberOption(readOption(config, 'ocrBandBottom', 0.9), 0, 1, 0.9),
+        ocrBandRect: String(readOption(config, 'ocrBandRect', '')).trim(),
+        captureRect: String(readOption(config, 'captureRect', '')).trim(),
+        maskWindows: maskWindows().join(','),
+        lockWindow: lockWindow(),
+        wakeSpeechSec: wakeSpeechSec(),
+        wakeSpeechLines: wakeSpeechLines(),
+        wakeMaxChars: wakeMaxChars(),
+        memoryAutoCharacter: autoCharacter(),
       })
 
       // The settings service is optional: without it the page cannot render, but
@@ -3041,8 +3317,19 @@ export function apply(ctx, rawConfig) {
       if (typeof args.notifyMinGapMs === 'number') patch.notifyMinGapMs = Math.round(numberOption(args.notifyMinGapMs, 0, 3600000, 45000))
       if (typeof args.notifyUnlimited === 'boolean') patch.notifyUnlimited = args.notifyUnlimited
       if (typeof args.notifyMaxPer10Min === 'number') patch.notifyMaxPer10Min = Math.round(numberOption(args.notifyMaxPer10Min, 0, 1000, 10))
+      if (typeof args.asrHotwords === 'string') patch.asrHotwords = args.asrHotwords.trim().slice(0, 400)
+      if (typeof args.ocrBandTop === 'number') patch.ocrBandTop = numberOption(args.ocrBandTop, 0, 1, 0.55)
+      if (typeof args.ocrBandBottom === 'number') patch.ocrBandBottom = numberOption(args.ocrBandBottom, 0, 1, 0.9)
+      if (typeof args.ocrBandRect === 'string') patch.ocrBandRect = args.ocrBandRect.trim()
+      if (typeof args.captureRect === 'string') patch.captureRect = args.captureRect.trim()
+      if (typeof args.maskWindows === 'string') patch.maskWindows = args.maskWindows.trim()
+      if (typeof args.lockWindow === 'boolean') patch.lockWindow = args.lockWindow
+      if (typeof args.wakeSpeechSec === 'number') patch.wakeSpeechSec = Math.round(numberOption(args.wakeSpeechSec, 5, 120, 15))
+      if (typeof args.wakeSpeechLines === 'number') patch.wakeSpeechLines = Math.round(numberOption(args.wakeSpeechLines, 1, 10, 4))
+      if (typeof args.wakeMaxChars === 'number') patch.wakeMaxChars = Math.round(numberOption(args.wakeMaxChars, 20, 120, 45))
+      if (typeof args.memoryAutoCharacter === 'boolean') patch.memoryAutoCharacter = args.memoryAutoCharacter
       if (Object.keys(patch).length === 0) {
-        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited or notifyMaxPer10Min')
+        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, asrHotwords, ocrBandTop, ocrBandBottom, ocrBandRect, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars or memoryAutoCharacter')
       }
 
       const editor = ctx.get('configEditor')
@@ -3368,19 +3655,50 @@ export function apply(ctx, rawConfig) {
   // 填了音频来源；配置改动也只在盯屏开启时才跟随启停音频通道。关闭状态下改配置
   // 不会拉起音频/转写服务，开启时 startWatching 会按最新配置启动。
   let appliedAudioSource = audioSource()
+  /** What the sampler was started with; a change here needs a fresh start(). */
+  const captureSignature = () => {
+    const target = resolveTarget(config)
+    return [target.mode, target.windowTitle, target.processName, String(target.region || ''), maskWindows().join('+'), lockWindow() ? '1' : '0'].join('|')
+  }
+  let appliedCaptureKey = captureSignature()
+  /** The crop string the current anchor belongs to; editing it re-anchors. */
+  let appliedCaptureRect = String(readOption(config, 'captureRect', '')).trim()
   ctx.on('settings/document-updated', (namespace) => {
     if (namespace !== 'game-companion') return
     const next = audioSource()
-    if (next === appliedAudioSource) return
-    appliedAudioSource = next
-    if (!watcher.running) return
-    if (next === '') {
-      void stopAudioCapture()
-    } else {
-      void startAudioCapture().catch((error) => {
-        watcher.audioError = error instanceof Error ? error.message : String(error)
-      })
+    if (next !== appliedAudioSource) {
+      appliedAudioSource = next
+      if (watcher.running) {
+        if (next === '') {
+          void stopAudioCapture()
+        } else {
+          void startAudioCapture().catch((error) => {
+            watcher.audioError = error instanceof Error ? error.message : String(error)
+          })
+        }
+      }
     }
+    // The sampled window, its handle lock and the blacked-out overlays are fixed
+    // at start(): changing them mid-game must restart the sampler, otherwise the
+    // old geometry (and the old mask) keeps being used.
+    if (!watcher.running) return
+    const nextRect = String(readOption(config, 'captureRect', '')).trim()
+    if (nextRect !== appliedCaptureRect) {
+      // A new crop was measured; the old anchor no longer describes anything.
+      appliedCaptureRect = nextRect
+      resetCaptureRectAnchor()
+    }
+    const key = captureSignature()
+    if (key === appliedCaptureKey) return
+    appliedCaptureKey = key
+    void (async () => {
+      try {
+        await stopWatching()
+        await startWatching()
+      } catch (error) {
+        watcher.error = error instanceof Error ? error.message : String(error)
+      }
+    })()
   })
 
   /**
