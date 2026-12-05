@@ -55,6 +55,7 @@ import {
 } from './lib/memory.js'
 import { isSelfEcho } from './lib/echo.js'
 import { isFormatNoise, isHostUi } from './lib/text-filters.js'
+import { createCandidateTracker } from './lib/proper-noun.js'
 import { clampLine, deliveryTag, formatSpeechBlock, normalizeWakeReply } from './lib/wake-input.js'
 import { resolveCaptureRect } from './lib/capture-rect.js'
 import { createEventQueue } from './lib/event-queue.js'
@@ -83,7 +84,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 29
+export const BUILD = 30
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -762,6 +763,17 @@ export function apply(ctx, rawConfig) {
   const muteAfter = () => Math.round(numberOption(readOption(config, 'muteAfter', 3), 2, 20, 3))
   const fpsOption = () => Math.round(numberOption(readOption(config, 'fps', 8), 1, 20, 8))
   const autoCropOption = () => readOption(config, 'autoCrop', true) !== false
+  /**
+   * Which repeated strings might be names.
+   *
+   * The tracker never decides "this is a character": it narrows the transcript to
+   * a handful of repeated strings with samples, and the model reads the samples
+   * and judges meaning. That separation is deliberate — speaker markup differs
+   * per game, and "is this a person or a place" is not a statistical question.
+   */
+  const nounTracker = createCandidateTracker({
+    isJunk: (line) => isFormatNoise(line) || isHostUi(line),
+  })
   // The shared picture-text-sound stream. Rebuilt per instance so a reload never
   // inherits ids or events from the previous generation.
   watcher.queue = createEventQueue({ capacity: eventCapacity() })
@@ -1009,6 +1021,7 @@ export function apply(ctx, rawConfig) {
       if (watcher.textEvents.length > keepTextEvents()) watcher.textEvents.shift()
       accepted.push(text)
       noteDialogueLine(text)
+      noteCandidateText(text, 'ocr')
       void maybeAutoCharacters(text)
     }
     // Keep the de-dupe table bounded; long sessions would otherwise grow it.
@@ -2092,6 +2105,21 @@ export function apply(ctx, rawConfig) {
     if (watcher.linesSinceBanter >= 2) void maybeBanter()
   }
 
+  /**
+   * Feed one accepted line to the proper-noun tracker.
+   *
+   * OCR and ASR both go in, tagged with their source: a string that appears in
+   * both is much more likely to be real than one that only exists in a garbled
+   * transcription.
+   *
+   * @param {string} text
+   * @param {'ocr'|'asr'} source
+   */
+  function noteCandidateText(text, source) {
+    if (isNoiseLine(text) || isChromeLine(text)) return
+    nounTracker.feed({ text, source, at: Date.now() })
+  }
+
   // One bubble at a time: dsh-pet replaces the bubble on every say, so two
   // replies a few seconds apart left the player reading half a sentence.
   let petQueue = null
@@ -2446,17 +2474,28 @@ export function apply(ctx, rawConfig) {
     const memoryHint = memoryEnabled()
       ? '（遇到新人物或剧情推进，用 game_memory 记一条；剧情告一段落时用 kind=summary 写一段前情，旧的逐条事件就不再占位置。只记游戏明说过的。）'
       : ''
-    const text = memo + prefix + speechBlock + instruction + fewShot + markerRule + memoryHint
+    // Repeated strings that could be a name or a place, introduced once each.
+    // The model reads the samples and decides meaning; the plugin only points at
+    // candidates, because "is this a person" is not a counting problem.
+    const freshNouns = nounTracker.peekNew({ limit: 3, strong: true })
+    const nounBlock = freshNouns.length === 0
+      ? ''
+      : '（第一次见到的专有名词候选：' + freshNouns.map((candidate) => candidate.term).join('、')
+        + '。先用 game_memory action=candidates 看它出现的原句，确认是人名/地名再记；普通词不要记。）'
+    const text = memo + prefix + speechBlock + instruction + fewShot + markerRule + memoryHint + nounBlock
     // With a frame attached the model does not need the game_look round trip.
     // The note goes last so it wins over a custom instruction that still says
     // "call game_look first".
-    const textWithImage = memo + prefix + speechBlock + instruction + fewShot + '（本条消息已附图，直接看，不必再调 game_look。）' + markerRule + memoryHint
+    const textWithImage = memo + prefix + speechBlock + instruction + fewShot + '（本条消息已附图，直接看，不必再调 game_look。）' + markerRule + memoryHint + nounBlock
     const beatId = nextBeatId()
     if (await sendNotice(text, { withImage: true, textWithImage })) {
       watcher.notifyAt = now
       watcher.dataNoticeAt = now
       watcher.lastWakeAt = now
       watcher.notifyCount += 1
+      // Only now are the candidates "mentioned": a wake that never arrived must
+      // not swallow the one hint that would have introduced a character.
+      nounTracker.markAnnounced(freshNouns.map((candidate) => candidate.term))
       void appendDecision({
         t: now,
         kind: 'wake',
@@ -2759,6 +2798,7 @@ export function apply(ctx, rawConfig) {
                 if (watcher.lastAudioTag !== '') heard.soundTags = watcher.lastAudioTag
                 watcher.queue.add('speech', { text, at, ...heard })
                 noteDialogueLine(text)
+                noteCandidateText(text, 'asr')
                 void maybeAutoCharacters(text)
                 void appendSpeech({ t: at, text, id: Number(event && event.id) || 0, ...heard })
               }
@@ -3444,6 +3484,9 @@ export function apply(ctx, rawConfig) {
     watcher.banterCount = 0
     watcher.recentBanter.length = 0
     watcher.peakMotion = 0
+    // A new session starts with no candidate nouns: the previous game's cast must
+    // not leak into this one's list.
+    nounTracker.reset()
     watcher.notifyCount = 0
     watcher.notifyWindowStart = 0
     watcher.notifyMisses = 0
@@ -3629,12 +3672,14 @@ export function apply(ctx, rawConfig) {
       + 'something worth keeping. Write one fact at a time: kind=character (name + role), kind=event (one-line summary), '
       + 'kind=thread (an open question), kind=resolve (the question is answered), or kind=summary (a chapter recap: what has '
       + 'happened so far, which then replaces the individual events in the digest). '
+      + 'action=candidates lists repeated strings from the subtitles and the audio with their evidence and sample lines: '
+      + 'use it to decide whether a recurring word is a person name, a place, or just an ordinary word before recording it. '
       + 'Only record what the game actually showed — no guesses, and nothing the player has not seen yet.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['read', 'remember'], description: 'read (default) returns the digest and the full records; remember writes one entry.' },
+        action: { type: 'string', enum: ['read', 'remember', 'candidates'], description: 'read (default) returns the digest and the full records; remember writes one entry; candidates lists repeated proper-noun candidates with their context.' },
         kind: { type: 'string', enum: ['character', 'event', 'thread', 'resolve', 'summary'], description: 'Only for action=remember.' },
         name: { type: 'string', description: 'kind=character: the name as the game shows it.' },
         role: { type: 'string', description: 'kind=character: one short role, e.g. 所长 / 实习生 / 委托人.' },
@@ -3659,6 +3704,7 @@ export function apply(ctx, rawConfig) {
           characters: { type: 'array', items: { type: 'object', additionalProperties: true } },
           threads: { type: 'array', items: { type: 'object', additionalProperties: true } },
           events: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          candidates: { type: 'array', items: { type: 'object', additionalProperties: true } },
           created: { type: 'boolean' },
           suspected: { type: 'string' },
           summary: { type: 'object', additionalProperties: true },
@@ -3669,6 +3715,24 @@ export function apply(ctx, rawConfig) {
       render: (_args, value) => {
         if (!value.ok) {
           return [{ type: 'text', text: '没有写入：' + (value.reason || 'unknown') + '。' }]
+        }
+        if (value.action === 'candidates') {
+          const list = Array.isArray(value.candidates) ? value.candidates : []
+          if (list.length === 0) {
+            return [{ type: 'text', text: '还没有攒出候选：需要同一个词在多行里重复出现（跨字幕或语音），现在太少或都还是普通词。' }]
+          }
+          const lines = list.map((candidate) => {
+            const why = candidate.evidence === 'name' ? '命名线索'
+              : candidate.evidence === 'proper' ? '名字形状'
+                : '两边自由搭配'
+            const samples = (candidate.samples || []).map((sample) => '「' + sample + '」').join(' / ')
+            return `- ${candidate.term} ×${candidate.count}（${why}；${(candidate.sources || []).join('/')}）\n  ${samples}`
+          })
+          return [{
+            type: 'text',
+            text: '候选专有名词（按证据从强到弱；请读样本判断语义）\n' + lines.join('\n')
+              + '\n\n确认是人名就 game_memory action=remember kind=character；地名/道具可以写进 event 或 summary。普通词不用记。',
+          }]
         }
         if (value.action === 'remember') {
           if (value.summary) {
@@ -3684,6 +3748,23 @@ export function apply(ctx, rawConfig) {
       },
     },
     async execute(args) {
+      if (args && args.action === 'candidates') {
+        return {
+          ok: true,
+          action: 'candidates',
+          space: memorySpace(),
+          candidates: nounTracker.top({ limit: 12 }).map((candidate) => ({
+            term: candidate.term,
+            count: candidate.count,
+            lines: candidate.lines,
+            sources: candidate.sources,
+            evidence: candidate.evidence,
+            samples: candidate.samples,
+            firstAt: candidate.firstAt,
+            lastAt: candidate.lastAt,
+          })),
+        }
+      }
       const action = args && args.action === 'remember' ? 'remember' : 'read'
       if (action === 'remember') {
         const result = await applyMemoryWrite(args)
