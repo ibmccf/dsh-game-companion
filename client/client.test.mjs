@@ -231,7 +231,7 @@ accepted = { ...accepted, showMemorySettings: true }
 for (const listener of listeners) listener()
 const memoryTree = render(() => tab.component(), false)
 const visibleWhenOn = collectText(memoryTree).includes('磁盘保留帧数')
-const sectionTitles = ['画面与采样', '恐怖解谜模式', '画面文字（OCR）', '唤醒与提醒', '声音与语音', '剧情记忆', '记忆参数', '桌宠与吐槽', '环境自检']
+const sectionTitles = ['画面与采样', '恐怖解谜叠加层', '画面文字（OCR）', '唤醒与提醒', '声音与语音', '剧情记忆', '记忆参数', '桌宠与吐槽', '环境自检']
 const sections = sectionTitles.map(label => collectText(memoryTree).includes(label))
 const boxes = findAll(memoryTree, 'section').length
 console.log('memory hidden by default:', hiddenByDefault, '| visible when on:', visibleWhenOn, '| sections:', sections.join(','), '| boxes:', boxes)

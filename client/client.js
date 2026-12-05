@@ -828,9 +828,9 @@ window.__ModuleLoader__.load({
             '裁掉纯黑边条',
           )),
 
-        h(SectionMark, { title: '恐怖解谜模式', hint: '当解谜搭子，不当解说员' }),
+        h(SectionMark, { title: '恐怖解谜叠加层', hint: '陪看照常；解谜只旁路记录与轻提醒' }),
 
-        h(Row, { label: '模式', hint: '陪看：画面变了就说一句。恐怖解谜：默认不主动开口，专心记线索、等你问；数字/符号不再当噪音丢掉。切换后立即生效，不需要重启。' },
+        h(Row, { label: '模式', hint: '陪看：画面变了就说一句。恐怖解谜（叠加层）：陪看照常，额外记录线索、维护谜题表、按策略决定要不要让陪看闭嘴；不再强制关闭唤醒/吐槽。切换后立即生效，不需要重启。' },
           h(GameModeSwitch, {
             value: draft.values.gameMode || 'watch',
             disabled,
