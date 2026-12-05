@@ -1271,10 +1271,10 @@ window.__ModuleLoader__.load({
 
         draft.values.memoryEnabled !== false
           ? [
-            h(Row, { label: '自动记人物', hint: '第一次在名字旁看到某个名字时自动记一条人物。关掉后只记模型主动写的人物；OCR 读到的是文档、热词表而不是剧情时，这一项关掉最干净。' },
+            h(Row, { label: '自动记人物', hint: '第一次在名字旁看到某个名字时自动记一条人物（需二次出现才确认；尖括号说话人可直接确认）。默认关：OCR 常把素材名单、界面文字读成人名。' },
               h(Toggle, {
                 label: '看到新名字就记一条',
-                checked: draft.values.memoryAutoCharacter !== false,
+                checked: draft.values.memoryAutoCharacter === true,
                 disabled,
                 onChange: (on) => update('memoryAutoCharacter', on),
               })),
@@ -1744,7 +1744,7 @@ window.__ModuleLoader__.load({
       if (next.useCustomBanterPrompt === undefined) next.useCustomBanterPrompt = false
       if (next.banterPrompt === undefined) next.banterPrompt = ''
       if (next.memoryEnabled === undefined) next.memoryEnabled = true
-      if (next.memoryAutoCharacter === undefined) next.memoryAutoCharacter = true
+      if (next.memoryAutoCharacter === undefined) next.memoryAutoCharacter = false
       if (next.memorySpace === undefined) next.memorySpace = ''
       if (!Number.isFinite(next.memoryWritesPer10Min)) next.memoryWritesPer10Min = 3
       return { values: next, dirty: false }

@@ -83,7 +83,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 27
+export const BUILD = 28
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -207,8 +207,12 @@ export const Config = z === undefined
     wakeSpeechSec: z.number().default(15).volatile(),
     wakeSpeechLines: z.number().default(4).volatile(),
     wakeMaxChars: z.number().default(45).volatile(),
-    /** Record a character the first time a name is seen (bracket speaker or hotword). */
-    memoryAutoCharacter: z.boolean().default(true).volatile(),
+    /**
+     * Record a character the first time a name is seen (bracket speaker or
+     * hotword). Off by default: OCR also reads the UPS listing, the credits and
+     * the overlay text, and every one of those became an empty "character".
+     */
+    memoryAutoCharacter: z.boolean().default(false).volatile(),
     autoNotify: z.boolean().default(false).volatile(),
     wakeWithImage: z.boolean().default(true).volatile(),
     /** Where the companion's one-liners are shown: off | dsh-pet | webhook. */
@@ -355,6 +359,8 @@ const WATCH_OUTPUT = {
     lastTickAgeSeconds: { type: 'integer' },
     build: { type: 'integer' },
     engine: { type: 'string' },
+    /** A capture setting that will make the companion see its own window. */
+    warning: { type: 'string' },
     fps: { type: 'number' },
     textEvents: { type: 'integer' },
     notifies: { type: 'integer' },
@@ -587,6 +593,18 @@ const watcher = {
   linesSinceBanter: 0,
   lastBanterAt: 0,
   banterCount: 0,
+  /**
+   * A banter beat is being composed right now.
+   *
+   * Without this flag every OCR batch that lands in the same second passes the
+   * "long enough since the last beat" gate while the first one is still awaiting
+   * `sendNotice`, and a single moment injects ten notices (round 5: 10 in one
+   * second, 16 in another).
+   */
+  banterBusy: false,
+  /** Identity of the beat whose answer will arrive next, so input and output pair up in the log. */
+  beatSeq: 0,
+  activeBeatId: '',
   /** The last few lines the model actually said (banter or wake reply). */
   recentBanter: [],
   /** Largest picture change since the last beat, 0–1; the 'events' rhythm uses it. */
@@ -719,6 +737,13 @@ function stopWatcher() {
  * @param {import('@deepseek-ai/cordis').Context} ctx
  * @param {unknown} rawConfig the row's `config` object
  */
+/**
+ * Snapshot of the last applied configuration, kept across re-applies so a changed
+ * setting is logged even when it was changed from the configuration page (which
+ * re-applies the plugin rather than calling a tool).
+ */
+let lastAppliedSnapshot = null
+
 export function apply(ctx, rawConfig) {
   const config = rawConfig
   const framesDir = () => resolveFrameDir(String(readOption(config, 'outDir', '')))
@@ -1400,7 +1425,7 @@ export function apply(ctx, rawConfig) {
   /** Windows painted black before OCR/capture. Empty by default (see Config note). */
   const maskWindows = () => String(readOption(config, 'maskWindows', '')).split(/[,，;；\s]+/).map((name) => name.trim()).filter((name) => name.length > 0)
   const lockWindow = () => readOption(config, 'lockWindow', true) !== false
-  const autoCharacter = () => readOption(config, 'memoryAutoCharacter', true) !== false
+  const autoCharacter = () => readOption(config, 'memoryAutoCharacter', false) === true
 
   /**
    * How the dialogue band is cut out of the capture.
@@ -1572,6 +1597,109 @@ export function apply(ctx, rawConfig) {
   const memoryWriteLog = []
 
   /**
+   * Settings that change how a session behaves, recorded with every config write.
+   *
+   * The debrief of a round cannot answer "why did this happen" without the
+   * settings that produced it: round 5's analysis blamed a missing echo filter
+   * that had existed all along, because the configuration was not in the data.
+   */
+  function configSnapshot() {
+    const key = (name) => readOption(config, name, '')
+    return {
+      captureMode: key('captureMode'),
+      windowTitle: String(key('windowTitle') || ''),
+      processName: String(key('processName') || ''),
+      captureRect: String(key('captureRect') || ''),
+      ocrBandRect: String(key('ocrBandRect') || ''),
+      lockWindow: key('lockWindow') !== false,
+      petBackend: String(key('petBackend') || ''),
+      petSpeak: key('petSpeak') !== false,
+      petOnlyMarked: key('petOnlyMarked') !== false,
+      audioSource: String(key('audioSource') || ''),
+      asrEngine: String(key('asrEngine') || ''),
+      asrHotwords: String(key('asrHotwords') || ''),
+      asrSounds: key('asrSounds') !== false,
+      memoryEnabled: key('memoryEnabled') !== false,
+      memoryAutoCharacter: key('memoryAutoCharacter') !== false,
+      autoNotify: key('autoNotify') === true || key('autoNotify') === 'on',
+      notifyMinGapMs: key('notifyMinGapMs'),
+      notifyUnlimited: key('notifyUnlimited') === true,
+      notifyMaxPer10Min: key('notifyMaxPer10Min'),
+      banterMode: String(key('banterMode') || 'off'),
+      banterTrigger: String(key('banterTrigger') || ''),
+      banterEverySec: key('banterEverySec'),
+      banterWindowSec: key('banterWindowSec'),
+      wakeSpeechSec: key('wakeSpeechSec'),
+      wakeSpeechLines: key('wakeSpeechLines'),
+      wakeMaxChars: key('wakeMaxChars'),
+      intervalMs: key('intervalMs'),
+      changeThreshold: key('changeThreshold'),
+    }
+  }
+
+  /** Keys whose value differs between two snapshots, with before/after pairs. */
+  function diffSnapshot(before, after) {
+    const changed = []
+    const old = {}
+    const fresh = {}
+    for (const name of Object.keys(after)) {
+      if (JSON.stringify(before[name]) === JSON.stringify(after[name])) continue
+      changed.push(name)
+      old[name] = before[name]
+      fresh[name] = after[name]
+    }
+    return { changed, before: old, after: fresh }
+  }
+
+  /** A short id per wake/banter beat, so an input and its answer share one. */
+  function nextBeatId() {
+    watcher.beatSeq += 1
+    watcher.activeBeatId = 'b-' + String(watcher.beatSeq).padStart(4, '0')
+    return watcher.activeBeatId
+  }
+
+  /**
+   * When a beat could not be delivered, retry this soon instead of waiting the
+   * full banter gap: the moment is still current, but not for ninety seconds.
+   */
+  const banterRetryMs = () => 20_000
+
+  /**
+   * Screen-mode capture also sees this window and the pet, so a full desktop is
+   * the documented way to have the companion comment on its own chat. Say it out
+   * loud in `game_watch status` instead of leaving it to a debrief.
+   */
+  function captureWarning() {
+    const target = watcher.settings === null ? resolveTarget(config) : watcher.settings
+    if (target.mode === 'screen') {
+      return '全屏采集会把本窗口、桌宠和任务栏一起拍进去；换窗口模式或填 captureRect 可以避免。'
+    }
+    if (String(readOption(config, 'captureRect', '')).trim() === '') {
+      return '未设置 captureRect：桌宠气泡会被拍进画面，并可能在下一轮被 OCR 当成台词。'
+    }
+    return ''
+  }
+
+  // Configuration drift is invisible after the fact: round 5 lost window capture
+  // and the ASR hotwords between rounds and nothing recorded when or why. The
+  // configuration page re-applies the plugin rather than calling a tool, so the
+  // comparison has to live here. This runs after the accessors above are bound.
+  try {
+    const applied = configSnapshot()
+    if (lastAppliedSnapshot === null) {
+      void appendDecision({ t: Date.now(), kind: 'config', source: 'load', values: applied })
+    } else {
+      const drift = diffSnapshot(lastAppliedSnapshot, applied)
+      if (drift.changed.length > 0) {
+        void appendDecision({ t: Date.now(), kind: 'config-change', source: 'apply', ...drift })
+      }
+    }
+    lastAppliedSnapshot = applied
+  } catch {
+    /* logging is best-effort */
+  }
+
+  /**
    * Append one transcribed line to today's speech log.
    *
    * The ASR sidecar keeps transcripts in memory only, which made a past session
@@ -1679,6 +1807,8 @@ export function apply(ctx, rawConfig) {
    * Called on both OCR and speech lines; failures are swallowed on purpose.
    */
   const autoCharacterSeen = new Set()
+  /** How often a name was seen; a hotword alone is not enough to be a character. */
+  const autoCharacterHits = new Map()
   let autoCharacterChain = Promise.resolve()
   // Memory is read-modify-write; two names seen in the same second would lose
   // one write, so passes run one after another.
@@ -1686,14 +1816,37 @@ export function apply(ctx, rawConfig) {
     autoCharacterChain = autoCharacterChain.then(() => autoCharacterPass(text)).catch(() => {})
     return autoCharacterChain
   }
+  /**
+   * Is this string plausibly a person, rather than a line the OCR read wrong?
+   *
+   * The credits block ("素材提供", "効果音ラボ", "DOVA-SYNDROME"), the UPS listing
+   * and the overlay counters all look like short names to a naive extractor. A
+   * bracketed speaker on screen is the strong signal; a hotword match has to be
+   * seen twice before it is believed.
+   */
+  function autoCharacterCandidate(name, strong) {
+    if (name.length < 2 || name.length > 12) return false
+    if (/^(素材|制作|提供|致谢|协力|测试|音楽|音人|效果音|効果音)/.test(name)) return false
+    if (isHostUi(name) || isFormatNoise(name)) return false
+    const hits = (autoCharacterHits.get(name) || 0) + 1
+    autoCharacterHits.set(name, hits)
+    if (strong) return true
+    return hits >= 2
+  }
   async function autoCharacterPass(text) {
     if (memoryEnabled() === false || autoCharacter() === false) return
+    const bracketed = new Set()
+    for (const match of String(text || '').matchAll(/[<〈《]([^>〉》\s]{2,12})[>〉》]/g)) bracketed.add(match[1])
     const names = []
-    for (const match of String(text || '').matchAll(/[<〈《]([^>〉》\s]{2,12})[>〉》]/g)) names.push(match[1])
-    for (const name of hotwordList()) if (String(text || '').includes(name)) names.push(name)
-    for (const raw of names) {
-      const name = String(raw).trim()
+    for (const name of bracketed) names.push({ name, strong: true })
+    for (const name of hotwordList()) {
+      if (bracketed.has(name)) continue
+      if (String(text || '').includes(name)) names.push({ name, strong: false })
+    }
+    for (const candidate of names) {
+      const name = String(candidate.name).trim()
       if (name === '' || autoCharacterSeen.has(name)) continue
+      if (!autoCharacterCandidate(name, candidate.strong)) continue
       autoCharacterSeen.add(name)
       try {
         const state = await loadMemory()
@@ -1831,9 +1984,15 @@ export function apply(ctx, rawConfig) {
    *
    * A beat needs a couple of fresh lines, a minimum gap, and a quiet inbox; the
    * model is then asked for one remark, marked so the pet shows and speaks it.
+   *
+   * Concurrency matters here: OCR lines arrive in batches, so several calls land
+   * in the same tick. The gap check used to sit before an `await` and only update
+   * after it, which let a single moment send ten notices. The slot is now claimed
+   * before anything is awaited, and one beat at a time is enforced by a flag.
    */
   async function maybeBanter() {
     if (banterMode() === 'off' || !watcher.running || petBackendKind() === 'off') return
+    if (watcher.banterBusy) return
     const now = Date.now()
     if (now - watcher.lastBanterAt < banterEverySec() * 1000) return
     if (inboxDepth().total >= 4) return
@@ -1870,28 +2029,54 @@ export function apply(ctx, rawConfig) {
       marker: PET_MARKER,
       extra: TAG_HINT,
     })
-    // Same memory digest the wakes carry: a joke that ignores the cast is the
-    // most visible way for the companion to look like it has not been watching.
-    const digest = await memoryDigest()
-    if (digest !== '') text = '[记忆]\n' + digest + '\n' + text
+    // Claim the slot and the lines now: the awaits below are where the duplicate
+    // beats came from, and a failed send gets an earlier retry instead.
+    watcher.banterBusy = true
+    watcher.lastBanterAt = now
     watcher.linesSinceBanter = 0
-    if (await sendNotice(text)) {
-      watcher.lastBanterAt = now
-      // A beat consumes the motion it reacted to; otherwise one big cut would
-      // keep qualifying the next three beats.
-      watcher.peakMotion = 0
-      // Open the echo window so the model's remark reaches the pet.
-      watcher.lastWakeAt = now
-      watcher.banterCount += 1
-      void appendDecision({
-        t: now,
-        kind: 'banter',
-        trigger: banterTrigger(),
-        lines: lines.length,
-        avoided: earlier.length,
-        digest: digest.length,
-        promptChars: text.length,
-      })
+    const beatId = nextBeatId()
+    let sent = false
+    try {
+      // Same memory digest the wakes carry: a joke that ignores the cast is the
+      // most visible way for the companion to look like it has not been watching.
+      const digest = await memoryDigest()
+      if (digest !== '') text = '[记忆]\n' + digest + '\n' + text
+      sent = await sendNotice(text)
+      if (sent) {
+        // A beat consumes the motion it reacted to; otherwise one big cut would
+        // keep qualifying the next three beats.
+        watcher.peakMotion = 0
+        // Open the echo window so the model's remark reaches the pet.
+        watcher.lastWakeAt = now
+        watcher.banterCount += 1
+        void appendDecision({
+          t: now,
+          kind: 'banter',
+          beatId,
+          trigger: banterTrigger(),
+          lines: lines.length,
+          avoided: earlier.length,
+          digest: digest.length,
+          promptChars: text.length,
+        })
+      } else {
+        // Not delivered (inbox full, agent gone): the moment is still current for
+        // a few more seconds, so allow one earlier retry instead of a full gap.
+        watcher.lastBanterAt = now - banterEverySec() * 1000 + banterRetryMs()
+      }
+    } finally {
+      watcher.banterBusy = false
+      if (!sent) {
+        void appendDecision({
+          t: now,
+          kind: 'banter-attempt',
+          beatId,
+          trigger: banterTrigger(),
+          lines: lines.length,
+          promptChars: text.length,
+          ok: false,
+        })
+      }
     }
   }
 
@@ -2267,6 +2452,7 @@ export function apply(ctx, rawConfig) {
     // The note goes last so it wins over a custom instruction that still says
     // "call game_look first".
     const textWithImage = memo + prefix + speechBlock + instruction + fewShot + '（本条消息已附图，直接看，不必再调 game_look。）' + markerRule + memoryHint
+    const beatId = nextBeatId()
     if (await sendNotice(text, { withImage: true, textWithImage })) {
       watcher.notifyAt = now
       watcher.dataNoticeAt = now
@@ -2275,6 +2461,7 @@ export function apply(ctx, rawConfig) {
       void appendDecision({
         t: now,
         kind: 'wake',
+        beatId,
         reason: bits.join('；'),
         screen: uiText.slice(0, 200),
         speech: speechLines.map((line) => line.clock + ' ' + line.text).join(' | ').slice(0, 400),
@@ -2336,11 +2523,17 @@ export function apply(ctx, rawConfig) {
     void appendDecision({
       t: Date.now(),
       kind: 'reply',
+      // The answer and the beat that asked for it share an id, so a debrief can
+      // pair input with output without guessing by timestamp. The text itself is
+      // logged because otherwise every debrief has to copy the replies by hand.
+      beatId: watcher.activeBeatId,
+      text: value.slice(0, 80),
       chars: value.length,
       tag: tagged.tag,
       anim: tagged.anim,
       waiting: petQueueFor().state().pending !== null,
     })
+    watcher.activeBeatId = ''
   })
 
 
@@ -3276,6 +3469,17 @@ export function apply(ctx, rawConfig) {
     }
     watcher.generation += 1
     watcher.running = true
+    // The settings this session runs with, written once at the switch: a debrief
+    // can then explain behaviour (echo, density, capture) instead of guessing.
+    const startedSnapshot = configSnapshot()
+    const startedWarning = captureWarning()
+    void appendDecision({
+      t: Date.now(),
+      kind: 'config',
+      source: 'watch-start',
+      values: startedSnapshot,
+      ...(startedWarning === '' ? {} : { warning: startedWarning }),
+    })
     // A fresh start is the only moment the window geometry is known to be new:
     // re-anchor captureRect here so a resize between sessions is re-measured
     // against the new size instead of being reported as stale forever.
@@ -3360,12 +3564,13 @@ export function apply(ctx, rawConfig) {
         const backlog = queued > 0
           ? `\n排队：本轮 ${inbound.nextTurn ?? 0} 条、下一步 ${inbound.nextStep ?? 0} 条（其中插件提醒 ${inbound.plugin ?? 0} 条）${value.skipped ? `；已跳过 ${value.skipped} 次唤醒` : ''}`
           : (value.skipped ? `\n已跳过 ${value.skipped} 次唤醒（会话在忙）` : '')
+        const warningNote = value.warning ? `\n注意：${value.warning}` : ''
         return [{
           type: 'text',
           text: (value.running
             ? `正在盯屏（${where}${engineLabel ? ' · ' + engineLabel : ''}）：采样 ${value.samples} 次、场景变化 ${value.changes} 次${cutNote}${textLabel}，最近一次变化 ${lastChange}${lastTick}。${latest}${failure}`
             : `未在盯屏（${where}，累计采样 ${value.samples} 次、变化 ${value.changes} 次${cutNote}${textLabel}）。${latest}${failure}`)
-            + ` · build ${value.build}` + backlog + imageNote + petNote + banterNote + memoryNote + cropNote + recentText,
+            + ` · build ${value.build}` + backlog + imageNote + petNote + banterNote + memoryNote + cropNote + warningNote + recentText,
         }]
       },
     },
@@ -3411,6 +3616,7 @@ export function apply(ctx, rawConfig) {
         ...(newestFrameAge === null ? {} : { newestFrameAgeSeconds: Math.round(newestFrameAge / 1000) }),
         ...(lastTickAge === null ? {} : { lastTickAgeSeconds: Math.round(lastTickAge / 1000) }),
         build: BUILD,
+        ...(captureWarning() === '' ? {} : { warning: captureWarning() }),
         ...(watcher.error ? { error: watcher.error } : {}),
       }
     },
@@ -4021,7 +4227,24 @@ export function apply(ctx, rawConfig) {
       if (editor === undefined || typeof editor.edit !== 'function' || entry === undefined) {
         throw new Error('this profile cannot persist configuration: no config editor or plugin entry is available')
       }
+      const before = current()
+      const changed = Object.keys(patch)
       await editor.edit(entry, existing => ({ ...(existing ?? {}), ...patch }))
+      // One line per write: which keys moved and what they were. Without this
+      // the only evidence of a changed capture mode is the behaviour it causes.
+      // A re-apply may already have logged the same drift; skip in that case.
+      const afterSnapshot = configSnapshot()
+      if (JSON.stringify(afterSnapshot) !== JSON.stringify(lastAppliedSnapshot)) {
+        void appendDecision({
+          t: Date.now(),
+          kind: 'config-change',
+          source: 'game_config',
+          changed,
+          before: Object.fromEntries(changed.map((key) => [key, before[key]])),
+          after: { ...patch },
+        })
+      }
+      lastAppliedSnapshot = afterSnapshot
       return {
         namespace: served,
         schemaLoaded,
