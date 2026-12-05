@@ -605,6 +605,8 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
     判定集中在 `lib/mode.js`：`resolveMode()` 兜底未知值，`forcedOption()` 提供**只读**覆盖
     （解谜模式下 `autoNotify=false`、`banterMode=off`、`petOnlyMarked=true`，配置本身不被改写）。
     插件内所有分支都走 `puzzleMode()`，`tests/mode-isolation.test.mjs` 直接断源码，防止散落分支。
+    > build 34 已改：`forcedOption()` 删除，改由 `lib/overlay.js` 的策略旋钮做可配置抑制；
+    > 本段保留为历史记录。
   - **线索通道**：解谜模式下，纯数字/符号行（`2413`、`1 2 3 4`、`MMXX`、`△□○`）在噪音过滤**之前**
     被 `isClueLine()` 分流到 `recordClueLine()`。线索**不进**字幕流、候选词池、人物记忆，
     只进 `clue` 事件与 `lib/clue-extract.js` 的结构化结果（数字/日期/罗马/中文数字/符号/颜色/方向）。
@@ -649,3 +651,31 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
   - **工具**：`game_clues`（list/add/link/drop，add 校验 evId 必须存在于证据环）、
     `game_puzzle`（list/read/define）。解谜模式下 `[谜题]` 摘要同时进系统提示与线索提醒。
   - 测试：`puzzle-state`（15 条）+ `memory` 新增 4 条；合计 219 条用例全绿。
+- **build 34**（叠加层改造：恐怖解谜从独立模式改为「陪看 + 解谜扩展层」，v0.9.0）：
+  - **语义**：`gameMode=horror-puzzle` 不再表示"换成另一种产品"，只表示"打开解谜扩展层"。
+    `lib/mode.js` 删掉 `FORCED` / `forcedOption()` / `allowsProactive()`；`autoNotify`、`banterMode`、
+    `petOnlyMarked` 恢复直接读配置，扩展层不再覆盖它们。
+  - **策略旋钮**（`lib/overlay.js`，纯函数）：`puzzleWakePolicy`（coexist/quiet/passive，默认 coexist）、
+    `puzzleBanterPolicy`（keep/defer/off，默认 defer）、`puzzleOcrPriority`（subtitle/clue，默认 subtitle）、
+    `puzzlePromptBudget`（默认 300）、`puzzleSpoilerGuard`、`puzzleShareQuota`、
+    `puzzleTotalWritesPer10Min`（默认 20）；`puzzleScanSec` 默认 20→30。
+  - **通知仲裁**：两路候选进 250ms 微批（`requestNotice`），按 `player > puzzle-notice > wake > banter`
+    只发一条；`flushNotices()` 把落选者写成 `appendDecision kind:'puzzle-suppress'`；
+    `puzzleShareQuota` 打开时解谜提醒与陪看唤醒共用 `notifyAt` / 每 10 分钟条数。
+  - **线索旁路**：`recordOcrLines` 里线索分支去掉 `continue`——先复制到线索通道，再照旧走
+    `isNoiseLine/isChromeLine/isHostUi`（`2413` 仍是字幕噪音，字幕输入与陪看一致）；
+    `recordClueLine` 不再写 `watcher.lastText`，新增 3 秒 `seenClues` 去重（不碰字幕的 `seenLines`/`muteAfter`）。
+  - **按需高清**：`game_look` 默认宽度回 640，只有 `forClue:true`（或显式 hd）才全宽；
+    `forClue` 同时给该帧分配 `evId`、按 `lib/legibility.js` 报字高并在偏小时提示放大。
+  - **存储隔离**：`memorySpace()` 恢复纯陪看推导；线索/谜题改存
+    `memory/<space>/puzzle/<游戏ID|default>/<周目|default>/`，旧的平铺 `memory/<space>/puzzle/*.json`
+    在首次读取时回退读取、下次写入落到新目录（不删除旧文件）。
+  - **双标记**：`lib/pet-tag.js` 新增 `splitMarker()`，🐟=陪看句、🧩=解谜句，各用各的字数上限；
+    扩展关闭时只接受 🐟（与 build 33 一致）。`appendDecision kind:'reply'` 记录 `marker`。
+  - **提示词**：`composePrompt()` 保证陪看基底原文不动，解谜附录（`[谜题]` + 仲裁段）只追加、受
+    `puzzlePromptBudget` 裁剪；系统提示增加冲突仲裁段。
+  - **惊吓共享**：白闪/尖叫窗口同时压陪看唤醒、线索提醒、吐槽与宠物气泡，每次抑制都落日志。
+  - **状态**：`game_watch status` / `game_config status` 显示策略值、OCR 锁持有者、抑制次数与待发通知。
+  - 测试：重写 `mode`/`mode-isolation`，新增 `overlay`、`marker`、`overlay-safety`；
+    合计 244 条用例全绿；bench 新增 `dual-notice`、`prompt-growth` 场景与
+    `overlayRegressionRate`、`wakeOverrunRate`（均 0）。

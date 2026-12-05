@@ -169,5 +169,77 @@ export function buildScenarios() {
       // same). Marked `known` so it is reported but does not move the gate.
       speech: [speech(66, '谁？', 'story', [], true)],
     },
+    {
+      name: 'dual-notice',
+      note: '叠加层：同一秒里陪看唤醒和新线索提醒都要说话，只能发一条；线索行也不能污染字幕',
+      samples: [sample(0, 0.004, zeros())],
+      ocr: [
+        // A wall note: pure puzzle material. It must stay noise for the subtitle
+        // channel (the clue copy is a separate channel).
+        ocr(5, '2413', 'chrome'),
+        ocr(6, '1 2 3 4', 'chrome'),
+        // A normal caption in the same scene is still kept.
+        ocr(7, '走廊尽头有扇门', 'story'),
+      ],
+      speech: [],
+      notices: [
+        {
+          name: '同刻：换镜 + 新线索',
+          policy: 'coexist',
+          candidates: [
+            { kind: 'wake', at: 1000, change: 'cut', text: 'look' },
+            { kind: 'puzzle-notice', at: 1000, text: 'clue' },
+          ],
+          expect: 'puzzle-wins',
+        },
+        {
+          name: '同刻：被动策略压住陪看，线索照发',
+          policy: 'passive',
+          candidates: [
+            { kind: 'wake', at: 2000, change: 'cut', text: 'look' },
+            { kind: 'puzzle-notice', at: 2000, text: 'clue' },
+          ],
+          expect: 'puzzle-wins',
+        },
+        {
+          name: '同刻：quiet 只看换镜',
+          policy: 'quiet',
+          lastSentAt: 0,
+          minGapMs: 20000,
+          candidates: [
+            { kind: 'wake', at: 3000, change: 'overlay', text: 'small change' },
+            { kind: 'puzzle-notice', at: 3000, text: 'clue' },
+          ],
+          expect: 'puzzle-wins',
+        },
+      ],
+    },
+    {
+      name: 'prompt-growth',
+      note: '提示词预算：解谜附录只能追加在陪看原文之后，不能改写基底，也不能超预算',
+      samples: [sample(0, 0.004, zeros())],
+      ocr: [],
+      speech: [],
+      prompts: [
+        {
+          name: '短附录',
+          base: '你是陪看搭子，只说当下这一下。',
+          appendix: '[谜题]\n未解：书房·四位数密码锁（线索 1 条，提示 L2）',
+          budget: 300,
+        },
+        {
+          name: '超长附录被裁剪',
+          base: '你是陪看搭子，只说当下这一下。',
+          appendix: '线索'.repeat(400),
+          budget: 120,
+        },
+        {
+          name: '预算 0 不追加',
+          base: '你是陪看搭子，只说当下这一下。',
+          appendix: '[谜题]',
+          budget: 0,
+        },
+      ],
+    },
   ]
 }

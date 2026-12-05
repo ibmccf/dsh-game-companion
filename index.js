@@ -41,7 +41,7 @@ import { CaptureAgent } from './lib/agent-client.js'
 import { composeBanterMessage } from './lib/banter.js'
 import { isNoiseLine as isChromeLine, scoreBeat } from './lib/banter-trigger.js'
 import { createPetQueue } from './lib/pet-queue.js'
-import { IDLE_ANIMATIONS, TAG_HINT, splitTag } from './lib/pet-tag.js'
+import { IDLE_ANIMATIONS, PET_MARKER, PUZZLE_MARKER, TAG_HINT, splitMarker, splitTag } from './lib/pet-tag.js'
 import {
   appendEvent,
   formatDigest,
@@ -56,7 +56,18 @@ import {
 import { isSelfEcho } from './lib/echo.js'
 import { isClueLine, isFormatNoise, isHostUi } from './lib/text-filters.js'
 import { createCandidateTracker } from './lib/proper-noun.js'
-import { MODE_PUZZLE, PUZZLE_MARKER, forcedOption, resolveMode } from './lib/mode.js'
+import { MODE_PUZZLE, resolveMode } from './lib/mode.js'
+import {
+  banterAllowed,
+  chooseNotice,
+  composePrompt,
+  ocrLockDecision,
+  pickLookWidth,
+  resolveBanterPolicy,
+  resolveOcrPriority,
+  resolveWakePolicy,
+  wakeAllowed,
+} from './lib/overlay.js'
 import { extractClues } from './lib/clue-extract.js'
 import { createEvidenceStore } from './lib/evidence.js'
 import { isScanDue, scanIntervalMs } from './lib/scan.js'
@@ -78,7 +89,7 @@ import {
   shouldWake,
 } from './lib/change-classify.js'
 import { buildOutline } from './lib/outline.js'
-import { pngSize, sheetLegibility, zoomLegibility } from './lib/legibility.js'
+import { GLYPH_SHARE, MIN_GLYPH_PX, pngSize, sheetLegibility, zoomLegibility } from './lib/legibility.js'
 import { createPetBackend, DSH_PET_ROUTE } from './lib/pet-backend.js'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
@@ -96,7 +107,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 33
+export const BUILD = 34
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -273,7 +284,7 @@ export const Config = z === undefined
     puzzleGameId: z.string().default('').volatile(),
     puzzlePlaythrough: z.string().default('').volatile(),
     /** Static scan interval in seconds; 0 disables the scan channel. */
-    puzzleScanSec: z.number().default(20).volatile(),
+    puzzleScanSec: z.number().default(30).volatile(),
     /** Where the clue channel reads: full | band | x,y,w,h. */
     puzzleClueRegion: z.string().default('full').volatile(),
     /** Gamma/CLAHE enhancement for dark horror scenes. */
@@ -294,6 +305,18 @@ export const Config = z === undefined
     puzzleNoticeGapSec: z.number().default(120).volatile(),
     /** Hint level a puzzle starts at: 0 none, 1 point at an object, 2 relate two clues, 3 method, 4 partial answer, 5 full answer. */
     puzzleHintDefault: z.number().default(2).volatile(),
+    /**
+     * Overlay policies. The puzzle layer may suppress watch actions, but only
+     * through these knobs and only with a `puzzle-suppress` log line; it never
+     * rewrites a watch branch (see lib/overlay.js).
+     */
+    puzzleWakePolicy: z.string().default('coexist').volatile(),
+    puzzleBanterPolicy: z.string().default('defer').volatile(),
+    puzzlePromptBudget: z.number().default(300).volatile(),
+    puzzleOcrPriority: z.string().default('subtitle').volatile(),
+    puzzleSpoilerGuard: z.boolean().default(true).volatile(),
+    puzzleShareQuota: z.boolean().default(true).volatile(),
+    puzzleTotalWritesPer10Min: z.number().default(20).volatile(),
   })
 
 const LOOK_PARAMETERS = {
@@ -337,6 +360,10 @@ const LOOK_PARAMETERS = {
       type: 'boolean',
       description: 'With cell: enlarge the whole frame instead of just the dialogue band (default). The band is what makes subtitles readable.',
     },
+    forClue: {
+      type: 'boolean',
+      description: 'Puzzle overlay: this look is for reading a clue. Keeps the full configured width, returns an evId for the frame and warns when the glyph height is too small to trust.',
+    },
   },
 }
 
@@ -359,6 +386,8 @@ const LOOK_OUTPUT = {
     bandPx: { type: 'integer' },
     glyphPx: { type: 'number' },
     readable: { type: 'boolean' },
+    evId: { type: 'string' },
+    textNote: { type: 'string' },
     manifest: { type: 'array', items: { type: 'string' } },
     recent: {
       type: 'object',
@@ -438,6 +467,11 @@ const WATCH_OUTPUT = {
         count: { type: 'integer' },
       },
       required: ['mode', 'count'],
+    },
+    /** Puzzle overlay policies and suppression counters (absent when off). */
+    overlay: {
+      type: 'object',
+      additionalProperties: true,
     },
     inbound: {
       type: 'object',
@@ -572,6 +606,13 @@ const CONFIG_PARAMETERS = {
     puzzleSpoilerLog: { type: 'boolean', description: 'Log blocked spoilers and hint advances.' },
     puzzleNoticeGapSec: { type: 'number', description: 'Minimum gap between two clue notices, in seconds (0–3600). 0 means every new clue may notify.' },
     puzzleHintDefault: { type: 'number', description: 'Hint level a puzzle starts at: 0 none, 1 point at an object, 2 relate two clues, 3 method, 4 masked partial, 5 full answer (0–5).' },
+    puzzleWakePolicy: { type: 'string', enum: ['coexist', 'quiet', 'passive'], description: 'How the puzzle overlay treats watch wakes: coexist keeps them, quiet raises the bar, passive suppresses them (each suppression is logged).' },
+    puzzleBanterPolicy: { type: 'string', enum: ['keep', 'defer', 'off'], description: 'How banter treats puzzle events: keep ignores them, defer yields while a puzzle event is fresh, off silences banter.' },
+    puzzlePromptBudget: { type: 'number', description: 'Character budget for the puzzle appendix appended to the wake prompt (0–800). The base watch contract is never trimmed.' },
+    puzzleOcrPriority: { type: 'string', enum: ['subtitle', 'clue'], description: 'Who owns the OCR lock: subtitle (default, a scan skips) or clue (the subtitle pass yields one round, logged).' },
+    puzzleSpoilerGuard: { type: 'boolean', description: 'Filter answer leaks from outgoing lines once the spoiler vault exists (watch lines included).' },
+    puzzleShareQuota: { type: 'boolean', description: 'Share notifyMinGapMs and the per-10-minute notice cap between watch wakes and puzzle notices.' },
+    puzzleTotalWritesPer10Min: { type: 'number', description: 'Hard cap shared by clue and puzzle writes per 10 minutes (1–200).' },
   },
   required: ['action'],
 }
@@ -686,10 +727,20 @@ const watcher = {
     lastScanAt: 0,
     scanBusy: false,
     lastScanError: '',
+    /** Overlay bookkeeping: suppressions, pending arbitrated notice, player asks. */
+    suppressed: 0,
+    pendingNotice: null,
+    lastNoticeSentAt: 0,
+    lastPlayerAskAt: 0,
+    lastPuzzleChangeAt: 0,
+    /** Clue-line de-dupe, independent from the subtitle channel's seenLines. */
+    seenClues: new Map(),
   },
   /** Largest picture change since the last beat, 0–1; the 'events' rhythm uses it. */
   peakMotion: 0,
   ocrBusy: false,
+  /** Who holds the OCR lock: 'subtitle' | 'clue' | null. Arbitration reads this. */
+  ocrOwner: null,
   /** Last OCR failure, kept apart from `error` so the self-check can name it. */
   ocrError: '',
   audioRunning: false,
@@ -1061,13 +1112,12 @@ export function apply(ctx, rawConfig) {
     for (const raw of lines) {
       const text = normalizeText(String(raw && raw.text !== undefined ? raw.text : '')).trim().slice(0, 200)
       if (text.length < 2) continue
-      // Puzzle mode takes whole lines that are pure puzzle material before the
-      // dialogue filters run: `2413` is format noise for subtitles, but it is the
-      // entire puzzle for the clue channel. It never joins the dialogue stream,
-      // the candidate-noun tracker or the memory cast — clues are not lines.
+      // Puzzle overlay: a pure clue line is *copied* to the clue channel and then
+      // falls through to the historical filters untouched. `2413` is still
+      // format noise for the subtitle channel, exactly as before; it is only the
+      // copy that survives, so the watch input stays byte-identical.
       if (puzzleMode() && isClueLine(text)) {
         recordClueLine(text, at, label, typeof raw.score === 'number' ? raw.score : 0)
-        continue
       }
       if (isNoiseLine(text) || isChromeLine(text) || isHostUi(text)) continue
       const key = normalizeForCompare(text)
@@ -1217,7 +1267,22 @@ export function apply(ctx, rawConfig) {
       else refreshPuzzleDigest()
     }
     watcher.puzzle.lastClueAt = at
-    watcher.lastText = text
+    // The clue channel has its own de-dupe: it must not borrow the subtitle
+    // channel's seenLines/muteAfter, which would let it change watch behaviour.
+    const clueKey = clues.map((clue) => clue.kind + ':' + clue.value).join('|')
+    if (clueKey !== '') {
+      const previous = watcher.puzzle.seenClues.get(clueKey)
+      if (previous !== undefined && at - previous < CLUE_REPEAT_WINDOW_MS) return
+      watcher.puzzle.seenClues.set(clueKey, at)
+      // Only a fresh observation counts as a puzzle event for `defer`; otherwise
+      // a clue that stays on screen would keep banter muted indefinitely.
+      watcher.puzzle.lastPuzzleChangeAt = at
+      if (watcher.puzzle.seenClues.size > 200) {
+        for (const [key, stamp] of watcher.puzzle.seenClues) {
+          if (at - stamp > CLUE_REPEAT_WINDOW_MS * 4) watcher.puzzle.seenClues.delete(key)
+        }
+      }
+    }
     if (watcher.queue !== null) {
       watcher.queue.add('clue', {
         text,
@@ -1253,15 +1318,99 @@ export function apply(ctx, rawConfig) {
    * @param {object[]} clues new clues
    * @param {string} text the source line
    */
+  /** Record one suppressed watch action; nothing is ever dropped silently. */
+  function noteSuppress(kind, reason) {
+    watcher.puzzle.suppressed += 1
+    void appendDecision({
+      t: Date.now(),
+      kind: 'puzzle-suppress',
+      suppressed: String(kind || ''),
+      reason: String(reason || ''),
+      wakePolicy: puzzleWakePolicy(),
+      banterPolicy: puzzleBanterPolicy(),
+    })
+  }
+
+  /**
+   * Record that the player wrote to the companion themselves.
+   *
+   * The overlay uses this for `defer` (a joke right after the player asks a
+   * question is noise) and for the notice ladder. Plugin-authored wake messages
+   * carry `source.kind === 'game-companion'` and must not count as a player turn.
+   *
+   * @param {string} text the player's message, when available
+   * @param {number} [at]
+   */
+  function notePlayerAsk(text, at = Date.now()) {
+    watcher.puzzle.lastPlayerAskAt = at
+    void appendDecision({ t: at, kind: 'player-ask', chars: String(text || '').length })
+  }
+
+  /**
+   * Queue one notice candidate and arbitrate the batch a moment later.
+   *
+   * Two channels can want to speak in the same second (a scene change woke the
+   * companion while a clue landed). Sending both is what the modification plan
+   * calls a double-notice; a short batch window is enough to pick one, and the
+   * loser is logged as a suppression rather than silently dropped.
+   *
+   * @param {{kind: string, text: string, options?: object, onSent?: Function, meta?: object}} candidate
+   */
+  function requestNotice(candidate) {
+    if (!puzzleMode()) return false
+    const entry = { ...candidate, at: Number(candidate.at) || Date.now() }
+    watcher.puzzle.pendingNotice = entry
+    pendingNotices.push(entry)
+    if (noticeTimer === null) {
+      noticeTimer = setTimeout(() => {
+        noticeTimer = null
+        void flushNotices()
+      }, NOTICE_BATCH_MS)
+      if (typeof noticeTimer.unref === 'function') noticeTimer.unref()
+    }
+    return true
+  }
+
+  /** Send the winner of the current batch, log every loser. */
+  async function flushNotices() {
+    const batch = pendingNotices.splice(0, pendingNotices.length)
+    watcher.puzzle.pendingNotice = null
+    if (batch.length === 0) return
+    const { winner, dropped } = chooseNotice(batch)
+    for (const item of dropped) noteSuppress(item.kind, item.reason || 'priority')
+    if (!winner) return
+    const sent = await sendNotice(winner.text, winner.options || {})
+    if (!sent) {
+      noteSuppress(winner.kind, 'send-failed')
+      return
+    }
+    watcher.puzzle.lastNoticeSentAt = Date.now()
+    // A watch wake owns its own quota bookkeeping (its onSent runs the historical
+    // path); only an overlay-originated notice consumes the shared counters here.
+    if (puzzleShareQuota() && winner.kind !== 'wake') {
+      watcher.notifyAt = Date.now()
+      watcher.notifyCount += 1
+    }
+    if (typeof winner.onSent === 'function') winner.onSent()
+  }
+
   function maybePuzzleNotify(clues, text) {
     if (!puzzleMode() || clues.length === 0) return
     if (!watcher.running || watcher.notifyAgent === null) return
     const now = Date.now()
-    if (isScareMutedNow(now)) return
+    if (isScareMutedNow(now)) {
+      noteSuppress('puzzle-notice', 'scare')
+      return
+    }
     if (inboxDepth().total >= 4) return
     let gapMs = puzzleNoticeGapSec() * 1000
     if (puzzleTensionQuiet() && watcher.puzzle.tension >= 0.7) gapMs *= 2
     if (gapMs > 0 && now - watcher.puzzle.lastNoticeAt < gapMs) return
+    // Shared quota: a puzzle notice consumes the same gap as a watch wake.
+    if (puzzleShareQuota() && watcher.notifyAt > 0 && now - watcher.notifyAt < notifyMinGapMs()) {
+      noteSuppress('puzzle-notice', 'shared-gap')
+      return
+    }
     const values = clues.map((clue) => clue.value).slice(0, 4).join(' / ')
     const evidenceIds = [...new Set(clues.map((clue) => clue.evId).filter(Boolean))]
     const digest = puzzleDigestCache !== '' ? puzzleDigestCache : ''
@@ -1274,17 +1423,20 @@ export function apply(ctx, rawConfig) {
       + '[肥鱼实况·解谜] 画面/字幕里出现了线索：' + values + '。'
       + '不要直接给答案；如果它和正在解的机关有关，用一句话点出可以往哪个方向想。'
       + '（如果值得说，把这句话以 ' + PUZZLE_MARKER + ' 开头；没什么值得说的就只回「无」，不要加 ' + PUZZLE_MARKER + '。）'
-    void (async () => {
-      const sent = await sendNotice(textOut)
-      if (!sent) return
-      watcher.puzzle.lastNoticeAt = Date.now()
-      void appendDecision({
-        t: Date.now(),
-        kind: 'puzzle-notice',
-        values: values,
-        chars: textOut.length,
-      })
-    })()
+    requestNotice({
+      kind: 'puzzle-notice',
+      text: textOut,
+      meta: { values, evidenceIds },
+      onSent: () => {
+        watcher.puzzle.lastNoticeAt = Date.now()
+        void appendDecision({
+          t: Date.now(),
+          kind: 'puzzle-notice',
+          values,
+          chars: textOut.length,
+        })
+      },
+    })
   }
 
   /**
@@ -1678,29 +1830,29 @@ export function apply(ctx, rawConfig) {
   /** Speech-to-text engine: '' (off), 'faster-whisper', or 'http-api'. */
   const asrEngine = () => String(readOption(config, 'asrEngine', '')).toLowerCase()
   /**
-   * Which product this session is: a watch-along companion or a puzzle partner.
+   * Is the puzzle overlay enabled?
    *
-   * Every puzzle behaviour branches on `puzzleMode()`, never on a raw config
-   * read, so switching the mode back to `watch` restores the previous build's
-   * behaviour exactly (lib/mode.js explains why).
+   * The watch companion always runs; this switch only decides whether the
+   * overlay adds its channels and applies its (configured) suppressions. See
+   * lib/mode.js for why the old "two exclusive products" semantics was removed.
    */
   const gameMode = () => resolveMode(readOption(config, 'gameMode', 'watch'))
   const puzzleMode = () => gameMode() === MODE_PUZZLE
-  /** A setting read through the mode's read-only overrides. */
-  const modeOption = (key, value) => forcedOption(gameMode(), key, value)
-  const autoNotify = () => modeOption('autoNotify', readOption(config, 'autoNotify', false) === true) === true
+  /** Watch settings are read straight from config: the overlay never rewrites them. */
+  const autoNotify = () => readOption(config, 'autoNotify', false) === true
   /** Attach the newest frame to the wake message, so no game_look round trip is needed. */
   const wakeWithImage = () => readOption(config, 'wakeWithImage', true) !== false
 
-  // ---- puzzle-mode knobs (inert in watch mode) ---------------------------
+  // ---- puzzle overlay knobs (all inert while the overlay is off) ---------
   const puzzleGameId = () => String(readOption(config, 'puzzleGameId', '')).trim().slice(0, 40)
   const puzzlePlaythrough = () => String(readOption(config, 'puzzlePlaythrough', '')).trim().slice(0, 24)
-  const puzzleScanSec = () => Math.round(numberOption(readOption(config, 'puzzleScanSec', 20), 0, 300, 20))
+  const puzzleScanSec = () => Math.round(numberOption(readOption(config, 'puzzleScanSec', 30), 0, 300, 30))
   const puzzleClueRegion = () => String(readOption(config, 'puzzleClueRegion', 'full')).trim() || 'full'
   const puzzleOcrEnhance = () => readOption(config, 'puzzleOcrEnhance', true) !== false
   /** Puzzle replies may explain a step; they are still capped. */
   const puzzleMaxChars = () => Math.round(numberOption(readOption(config, 'puzzleMaxChars', 120), 40, 300, 120))
   const puzzleWritesPer10Min = () => Math.round(numberOption(readOption(config, 'puzzleWritesPer10Min', 12), 1, 60, 12))
+  const puzzleTotalWritesPer10Min = () => Math.round(numberOption(readOption(config, 'puzzleTotalWritesPer10Min', 20), 1, 200, 20))
   const puzzleSolverPort = () => Math.round(numberOption(readOption(config, 'puzzleSolverPort', 8767), 1024, 65535, 8767))
   const puzzleEvidenceKeep = () => Math.round(numberOption(readOption(config, 'puzzleEvidenceKeep', 500), 50, 5000, 500))
   const puzzleScareMuteSec = () => Math.round(numberOption(readOption(config, 'puzzleScareMuteSec', 6), 0, 60, 6))
@@ -1710,6 +1862,13 @@ export function apply(ctx, rawConfig) {
   const puzzleNoticeGapSec = () => Math.round(numberOption(readOption(config, 'puzzleNoticeGapSec', 120), 0, 3600, 120))
   /** Hint level a puzzle starts at; advancing needs the player's own request. */
   const puzzleHintDefault = () => Math.round(numberOption(readOption(config, 'puzzleHintDefault', 2), 0, 5, 2))
+  /** Overlay policies: they only ever suppress watch actions, never rewrite them. */
+  const puzzleWakePolicy = () => resolveWakePolicy(readOption(config, 'puzzleWakePolicy', 'coexist'))
+  const puzzleBanterPolicy = () => resolveBanterPolicy(readOption(config, 'puzzleBanterPolicy', 'defer'))
+  const puzzleOcrPriority = () => resolveOcrPriority(readOption(config, 'puzzleOcrPriority', 'subtitle'))
+  const puzzlePromptBudget = () => Math.round(numberOption(readOption(config, 'puzzlePromptBudget', 300), 0, 800, 300))
+  const puzzleSpoilerGuard = () => readOption(config, 'puzzleSpoilerGuard', true) !== false
+  const puzzleShareQuota = () => readOption(config, 'puzzleShareQuota', true) !== false
 
   /**
    * Evidence behind every puzzle claim, with ids the model can quote.
@@ -1724,6 +1883,22 @@ export function apply(ctx, rawConfig) {
   let evidence = createEvidenceStore({ capacity: puzzleEvidenceKeep() })
   /** Pending handle of the static clue scan; null while it is off. */
   let puzzleScanTimer = null
+  /** Notice arbitration: a short batch window instead of two messages in one second. */
+  const NOTICE_BATCH_MS = 250
+  /** How long the same clue value is treated as still on screen (clue channel only). */
+  const CLUE_REPEAT_WINDOW_MS = 3_000
+  const pendingNotices = []
+  let noticeTimer = null
+
+  /** Drop or flush the notice batch when the watch switch turns off. */
+  function stopNoticeQueue() {
+    if (noticeTimer !== null) {
+      clearTimeout(noticeTimer)
+      noticeTimer = null
+    }
+    pendingNotices.length = 0
+    watcher.puzzle.pendingNotice = null
+  }
 
   // ---- puzzle state (persisted next to the story memory) -----------------
   /**
@@ -1741,8 +1916,24 @@ export function apply(ctx, rawConfig) {
   /** Write budget for model-driven clue/puzzle writes, separate from story memory. */
   const puzzleWriteLog = []
 
-  /** Directory holding clues.json / puzzles.json for the current space. */
-  const puzzleDir = () => join(memoryDir(), 'puzzle')
+  /**
+   * Directory for the puzzle tables.
+   *
+   * The story memory space is left alone (watch derivation stays authoritative);
+   * the overlay nests under `<space>/puzzle/<game>/<playthrough>` so two runs of
+   * the same game never inherit each other's answers, and a different game or a
+   * different save slot cannot collide.
+   */
+  const puzzleDir = () => {
+    const safe = (value, fallback) => {
+      const cleaned = String(value || '').toLowerCase().replace(/[^\p{L}\p{N}_-]+/gu, '_').replace(/^_+|_+$/g, '')
+      return cleaned === '' ? fallback : cleaned.slice(0, 40)
+    }
+    return join(memoryDir(), 'puzzle', safe(puzzleGameId(), 'default'), safe(puzzlePlaythrough(), 'default'))
+  }
+
+  /** Old flat directory from before the overlay split; read once for migration. */
+  const legacyPuzzleDir = () => join(memoryDir(), 'puzzle')
 
   /** Read one JSON array, tolerating a missing or hand-edited file. */
   async function readPuzzleFile(dir, name) {
@@ -1757,10 +1948,17 @@ export function apply(ctx, rawConfig) {
   /** Load the clue/puzzle tables and refresh the digest cache. */
   async function loadPuzzleState() {
     const dir = puzzleDir()
-    puzzleState = {
-      clues: await readPuzzleFile(dir, 'clues.json'),
-      puzzles: await readPuzzleFile(dir, 'puzzles.json'),
+    let clues = await readPuzzleFile(dir, 'clues.json')
+    let puzzles = await readPuzzleFile(dir, 'puzzles.json')
+    // Migration: builds before the overlay split stored both files directly under
+    // <space>/puzzle/. Read them if the nested directory has nothing yet; the next
+    // save writes the nested path and the old file is left untouched.
+    if (clues.length === 0 && puzzles.length === 0) {
+      const legacy = legacyPuzzleDir()
+      clues = await readPuzzleFile(legacy, 'clues.json')
+      puzzles = await readPuzzleFile(legacy, 'puzzles.json')
     }
+    puzzleState = { clues, puzzles }
     puzzleLoaded = true
     refreshPuzzleDigest()
     return puzzleState
@@ -1780,6 +1978,7 @@ export function apply(ctx, rawConfig) {
   /** Persist the tables, refresh the digest cache, and keep one decision-log line. */
   async function savePuzzleState(reason = 'update') {
     refreshPuzzleDigest()
+    watcher.puzzle.lastPuzzleChangeAt = Date.now()
     try {
       const dir = puzzleDir()
       await mkdir(dir, { recursive: true })
@@ -1820,6 +2019,11 @@ export function apply(ctx, rawConfig) {
     while (puzzleWriteLog.length > 0 && now - puzzleWriteLog[0] > 600_000) puzzleWriteLog.shift()
     if (puzzleWriteLog.length >= puzzleWritesPer10Min()) {
       return { ok: false, reason: '解谜写入预算用完了（' + puzzleWritesPer10Min() + ' 条/10 分钟）；先复用已有线索，或等一会儿再写。' }
+    }
+    // Second, harder ceiling shared with nothing else: a model that loops through
+    // game_clues/game_puzzle cannot outrun it by alternating the two tools.
+    if (puzzleWriteLog.length >= puzzleTotalWritesPer10Min()) {
+      return { ok: false, reason: '解谜写入总量到顶了（' + puzzleTotalWritesPer10Min() + ' 条/10 分钟）；先读已有线索。' }
     }
     puzzleWriteLog.push(now)
     return { ok: true }
@@ -1899,7 +2103,7 @@ export function apply(ctx, rawConfig) {
     /** Bubble length cap; a pet bubble is one glance, not a paragraph. */
   const petMaxChars = () => Math.round(numberOption(readOption(config, 'petMaxChars', 80), 20, 300, 80))
   /** Only lines the model explicitly marked as worth telling reach the pet. */
-  const petOnlyMarked = () => modeOption('petOnlyMarked', readOption(config, 'petOnlyMarked', true) !== false) === true
+  const petOnlyMarked = () => readOption(config, 'petOnlyMarked', true) !== false
   /** Let the pet read the line aloud through its own TTS. */
   const petSpeak = () => readOption(config, 'petSpeak', true) !== false
   const petAnimations = () => readOption(config, 'petAnimations', true) !== false
@@ -1908,10 +2112,7 @@ export function apply(ctx, rawConfig) {
   // ---- banter mode -------------------------------------------------------
   // "有料判断" keeps the pet quiet; banter is the opposite: it reacts to the
   // dialogue itself, one beat at a time. Off by default.
-  const banterMode = () => modeOption(
-    'banterMode',
-    String(readOption(config, 'banterMode', 'off')).toLowerCase() === 'lines' ? 'lines' : 'off',
-  )
+  const banterMode = () => (String(readOption(config, 'banterMode', 'off')).toLowerCase() === 'lines' ? 'lines' : 'off')
   const banterEverySec = () => Math.round(numberOption(readOption(config, 'banterEverySec', 90), 30, 600, 90))
   const banterWindowSec = () => Math.round(numberOption(readOption(config, 'banterWindowSec', 30), 10, 120, 30))
   /** Beat rhythm: 'events' only when the moment scores high enough. */
@@ -1926,17 +2127,8 @@ export function apply(ctx, rawConfig) {
   const memoryWritesPer10Min = () => Math.round(numberOption(readOption(config, 'memoryWritesPer10Min', 3), 1, 20, 3))
   /** One folder per game; the name has to be safe as a path segment. */
   const memorySpace = () => {
-    // Puzzle mode isolates by game and playthrough, not by whatever window is in
-    // front: chapter two of a second run must not inherit the first run's answers.
-    if (puzzleMode()) {
-      const gameId = puzzleGameId()
-      if (gameId !== '') {
-        const play = puzzlePlaythrough()
-        const scoped = play === '' ? gameId : gameId + '__' + play
-        const cleaned = scoped.toLowerCase().replace(/[^\p{L}\p{N}_-]+/gu, '_').replace(/^_+|_+$/g, '')
-        if (cleaned !== '') return cleaned.slice(0, 40)
-      }
-    }
+    // Watch derivation only: the puzzle layer stores under a subdirectory of this
+    // space (see puzzleDir) and never changes what the story memory resolves to.
     const raw = String(readOption(config, 'memorySpace', '')).trim()
     const source = raw !== ''
       ? raw
@@ -2072,6 +2264,42 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
+   * Receipt for a clue-directed `game_look`.
+   *
+   * A clue read is a correctness read: the frame gets an evidence id so the model
+   * can cite it later, and the legibility estimate says out loud when the glyphs
+   * are too small to trust. The watch-default look does not pay for either.
+   *
+   * @param {string} path saved frame
+   * @param {string} text lines the OCR pass read off that frame
+   * @returns {Promise<{evId?: string, glyphPx: number, readable: boolean, textNote?: string}>}
+   */
+  async function clueLookReceipt(path, text) {
+    let size = null
+    try {
+      size = pngSize(await readFile(path))
+    } catch {
+      size = null
+    }
+    const glyphPx = size ? Math.round(size.height * GLYPH_SHARE * 10) / 10 : 0
+    const readable = glyphPx === 0 ? true : glyphPx >= MIN_GLYPH_PX
+    const evId = noteEvidence({
+      source: 'ocr',
+      frame: path,
+      region: 'look',
+      text: String(text || '').slice(0, 160),
+      kind: 'frame',
+      legibilityPx: glyphPx,
+    })
+    return {
+      ...(evId !== '' ? { evId } : {}),
+      glyphPx,
+      readable,
+      ...(readable ? {} : { textNote: '（字高约 ' + glyphPx + 'px，偏小：用 game_look cell 放大，或先把游戏窗口放大再读。）' }),
+    }
+  }
+
+  /**
    * Settings that change how a session behaves, recorded with every config write.
    *
    * The debrief of a round cannot answer "why did this happen" without the
@@ -2123,6 +2351,16 @@ export function apply(ctx, rawConfig) {
       puzzleScareMuteSec: key('puzzleScareMuteSec'),
       puzzleNoticeGapSec: key('puzzleNoticeGapSec'),
       puzzleHintDefault: key('puzzleHintDefault'),
+      // Overlay policies and their result counters: a debrief has to be able to
+      // explain a suppressed wake without guessing the settings.
+      puzzleWakePolicy: String(key('puzzleWakePolicy') || 'coexist'),
+      puzzleBanterPolicy: String(key('puzzleBanterPolicy') || 'defer'),
+      puzzlePromptBudget: key('puzzlePromptBudget'),
+      puzzleOcrPriority: String(key('puzzleOcrPriority') || 'subtitle'),
+      puzzleSpoilerGuard: key('puzzleSpoilerGuard') !== false,
+      puzzleShareQuota: key('puzzleShareQuota') !== false,
+      puzzleTotalWritesPer10Min: key('puzzleTotalWritesPer10Min'),
+      ...(puzzleMode() ? { suppressed: watcher.puzzle.suppressed } : {}),
     }
   }
 
@@ -2392,9 +2630,9 @@ export function apply(ctx, rawConfig) {
     return clampText(raw, petMaxChars())
   }
 
-  // The model prefixes a wake reply with this when it is worth showing on the
-  // pet; anything without it (including a bare 「无」) stays in the chat only.
-  const PET_MARKER = '🐟'
+  // The model prefixes a wake reply with a marker when it is worth showing on the
+  // pet; anything without one (including a bare 「无」) stays in the chat only.
+  // Both markers are imported from lib/pet-tag.js (🐟 watch, 🧩 puzzle).
 
   /** HH:MM:SS in local time, for the dialogue stamps. */
   function clockOf(at) {
@@ -2482,7 +2720,24 @@ export function apply(ctx, rawConfig) {
     if (banterMode() === 'off' || !watcher.running || petBackendKind() === 'off') return
     // A scare is not a punchline; the same window that silences a wake silences a
     // banter beat.
-    if (isScareMutedNow()) return
+    if (isScareMutedNow()) {
+      if (puzzleMode()) noteSuppress('banter', 'scare')
+      return
+    }
+    // Overlay policy: commentary may yield to a fresh puzzle event or the
+    // player's own question. `keep` keeps the historical cadence.
+    if (puzzleMode()) {
+      const decision = banterAllowed({
+        policy: puzzleBanterPolicy(),
+        now: Date.now(),
+        lastPuzzleChangeAt: watcher.puzzle.lastPuzzleChangeAt,
+        lastPlayerAskAt: watcher.puzzle.lastPlayerAskAt,
+      })
+      if (!decision.allowed) {
+        noteSuppress('banter', decision.reason)
+        return
+      }
+    }
     if (watcher.banterBusy) return
     const now = Date.now()
     if (now - watcher.lastBanterAt < banterEverySec() * 1000) return
@@ -2853,8 +3108,27 @@ export function apply(ctx, rawConfig) {
   async function maybeNotify(info) {
     if (!autoNotify() || watcher.notifyExhausted) return
     if (!watcher.notifyAgent || !watcher.running) return
-    if (isScareMutedNow()) return
+    if (isScareMutedNow()) {
+      if (puzzleMode()) noteSuppress('wake', 'scare')
+      return
+    }
     const now = Date.now()
+    // Overlay policy: the wake still exists in coexist mode; passive/quiet only
+    // decide whether *this* wake goes out, and every refusal is logged.
+    if (puzzleMode()) {
+      const decision = wakeAllowed({
+        policy: puzzleWakePolicy(),
+        kind: typeof (info && info.kind) === 'string' ? info.kind : '',
+        now,
+        lastSentAt: watcher.notifyAt,
+        minGapMs: notifyMinGapMs(),
+        doubled: puzzleTensionQuiet() && watcher.puzzle.tension >= 0.7,
+      })
+      if (!decision.allowed) {
+        noteSuppress('wake', decision.reason)
+        return
+      }
+    }
     if (now - watcher.notifyAt < notifyMinGapMs()) return
     if (now - watcher.notifyWindowStart > 600000) {
       watcher.notifyWindowStart = now
@@ -2967,8 +3241,22 @@ export function apply(ctx, rawConfig) {
     // The note goes last so it wins over a custom instruction that still says
     // "call game_look first".
     const textWithImage = memo + prefix + speechBlock + instruction + fewShot + '（本条消息已附图，直接看，不必再调 game_look。）' + markerRule + memoryHint + nounBlock
+    // Overlay appendix: appended after the untouched watch contract, trimmed by
+    // its own budget. With the overlay off this is '' and the prompt is exactly
+    // the historical string.
+    const puzzleAppendix = puzzleMode()
+      ? '\n\n【解谜扩展·叠加在陪看上，不改变上面的陪看规则】\n'
+        + (puzzleDigestCache !== '' ? '[谜题]\n' + puzzleDigestCache + '\n' : '')
+        + '数字/符号/日期/颜色/方向是线索：记录用 game_clues（观察必须带 game_evidence 的 evId），登记机关用 game_puzzle。'
+        + '三层要分开：观察=游戏明确给出，推断=由观察推出，假设=未验证且不进摘要。'
+        + '同一时刻既值得吐槽又值得说线索时，先说线索、吐槽让位；一次只发一句。'
+        + '句首用 ' + PUZZLE_MARKER + ' 表示解谜句，用 ' + PET_MARKER + ' 表示陪看句。'
+        + '提示默认停在 L' + puzzleHintDefault() + '，只有玩家要求才升级，不直接给答案。'
+      : ''
+    const composed = composePrompt({ base: text, appendix: puzzleAppendix, budget: puzzlePromptBudget() })
+    const composedWithImage = composePrompt({ base: textWithImage, appendix: puzzleAppendix, budget: puzzlePromptBudget() })
     const beatId = nextBeatId()
-    if (await sendNotice(text, { withImage: true, textWithImage })) {
+    const wakeBookkeeping = () => {
       watcher.notifyAt = now
       watcher.dataNoticeAt = now
       watcher.lastWakeAt = now
@@ -2985,8 +3273,23 @@ export function apply(ctx, rawConfig) {
         speech: speechLines.map((line) => line.clock + ' ' + line.text).join(' | ').slice(0, 400),
         image: wakeWithImage(),
         digest: digest.length,
-        promptChars: text.length,
+        promptChars: composed.text.length,
+        ...(puzzleMode() ? { wakePolicy: puzzleWakePolicy(), appendixChars: composed.appendixChars } : {}),
       })
+    }
+    if (puzzleMode()) {
+      // Coexist: the wake is still a candidate, but the puzzle notice can win the
+      // same batch. The loser is logged by flushNotices().
+      requestNotice({
+        kind: 'wake',
+        text: composed.text,
+        options: { withImage: true, textWithImage: composedWithImage.text },
+        onSent: wakeBookkeeping,
+      })
+      return
+    }
+    if (await sendNotice(text, { withImage: true, textWithImage })) {
+      wakeBookkeeping()
     }
   }
 
@@ -3017,19 +3320,31 @@ export function apply(ctx, rawConfig) {
     // A trailing （吓）/（困）/… becomes an animation; unknown brackets stay as text.
     const tagged = splitTag(value)
     value = tagged.text
+    /** Which marker opened the line: 'fish', 'puzzle', or null (logged with reply). */
+    let replyMarker = null
     if (petOnlyMarked()) {
-      // Puzzle mode uses its own marker: a 🧩 line is a hint the player asked
-      // for, and a 🐟 line (the watch-mode companion voice) must not appear here.
-      const marker = puzzleMode() ? PUZZLE_MARKER : PET_MARKER
-      if (!value.startsWith(marker)) {
+      // Overlay markers: 🐟 is the watch sentence, 🧩 is the puzzle sentence. Each
+      // keeps its own length cap. With the overlay off only 🐟 is accepted, which
+      // is exactly the historical rule (a stray 🧩 stays chat-only).
+      const split = splitMarker(value)
+      replyMarker = split.marker
+      const allowed = split.marker === 'fish' || (puzzleMode() && split.marker === 'puzzle')
+      if (!allowed) {
         // "无" means nothing worth saying — body language can still answer for it.
         if (value === '无' || value === '无异常') maybeIdleAnim()
         return
       }
-      value = value.slice(marker.length).trim()
+      value = split.body
       // Hard cap: even when told to be short, the model occasionally runs long.
       // Cut at a sentence boundary instead of letting the bubble recite a paragraph.
-      value = clampText(value, puzzleMode() ? puzzleMaxChars() : wakeMaxChars())
+      value = clampText(value, split.marker === 'puzzle' ? puzzleMaxChars() : wakeMaxChars())
+    }
+    if (value === '') return
+    // A scare also closes the bubble: a cheerful line over a jump scare reads as
+    // if nobody was watching. Logged, because the model did answer.
+    if (puzzleMode() && isScareMutedNow()) {
+      noteSuppress('pet-bubble', 'scare')
+      return
     }
     // NB: the "same line twice" check lives in petSay(), which also owns
     // petLastText. Assigning it here would make the very first send look like a
@@ -3050,11 +3365,41 @@ export function apply(ctx, rawConfig) {
       beatId: watcher.activeBeatId,
       text: value.slice(0, 80),
       chars: value.length,
+      marker: replyMarker,
       tag: tagged.tag,
       anim: tagged.anim,
       waiting: petQueueFor().state().pending !== null,
     })
     watcher.activeBeatId = ''
+  })
+
+  /**
+   * The player's own turn.
+   *
+   * The overlay needs to know when the player asked something (banter defers,
+   * the notice ladder ranks a player ask highest). Plugin-authored wakes are also
+   * `user/message` events, so they are excluded by their source kind; if this
+   * host never surfaces player messages, the fallback is documented in
+   * docs/DETAIL.md and the overlay simply keeps its default policy.
+   */
+  ctx.on('session/event', (session, event) => {
+    if (!puzzleMode()) return
+    if (!event || event.type !== 'user/message') return
+    const message = event.data && event.data.message ? event.data.message : null
+    if (!message || message.role !== 'user') return
+    const source = message.source && typeof message.source === 'object' ? message.source : null
+    if (source && source.kind === 'game-companion') return
+    let text = ''
+    if (Array.isArray(message.content)) {
+      for (const block of message.content) {
+        if (block && block.type === 'text' && typeof block.text === 'string') {
+          text += block.text + ' '
+        }
+      }
+    } else if (typeof message.content === 'string') {
+      text = message.content
+    }
+    notePlayerAsk(text.trim().slice(0, 200))
   })
 
 
@@ -3384,16 +3729,24 @@ export function apply(ctx, rawConfig) {
    *
    * Shares `watcher.ocrBusy` with the dialogue channel on purpose: two OCR calls
    * at once starve each other, and the dialogue is the more urgent one. A skipped
-   * scan is fine — the next tick is 20 seconds away.
+   * scan is fine — the next tick is one scan interval away (default 30 s).
    */
   async function puzzleScanTick() {
     if (!puzzleMode() || !watcher.running) return
     const agent = agentState.agent
     if (agent === null) return
-    if (watcher.ocrBusy || watcher.puzzle.scanBusy) return
+    if (watcher.puzzle.scanBusy) return
+    const lock = ocrLockDecision({ owner: 'clue', priority: puzzleOcrPriority(), holder: watcher.ocrOwner })
+    if (!lock.acquire) {
+      // Default priority: the scan yields to a subtitle pass and tries again next
+      // tick instead of queueing behind it. Logged so the skip is visible.
+      noteSuppress('clue-scan', lock.reason)
+      return
+    }
     const at = Date.now()
     watcher.puzzle.scanBusy = true
     watcher.ocrBusy = true
+    watcher.ocrOwner = 'clue'
     try {
       const scanned = await ocrClueRegion(agent, at)
       for (const line of scanned.lines) {
@@ -3411,6 +3764,7 @@ export function apply(ctx, rawConfig) {
     } finally {
       watcher.puzzle.scanBusy = false
       watcher.ocrBusy = false
+      watcher.ocrOwner = null
     }
   }
 
@@ -3562,15 +3916,33 @@ export function apply(ctx, rawConfig) {
    * seconds and must never hold the sampler hostage.
    */
   function kickOcr(at) {
-    if (ocrEngine() === 'off' || watcher.ocrBusy || agentState.agent === null) return
+    if (ocrEngine() === 'off' || agentState.agent === null) return
+    if (watcher.ocrBusy) {
+      // A scan holding the lock makes the subtitle pass yield; with the default
+      // subtitle priority the scan already skips rather than start, so this only
+      // happens under `puzzleOcrPriority='clue'`.
+      if (puzzleMode() && watcher.ocrOwner === 'clue') {
+        noteSuppress('subtitle-ocr', puzzleOcrPriority() === 'clue' ? 'yield-to-clue' : 'ocr-busy')
+      }
+      return
+    }
+    const lock = ocrLockDecision({ owner: 'subtitle', priority: puzzleOcrPriority(), holder: watcher.ocrOwner })
+    if (!lock.acquire) {
+      if (puzzleMode()) noteSuppress('subtitle-ocr', lock.reason)
+      return
+    }
     watcher.ocrBusy = true
+    watcher.ocrOwner = 'subtitle'
     watcher.ocrError = ''
     void ocrAndRecord(agentState.agent, at)
       .catch((error) => {
         watcher.ocrError = error instanceof Error ? error.message : String(error)
         watcher.error = watcher.ocrError
       })
-      .finally(() => { watcher.ocrBusy = false })
+      .finally(() => {
+        watcher.ocrBusy = false
+        watcher.ocrOwner = null
+      })
   }
 
   /**
@@ -3688,7 +4060,9 @@ export function apply(ctx, rawConfig) {
       const hint = String(readOption(config, 'interpreterHint', ''))
       const address = hint ? ` Address the player as ${hint}.` : ''
       const puzzleSection = puzzleMode()
-        ? ' This session is in horror-puzzle mode: the player is solving a puzzle game and you are a companion, not a walkthrough. '
+        ? ' A puzzle overlay is active on top of the watch companion this session: the watch contract above still holds, and the overlay adds clue reading and hint discipline. '
+          + 'Conflict resolution, in order: the player\'s own question first; then a clue worth recording; then a watch remark; then banter. One message = one sentence; '
+          + 'open a watch sentence with ' + PET_MARKER + ' and a puzzle sentence with ' + PUZZLE_MARKER + ', never both. When the overlay policy suppresses a watch remark, do not try to smuggle it back into the puzzle line. '
           + 'Numbers, symbols, dates, colours and directions that appear on screen are clues, not scenery; the clue channel reports them separately from dialogue. '
           + 'Record what you find with game_clues (every observation needs an evId from game_evidence) and define what the clues belong to with game_puzzle. '
           + (puzzleDigestCache !== '' ? '\n[谜题]\n' + puzzleDigestCache + '\n' : '')
@@ -3697,7 +4071,7 @@ export function apply(ctx, rawConfig) {
           + 'When the player asks for help, start one hint level below the answer and only reveal more when they ask again: '
           + 'default level is L' + puzzleHintDefault() + ' — L1 point at an object, L2 relate two clues, L3 give the reasoning method, L4 give a masked partial answer, L5 give the full answer. '
           + 'Never compute a password in your head when the pieces can be written down as clues first; if you are not sure, say which evidence you would need. '
-          + 'Replies are at most ' + puzzleMaxChars() + ' characters, one to three sentences; a reply worth showing on the pet starts with ' + PUZZLE_MARKER + ', otherwise just 「无」. '
+          + 'Puzzle replies are at most ' + puzzleMaxChars() + ' characters, one to three sentences; when there is nothing worth saying, answer with just 「无」. '
           + 'Do not crack jokes during a jump scare, and never narrate the picture.'
         : ''
       return 'The player is working through a story-driven puzzle game and has given you its screen. '
@@ -3810,15 +4184,14 @@ export function apply(ctx, rawConfig) {
 
       const configuredWidth = Math.round(numberOption(readOption(config, 'maxWidth', 1280), 480, 4096, 1280))
       // 640 is plenty for faces and scenes and costs about half the image tokens;
-      // hd keeps the configured width for small text.
-      // Puzzle mode reads numbers and symbols off the screen, so the preview size
-      // is a correctness issue: a 640-wide frame can turn 2413 into 241B.
-      const hdRequested = args.hd === true || puzzleMode()
-      const uploadWidth = typeof args.maxWidth === 'number'
-        ? args.maxWidth
-        : hdRequested
-          ? configuredWidth
-          : Math.min(640, configuredWidth)
+      // hd keeps the configured width for small text. The overlay raises it only
+      // for an explicit clue read (`forClue`) — the watch default stays 640.
+      const uploadWidth = pickLookWidth({
+        hd: args.hd === true,
+        forClue: args.forClue === true,
+        maxWidth: args.maxWidth,
+        configuredWidth,
+      })
       const target = resolveTarget(config, {
         mode: args.mode,
         windowTitle: args.windowTitle,
@@ -3871,6 +4244,10 @@ export function apply(ctx, rawConfig) {
           const dimension = agentState.dimension || { width: 0, height: 0 }
           const width = typeof saved.width === 'number' && saved.width > 0 ? saved.width : dimension.width
           const height = typeof saved.height === 'number' && saved.height > 0 ? saved.height : dimension.height
+          const clueReceipt = args.forClue === true ? await clueLookReceipt(saved.path, text) : {}
+          if (clueReceipt.textNote) {
+            text = text === '' ? clueReceipt.textNote : text + '\n' + clueReceipt.textNote
+          }
           return {
             path: saved.path,
             window: target.mode === 'window'
@@ -3881,6 +4258,7 @@ export function apply(ctx, rawConfig) {
             bytes: saved.bytes,
             text,
             recent: recentSummary(10),
+            ...(args.forClue === true ? clueReceipt : {}),
           }
         } finally {
           if (!alreadyRunning) await agent.stop().catch(() => {})
@@ -3915,6 +4293,24 @@ export function apply(ctx, rawConfig) {
   })
 
   /** Watch state snapshot shared by the tool, the sidebar switch, and HTTP. */
+  /** Overlay state for status output; empty while the extension is off. */
+  function overlayState() {
+    if (!puzzleMode()) return {}
+    return {
+      overlay: {
+        wakePolicy: puzzleWakePolicy(),
+        banterPolicy: puzzleBanterPolicy(),
+        ocrPriority: puzzleOcrPriority(),
+        shareQuota: puzzleShareQuota(),
+        promptBudget: puzzlePromptBudget(),
+        ocrOwner: watcher.ocrOwner,
+        suppressed: watcher.puzzle.suppressed,
+        pendingNotice: watcher.puzzle.pendingNotice !== null,
+        lastPlayerAskAgeSeconds: watcher.puzzle.lastPlayerAskAt === 0 ? null : Math.round((Date.now() - watcher.puzzle.lastPlayerAskAt) / 1000),
+      },
+    }
+  }
+
   function watchState() {
     const target = watcher.settings === null ? resolveTarget(config) : watcher.settings
     const lastChangeAge = ageMs(watcher.lastChangeAt)
@@ -3944,6 +4340,7 @@ export function apply(ctx, rawConfig) {
         customPrompt: useCustomBanterPrompt() && banterPrompt() !== '',
       },
       ...(lastChangeAge === null ? {} : { lastChangeAgeSeconds: Math.round(lastChangeAge / 1000) }),
+      ...overlayState(),
       ...(watcher.error ? { error: watcher.error } : {}),
     }
   }
@@ -4161,6 +4558,7 @@ export function apply(ctx, rawConfig) {
     watcher.notifyExhausted = false
     watcher.lastAgentCallAt = 0
     watcher.ocrBusy = false
+    watcher.ocrOwner = null
     // A fresh session starts a fresh timeline; cursors from the previous run
     // would point at ids that no longer exist. Capacity is re-read here, so a
     // changed eventCapacity takes effect the next time 盯屏 is switched on.
@@ -4221,6 +4619,7 @@ export function apply(ctx, rawConfig) {
   /** The master switch, off side: stop sampling, audio, and speech. */
   async function stopWatching() {
     stopPuzzleScan()
+    stopNoticeQueue()
     stopNativeWatch()
     stopWatcher()
     await stopAudioCapture().catch(() => {})
@@ -4231,6 +4630,8 @@ export function apply(ctx, rawConfig) {
     watcher.lastAudioTag = ''
     watcher.asrNextId = 0
     watcher.ocrBusy = false
+    watcher.ocrOwner = null
+    stopNoticeQueue()
     await cleanupOcrBands()
     return watchState()
   }
@@ -4277,6 +4678,14 @@ export function apply(ctx, rawConfig) {
         const cropNote = crop.note
           ? `\n画面裁剪：${crop.note}`
           : (crop.configured ? `\n画面裁剪：${crop.configured}（${crop.status}）` : '')
+        const overlay = value.overlay || null
+        const overlayNote = overlay
+          ? `\n解谜叠加：唤醒 ${overlay.wakePolicy} · 吐槽 ${overlay.banterPolicy} · OCR ${overlay.ocrPriority}`
+            + ` · 配额${overlay.shareQuota ? '共用' : '独立'} · 提示词附录 ≤${overlay.promptBudget} 字`
+            + ` · 已抑制 ${overlay.suppressed} 次`
+            + (overlay.pendingNotice ? ' · 有通知待发' : '')
+            + (overlay.ocrOwner ? ` · OCR 锁在 ${overlay.ocrOwner}` : '')
+          : ''
         const backlog = queued > 0
           ? `\n排队：本轮 ${inbound.nextTurn ?? 0} 条、下一步 ${inbound.nextStep ?? 0} 条（其中插件提醒 ${inbound.plugin ?? 0} 条）${value.skipped ? `；已跳过 ${value.skipped} 次唤醒` : ''}`
           : (value.skipped ? `\n已跳过 ${value.skipped} 次唤醒（会话在忙）` : '')
@@ -4286,7 +4695,7 @@ export function apply(ctx, rawConfig) {
           text: (value.running
             ? `正在盯屏（${where}${engineLabel ? ' · ' + engineLabel : ''}）：采样 ${value.samples} 次、场景变化 ${value.changes} 次${cutNote}${textLabel}，最近一次变化 ${lastChange}${lastTick}。${latest}${failure}`
             : `未在盯屏（${where}，累计采样 ${value.samples} 次、变化 ${value.changes} 次${cutNote}${textLabel}）。${latest}${failure}`)
-            + ` · build ${value.build}` + backlog + imageNote + petNote + banterNote + memoryNote + cropNote + warningNote + recentText,
+            + ` · build ${value.build}` + backlog + imageNote + petNote + banterNote + memoryNote + cropNote + overlayNote + warningNote + recentText,
         }]
       },
     },
@@ -4333,6 +4742,7 @@ export function apply(ctx, rawConfig) {
         ...(lastTickAge === null ? {} : { lastTickAgeSeconds: Math.round(lastTickAge / 1000) }),
         build: BUILD,
         ...(captureWarning() === '' ? {} : { warning: captureWarning() }),
+        ...overlayState(),
         ...(watcher.error ? { error: watcher.error } : {}),
       }
     },
@@ -5184,10 +5594,10 @@ export function apply(ctx, rawConfig) {
       render: (_args, value) => {
         const puzzle = value.values?.gameMode === 'horror-puzzle'
         const modeLine = puzzle
-          ? `模式：恐怖解谜（被动；主动提醒=${value.values?.autoNotify ? '开' : '关'}（模式覆盖为关）· 吐槽=${value.values?.banterMode ?? 'off'}（模式覆盖为关））· 游戏 ID ${value.values?.puzzleGameId || '(空)'} / 周目 ${value.values?.puzzlePlaythrough || '(空)'}`
+          ? `模式：恐怖解谜·叠加层（陪看照常；唤醒 ${value.values?.puzzleWakePolicy ?? 'coexist'} · 吐槽 ${value.values?.puzzleBanterPolicy ?? 'defer'} · OCR 优先 ${value.values?.puzzleOcrPriority ?? 'subtitle'}）· 游戏 ID ${value.values?.puzzleGameId || '(空)'} / 周目 ${value.values?.puzzlePlaythrough || '(空)'}`
           : `模式：陪看（默认）`
         const puzzleLine = puzzle
-          ? `解谜：巡检 ${value.values?.puzzleScanSec ?? '?'} 秒 · 线索区域 ${value.values?.puzzleClueRegion ?? 'full'} · 暗图增强 ${value.values?.puzzleOcrEnhance ? '开' : '关'} · 回复上限 ${value.values?.puzzleMaxChars ?? '?'} 字 · 提示默认 L${value.values?.puzzleHintDefault ?? '?'} · 线索提醒间隔 ${value.values?.puzzleNoticeGapSec ?? '?'} 秒 · 惊吓静音 ${value.values?.puzzleScareMuteSec ?? '?'} 秒`
+          ? `解谜：巡检 ${value.values?.puzzleScanSec ?? '?'} 秒 · 线索区域 ${value.values?.puzzleClueRegion ?? 'full'} · 暗图增强 ${value.values?.puzzleOcrEnhance ? '开' : '关'} · 回复上限 ${value.values?.puzzleMaxChars ?? '?'} 字 · 提示默认 L${value.values?.puzzleHintDefault ?? '?'} · 线索提醒间隔 ${value.values?.puzzleNoticeGapSec ?? '?'} 秒 · 惊吓静音 ${value.values?.puzzleScareMuteSec ?? '?'} 秒 · 提示词附录 ≤${value.values?.puzzlePromptBudget ?? '?'} 字 · 配额${value.values?.puzzleShareQuota !== false ? '共用' : '独立'} · 剧透过滤${value.values?.puzzleSpoilerGuard !== false ? '开' : '关'}`
           : ''
         const lines = [
           `schema=${value.schemaLoaded ? 'loaded' : 'missing'} from ${value.schemaSource}; host namespace=${value.namespace ? 'served' : 'NOT served'}`,
@@ -5278,6 +5688,13 @@ export function apply(ctx, rawConfig) {
         puzzleSpoilerLog: puzzleSpoilerLog(),
         puzzleNoticeGapSec: puzzleNoticeGapSec(),
         puzzleHintDefault: puzzleHintDefault(),
+        puzzleWakePolicy: puzzleWakePolicy(),
+        puzzleBanterPolicy: puzzleBanterPolicy(),
+        puzzlePromptBudget: puzzlePromptBudget(),
+        puzzleOcrPriority: puzzleOcrPriority(),
+        puzzleSpoilerGuard: puzzleSpoilerGuard(),
+        puzzleShareQuota: puzzleShareQuota(),
+        puzzleTotalWritesPer10Min: puzzleTotalWritesPer10Min(),
       })
 
       // The settings service is optional: without it the page cannot render, but
@@ -5380,8 +5797,15 @@ export function apply(ctx, rawConfig) {
       if (typeof args.puzzleSpoilerLog === 'boolean') patch.puzzleSpoilerLog = args.puzzleSpoilerLog
       if (typeof args.puzzleNoticeGapSec === 'number') patch.puzzleNoticeGapSec = Math.round(numberOption(args.puzzleNoticeGapSec, 0, 3600, 120))
       if (typeof args.puzzleHintDefault === 'number') patch.puzzleHintDefault = Math.round(numberOption(args.puzzleHintDefault, 0, 5, 2))
+      if (['coexist', 'quiet', 'passive'].includes(args.puzzleWakePolicy)) patch.puzzleWakePolicy = args.puzzleWakePolicy
+      if (['keep', 'defer', 'off'].includes(args.puzzleBanterPolicy)) patch.puzzleBanterPolicy = args.puzzleBanterPolicy
+      if (typeof args.puzzlePromptBudget === 'number') patch.puzzlePromptBudget = Math.round(numberOption(args.puzzlePromptBudget, 0, 800, 300))
+      if (['subtitle', 'clue'].includes(args.puzzleOcrPriority)) patch.puzzleOcrPriority = args.puzzleOcrPriority
+      if (typeof args.puzzleSpoilerGuard === 'boolean') patch.puzzleSpoilerGuard = args.puzzleSpoilerGuard
+      if (typeof args.puzzleShareQuota === 'boolean') patch.puzzleShareQuota = args.puzzleShareQuota
+      if (typeof args.puzzleTotalWritesPer10Min === 'number') patch.puzzleTotalWritesPer10Min = Math.round(numberOption(args.puzzleTotalWritesPer10Min, 1, 200, 20))
       if (Object.keys(patch).length === 0) {
-        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, asrHotwords, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec or puzzleHintDefault')
+        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, asrHotwords, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota or puzzleTotalWritesPer10Min')
       }
 
       const editor = ctx.get('configEditor')
@@ -5928,4 +6352,4 @@ export function apply(ctx, rawConfig) {
 }
 
 /** Exported for tests and for the plugin detail document. */
-export const internals = { GRID_COLS, GRID_ROWS, defaultFrameDir, describeAge, readOption, resolveTarget, resolveMode, forcedOption }
+export const internals = { GRID_COLS, GRID_ROWS, defaultFrameDir, describeAge, readOption, resolveTarget, resolveMode }

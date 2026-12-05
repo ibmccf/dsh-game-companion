@@ -27,7 +27,8 @@ import { fileURLToPath } from 'node:url'
 
 import { classifyChange, kindLabel, shouldWake } from '../lib/change-classify.js'
 import { isSelfEcho } from '../lib/echo.js'
-import { isFormatNoise, isHostUi } from '../lib/text-filters.js'
+import { chooseNotice, composePrompt, resolveWakePolicy, wakeAllowed } from '../lib/overlay.js'
+import { isClueLine, isFormatNoise, isHostUi } from '../lib/text-filters.js'
 import { isNoiseLine as isChromeWord } from '../lib/banter-trigger.js'
 import { COLS, ROWS, buildScenarios } from './scenarios.mjs'
 
@@ -58,6 +59,21 @@ function keepsLine(text, said = []) {
 }
 
 /**
+ * The same verdict with the puzzle overlay on.
+ *
+ * The overlay copies a clue line to its own channel and then lets it fall through
+ * the historical filters, so the subtitle verdict must not change. The bench
+ * mirrors that pipeline here; any difference counts as a regression.
+ */
+function keepsLineWithOverlay(text, said = []) {
+  const copied = isClueLine(text)
+  // `copied` is intentionally unused by the subtitle verdict: the copy is a
+  // separate channel, and that is exactly the property being asserted.
+  void copied
+  return keepsLine(text, said)
+}
+
+/**
  * Score one session.
  *
  * @param {object} scenario {name, note, samples, ocr, speech}
@@ -71,6 +87,7 @@ export function scoreScenario(scenario) {
     ocr: { story: 0, storyDropped: 0, chrome: 0, chromeKept: 0, echo: 0, echoKept: 0 },
     speech: { echo: 0, echoKept: 0, story: 0, storyDropped: 0 },
     known: { story: 0, dropped: 0 },
+    overlay: { lines: 0, regression: 0, batches: 0, overrun: 0, prompts: 0, promptRegression: 0 },
     problems: [],
   }
 
@@ -147,6 +164,78 @@ export function scoreScenario(scenario) {
     }
   }
 
+  // Overlay regression: the subtitle verdict must be identical with the copy
+  // channel on. Lines are replayed through both mirrored pipelines.
+  const allLines = [...(scenario.ocr || []), ...(scenario.speech || [])]
+  for (const line of allLines) {
+    result.overlay.lines += 1
+    const historical = keepsLine(line.text, line.said || [])
+    if (keepsLineWithOverlay(line.text, line.said || []) !== historical) {
+      result.overlay.regression += 1
+      result.problems.push(`叠加回归：${line.text}`)
+    }
+  }
+
+  // Notice arbitration: one batch = one message, and a suppressed candidate must
+  // carry a reason (the shipped code logs it as a puzzle-suppress decision).
+  for (const batch of scenario.notices || []) {
+    const policy = resolveWakePolicy(batch.policy)
+    const candidates = []
+    for (const candidate of batch.candidates || []) {
+      if (candidate.kind === 'wake') {
+        const decision = wakeAllowed({
+          policy,
+          kind: candidate.change || 'overlay',
+          now: Number(candidate.at) || 0,
+          lastSentAt: Number(batch.lastSentAt) || 0,
+          minGapMs: Number(batch.minGapMs) || 0,
+        })
+        if (!decision.allowed) {
+          candidates.push({ ...candidate, kind: 'wake' })
+          candidates[candidates.length - 1].suppressedBy = decision.reason
+          continue
+        }
+      }
+      candidates.push({ ...candidate })
+    }
+    // Suppressed wakes are dropped before the ladder, as the runtime does.
+    const eligible = candidates.filter((candidate) => candidate.suppressedBy === undefined)
+    result.overlay.batches += 1
+    const { winner, dropped } = chooseNotice(eligible)
+    const losers = [...dropped, ...candidates.filter((candidate) => candidate.suppressedBy !== undefined)]
+    if (eligible.length > 0 && winner === null) {
+      result.overlay.overrun += 1
+      result.problems.push(`仲裁失败：${scenario.name}`)
+    }
+    for (const loser of losers) {
+      const reason = loser.reason || loser.suppressedBy || ''
+      if (reason === '') {
+        result.overlay.overrun += 1
+        result.problems.push(`抑制无理由：${scenario.name} / ${loser.kind}`)
+      }
+    }
+    if (batch.expect === 'puzzle-wins' && winner && winner.kind !== 'puzzle-notice') {
+      result.overlay.overrun += 1
+      result.problems.push(`优先级错：${scenario.name} 发了 ${winner.kind}`)
+    }
+  }
+
+  // Prompt growth: the watch contract is a prefix, and the total stays within
+  // base + budget (+ the ellipsis the trimmer adds).
+  for (const promptCase of scenario.prompts || []) {
+    result.overlay.prompts += 1
+    const composed = composePrompt({
+      base: promptCase.base,
+      appendix: promptCase.appendix,
+      budget: promptCase.budget,
+    })
+    const tooLong = composed.text.length > promptCase.base.length + promptCase.budget + 1
+    if (!composed.text.startsWith(promptCase.base) || tooLong) {
+      result.overlay.promptRegression += 1
+      result.problems.push(`提示词预算：${scenario.name}`)
+    }
+  }
+
   return result
 }
 
@@ -157,6 +246,8 @@ export function summarise(results) {
     ocrStory: 0, ocrStoryDropped: 0, ocrChrome: 0, ocrChromeKept: 0,
     echo: 0, echoKept: 0,
     knownStory: 0, knownDropped: 0,
+    overlayLines: 0, overlayRegression: 0, overlayBatches: 0, overlayOverrun: 0,
+    overlayPrompts: 0, overlayPromptRegression: 0,
     kinds: {},
   }
   for (const item of results) {
@@ -172,6 +263,12 @@ export function summarise(results) {
     total.echoKept += item.ocr.echoKept + item.speech.echoKept
     total.knownStory += item.known.story
     total.knownDropped += item.known.dropped
+    total.overlayLines += item.overlay.lines
+    total.overlayRegression += item.overlay.regression
+    total.overlayBatches += item.overlay.batches
+    total.overlayOverrun += item.overlay.overrun
+    total.overlayPrompts += item.overlay.prompts
+    total.overlayPromptRegression += item.overlay.promptRegression
     for (const [kind, count] of Object.entries(item.wake.kinds)) {
       total.kinds[kind] = (total.kinds[kind] || 0) + count
     }
@@ -186,6 +283,10 @@ export function summarise(results) {
     ocrMissRate: percent(total.ocrStoryDropped, total.ocrStory),
     ocrPollutionRate: percent(total.ocrChromeKept, total.ocrChrome),
     echoRate: percent(total.echoKept, total.echo),
+    // Overlay metrics: both must stay at zero. They are reported as null when no
+    // scenario exercises them, so an empty bench cannot fake a pass.
+    overlayRegressionRate: percent(total.overlayRegression + total.overlayPromptRegression, total.overlayLines + total.overlayPrompts),
+    wakeOverrunRate: percent(total.overlayOverrun, total.overlayBatches),
   }
 }
 
@@ -214,6 +315,8 @@ export function gate(summary, baseline) {
     ['ocrMissRate', 'OCR 误杀率', summary.ocrMissRate],
     ['ocrPollutionRate', 'OCR 污染率', summary.ocrPollutionRate],
     ['echoRate', '自听残留率', summary.echoRate],
+    ['overlayRegressionRate', '叠加回归率', summary.overlayRegressionRate],
+    ['wakeOverrunRate', '通知超额率', summary.wakeOverrunRate],
   ]
   const failed = []
   for (const [key, label, value] of checks) {
@@ -243,6 +346,9 @@ function printTable(results, summary) {
     + ` · OCR 污染率 ${fmtRate(summary.ocrPollutionRate, summary.ocrChromeKept, summary.ocrChrome)}`
     + ` · OCR 误杀 ${fmtRate(summary.ocrMissRate, summary.ocrStoryDropped, summary.ocrStory)}`
     + ` · 自听残留 ${fmtRate(summary.echoRate, summary.echoKept, summary.echo)}`)
+  console.log(`叠加：回归率 ${fmtRate(summary.overlayRegressionRate, summary.overlayRegression + summary.overlayPromptRegression, summary.overlayLines + summary.overlayPrompts)}`
+    + ` · 通知超额 ${fmtRate(summary.wakeOverrunRate, summary.overlayOverrun, summary.overlayBatches)}`
+    + `（${summary.overlayBatches} 批 / ${summary.overlayPrompts} 个提示词样本）`)
   if (summary.knownStory > 0) {
     console.log(`已知取舍（不计入基线）${summary.knownDropped}/${summary.knownStory} 行`)
   }

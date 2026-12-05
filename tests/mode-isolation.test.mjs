@@ -1,11 +1,10 @@
 /**
- * Mode isolation: watch mode must behave exactly like the previous build.
+ * Overlay safety: the watch companion stays byte-identical when the extension is
+ * off, and only gains documented suppressions when it is on.
  *
- * Two layers are checked:
- *  - the pure rules (mode resolution, forced overrides, clue-line classification);
- *  - the source itself, because the risk is someone adding a second branch later.
- *    Every puzzle behaviour has to hang off `puzzleMode()`; a raw config read
- *    would leak puzzle behaviour into watch sessions.
+ * The pure rules live in their own test files; this one reads `index.js` because
+ * the risk here is structural: someone re-introducing a mode override, a `continue`
+ * in the clue branch, or a puzzle branch in the memory-space derivation.
  */
 
 import assert from 'node:assert/strict'
@@ -14,8 +13,7 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { MODE_PUZZLE, MODE_WATCH, forcedOption, resolveMode } from '../lib/mode.js'
-import { isClueLine } from '../lib/text-filters.js'
+import { PK_LOOK_WIDTHS } from './helpers/overlay-fixtures.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const source = readFileSync(join(here, '..', 'index.js'), 'utf8')
@@ -25,48 +23,76 @@ function count(haystack, needle) {
   return haystack.split(needle).length - 1
 }
 
-test('the default mode is watch', () => {
-  assert.match(source, /gameMode: z\.string\(\)\.default\('watch'\)/)
-})
+/** The body of one function, from its declaration to the next blank-line + `}`. */
+function functionBody(name) {
+  const start = source.indexOf('function ' + name)
+  assert.notEqual(start, -1, 'missing function ' + name)
+  const end = source.indexOf('\n  }', start)
+  assert.notEqual(end, -1, 'unterminated function ' + name)
+  return source.slice(start, end)
+}
 
-test('the stored gameMode value is only read through resolveMode', () => {
+test('the puzzle extension is an overlay switch, not a second product', () => {
+  assert.match(source, /const gameMode = \(\) => resolveMode\(readOption\(config, 'gameMode', 'watch'\)\)/)
   assert.equal(count(source, "readOption(config, 'gameMode'"), 1)
 })
 
-test('every puzzle override goes through forcedOption, via one wrapper', () => {
-  // modeOption() is the only caller; anything else is a bypass.
-  assert.equal(count(source, 'forcedOption('), 1)
-  assert.match(source, /const modeOption = \(key, value\) => forcedOption\(/)
+test('no forced-override machinery survives', () => {
+  assert.equal(count(source, 'forcedOption('), 0)
+  assert.equal(count(source, 'modeOption('), 0)
+  assert.doesNotMatch(source, /allowsProactive/)
 })
 
-test('the clue channel is guarded by puzzleMode()', () => {
-  const lines = source.split('\n').filter((line) => line.includes('isClueLine('))
-  assert.equal(lines.length, 1, 'expected exactly one clue-line decision point')
-  assert.match(lines[0], /puzzleMode\(\)\s*&&\s*isClueLine\(/)
+test('watch settings are read straight from config', () => {
+  assert.match(source, /const autoNotify = \(\) => readOption\(config, 'autoNotify', false\) === true/)
+  assert.match(source, /const petOnlyMarked = \(\) => readOption\(config, 'petOnlyMarked', true\) !== false/)
+  assert.match(source, /const banterMode = \(\) => \(String\(readOption\(config, 'banterMode'/)
 })
 
-test('watch mode keeps the old verdicts', () => {
-  // The filter change is additive: the line stays "noise" for the dialogue
-  // channel, and only the puzzle branch may divert it.
-  const divert = (mode, text) => resolveMode(mode) === MODE_PUZZLE && isClueLine(text)
-  assert.equal(divert('watch', '2413'), false)
-  assert.equal(divert(undefined, '2413'), false)
-  assert.equal(divert('horror-puzzle', '2413'), true)
+test('the memory space is never derived from the puzzle game id', () => {
+  const body = source.slice(source.indexOf('const memorySpace = ()'), source.indexOf('/** Base directory'))
+  assert.doesNotMatch(body, /puzzleMode|puzzleGameId|puzzlePlaythrough/)
+  // The puzzle tables now live in a nested directory under the same space.
+  assert.match(source, /join\(memoryDir\(\), 'puzzle', safe\(puzzleGameId\(\), 'default'\), safe\(puzzlePlaythrough\(\), 'default'\)\)/)
 })
 
-test('watch mode keeps proactive settings; puzzle mode overrides three', () => {
-  assert.equal(forcedOption(MODE_WATCH, 'autoNotify', true), true)
-  assert.equal(forcedOption(MODE_WATCH, 'banterMode', 'lines'), 'lines')
-  assert.equal(forcedOption(MODE_PUZZLE, 'autoNotify', true), false)
-  assert.equal(forcedOption(MODE_PUZZLE, 'banterMode', 'lines'), 'off')
+test('the clue line is copied, then falls through to the historical filters', () => {
+  // Copy first, no diversion: the very next statement is the historical chain.
+  assert.match(
+    source,
+    /if \(puzzleMode\(\) && isClueLine\(text\)\) \{\n\s+recordClueLine\([^\n]*\n\s+\}\n\s+if \(isNoiseLine\(text\) \|\| isChromeLine\(text\) \|\| isHostUi\(text\)\) continue/,
+  )
 })
 
-test('puzzle mode uses the 🧩 marker and its own length cap', () => {
-  assert.match(source, /puzzleMode\(\) \? PUZZLE_MARKER : PET_MARKER/)
-  assert.match(source, /puzzleMode\(\) \? puzzleMaxChars\(\) : wakeMaxChars\(\)/)
+test('the clue channel does not write watch state', () => {
+  const body = functionBody('recordClueLine')
+  assert.doesNotMatch(body, /watcher\.lastText/)
+  assert.doesNotMatch(body, /watcher\.seenLines|seenLines\.(set|get|delete)/)
+  assert.match(body, /seenClues/)
 })
 
-test('scare suppression and clue notices are puzzle-only', () => {
-  assert.match(source, /function noteScareNow\(at, reason\) \{\s*if \(!puzzleMode\(\)\) return/)
-  assert.match(source, /function maybePuzzleNotify\(clues, text\) \{\s*if \(!puzzleMode\(\)/)
+test('game_look keeps the watch default width and raises it only for clues', () => {
+  // The width decision goes through the pure helper; no `|| puzzleMode()`.
+  assert.match(source, /pickLookWidth\(\{/)
+  assert.doesNotMatch(source, /args\.hd === true \|\| puzzleMode\(\)/)
+})
+
+test('the wake still sends directly with the extension off', () => {
+  const body = functionBody('maybeNotify')
+  assert.match(body, /if \(puzzleMode\(\)\) \{[\s\S]*requestNotice\(\{[\s\S]*return[\s\S]*\}/)
+  assert.match(body, /if \(await sendNotice\(text, \{ withImage: true, textWithImage \}\)\)/)
+})
+
+test('the prompt base is never mutated by the appendix', () => {
+  assert.match(source, /composePrompt\(\{ base: text, appendix: puzzleAppendix, budget: puzzlePromptBudget\(\) \}\)/)
+  assert.match(source, /composePrompt\(\{ base: textWithImage, appendix: puzzleAppendix, budget: puzzlePromptBudget\(\) \}\)/)
+})
+
+test('both markers are accepted, but only the fish marker with the extension off', () => {
+  assert.match(source, /splitMarker\(value\)/)
+  assert.match(source, /split\.marker === 'fish' \|\| \(puzzleMode\(\) && split\.marker === 'puzzle'\)/)
+})
+
+test('look widths match the historical values', () => {
+  assert.deepEqual(PK_LOOK_WIDTHS, { preview: 640, hd: 1280 })
 })

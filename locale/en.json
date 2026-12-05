@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Fat Fish Live",
-    "description": "Gives the model real-time eyes on your game: whole-screen or one-window capture matched by title or process name, native BitBlt sampling at 8–10 fps, a frame saved whenever the scene changes, and optional letterbox cropping. Switch to horror-puzzle mode and it records numeric/symbolic clues, gives tiered hints and never spoils. Ships its own configuration page.",
+    "description": "Gives the model real-time eyes on your game: whole-screen or one-window capture matched by title or process name, native BitBlt sampling at 8–30 fps, a frame saved whenever the scene changes, and optional letterbox cropping. On top of the watch companion it can add a horror-puzzle overlay that side-channels numeric/symbolic clues, gives tiered hints and never spoils — without overriding your watch wakes or banter settings. Ships its own configuration page.",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -109,15 +109,15 @@
         outDir: ''
         # Game mode: watch = react to picture changes (default, unchanged
         # behaviour); horror-puzzle = quiet puzzle partner. The mode only ever
-        # overrides settings at read time — entering it never rewrites the values
-        # below except where noted by the puzzle* fields.
+        # The watch companion always runs; these fields only describe the overlay.
         gameMode: watch
-        # Puzzle-mode settings (inert while gameMode is watch).
+        # Puzzle overlay settings (inert while gameMode is watch).
         puzzleGameId: ''
         puzzlePlaythrough: ''
         # Static clue scan in seconds (0 = off): reads the clue region even when
         # the picture does not change, so wall text and notes are not missed.
-        puzzleScanSec: 20
+        # 30 is the overlay default: the scan is the extra cost, not the base.
+        puzzleScanSec: 30
         # Where the clue channel reads: full | band | x,y,w,h.
         puzzleClueRegion: full
         # Gamma + CLAHE for dark scenes (RapidOCR sidecar support required).
@@ -130,9 +130,17 @@
         puzzleScareMuteSec: 6
         puzzleTensionQuiet: true
         puzzleSpoilerLog: true
-        # New-clue notice: puzzle mode is passive except for this one, and this is
-        # its minimum gap (0 = notify on every new clue).
+        # New-clue notice: this is the overlay's own minimum gap (0 = every clue).
         puzzleNoticeGapSec: 120
         # Starting hint level: 0 none, 1 object, 2 relate clues, 3 method,
         # 4 masked partial answer, 5 full answer. Advancing needs the player's ask.
         puzzleHintDefault: 2
+        # Overlay policies: the extension may add channels and, through these
+        # knobs only, suppress a watch action (every suppression is logged).
+        puzzleWakePolicy: coexist
+        puzzleBanterPolicy: defer
+        puzzlePromptBudget: 300
+        puzzleOcrPriority: subtitle
+        puzzleSpoilerGuard: true
+        puzzleShareQuota: true
+        puzzleTotalWritesPer10Min: 20

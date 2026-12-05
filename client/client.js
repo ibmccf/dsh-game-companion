@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault']
+    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min']
 
     const text = {
       primary: 'var(--dsw-alias-text-primary, #1f2328)',
@@ -951,6 +951,83 @@ window.__ModuleLoader__.load({
                 checked: draft.values.puzzleSpoilerLog !== false,
                 disabled,
                 onChange: (on) => update('puzzleSpoilerLog', on),
+              })),
+
+            h(SectionMark, { title: '叠加策略', hint: '陪看永远在；这里只决定解谜什么时候让路、什么时候压住陪看' }),
+
+            h(Row, { label: '陪看唤醒', hint: 'coexist：陪看照常提醒，解谜只在有新线索时轻提醒。quiet：陪看只在换镜/局部变化时提醒，且间隔翻倍。passive：只有你提问才回答（老行为）。每次压住都会写日志。' },
+              h('select', {
+                value: draft.values.puzzleWakePolicy || 'coexist',
+                disabled,
+                onChange: (event) => update('puzzleWakePolicy', event.target.value),
+                style: inputStyle(disabled),
+              }, [
+                { value: 'coexist', label: 'coexist：两路并存' },
+                { value: 'quiet', label: 'quiet：陪看降频' },
+                { value: 'passive', label: 'passive：只在提问时答' },
+              ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+
+            h(Row, { label: '吐槽', hint: 'keep：照常吐槽。defer：解谜有变动或你刚提问时让位（默认）。off：完全不吐槽。' },
+              h('select', {
+                value: draft.values.puzzleBanterPolicy || 'defer',
+                disabled,
+                onChange: (event) => update('puzzleBanterPolicy', event.target.value),
+                style: inputStyle(disabled),
+              }, [
+                { value: 'keep', label: 'keep：照常' },
+                { value: 'defer', label: 'defer：让位解谜' },
+                { value: 'off', label: 'off：关闭' },
+              ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+
+            h(Row, { label: 'OCR 优先级', hint: 'subtitle：字幕优先，巡检撞上就跳过这一轮（默认，不拖慢陪看）。clue：巡检持锁时字幕让位一轮（会损失一条字幕，仅认线索时选）。' },
+              h('select', {
+                value: draft.values.puzzleOcrPriority || 'subtitle',
+                disabled,
+                onChange: (event) => update('puzzleOcrPriority', event.target.value),
+                style: inputStyle(disabled),
+              }, [
+                { value: 'subtitle', label: 'subtitle：字幕优先' },
+                { value: 'clue', label: 'clue：线索优先' },
+              ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+
+            h(Row, { label: '提示词附录上限（字）', hint: '[谜题] 段追加在唤醒提示词末尾（陪看原文不动）；这里控制它的预算，0 = 不追加。默认 300。' },
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 800,
+                step: 50,
+                value: String(draft.values.puzzlePromptBudget ?? 300),
+                disabled,
+                onChange: (event) => update('puzzlePromptBudget', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '两路共用配额', hint: '开：陪看唤醒与解谜提醒共用最小间隔和每 10 分钟条数，避免同一分钟说两次。关：解谜只受自己的提醒间隔约束。' },
+              h(Toggle, {
+                label: '共用提醒配额',
+                checked: draft.values.puzzleShareQuota !== false,
+                disabled,
+                onChange: (on) => update('puzzleShareQuota', on),
+              })),
+
+            h(Row, { label: '剧透过滤', hint: '答案保险箱落地后，对出口台词（含陪看句）做 leak 过滤。现在先留开关。' },
+              h(Toggle, {
+                label: '出口过滤',
+                checked: draft.values.puzzleSpoilerGuard !== false,
+                disabled,
+                onChange: (on) => update('puzzleSpoilerGuard', on),
+              })),
+
+            h(Row, { label: '解谜写入总上限（条/10 分钟）', hint: '线索与谜题写入合计的硬上限，防止模型来回写。默认 20。' },
+              h('input', {
+                type: 'number',
+                min: 1,
+                max: 200,
+                step: 1,
+                value: String(draft.values.puzzleTotalWritesPer10Min ?? 20),
+                disabled,
+                onChange: (event) => update('puzzleTotalWritesPer10Min', Number(event.target.value)),
+                style: inputStyle(disabled),
               })),
           )
           : null,
@@ -1899,6 +1976,13 @@ window.__ModuleLoader__.load({
       if (next.puzzleSpoilerLog === undefined) next.puzzleSpoilerLog = true
       if (!Number.isFinite(next.puzzleNoticeGapSec)) next.puzzleNoticeGapSec = 120
       if (!Number.isFinite(next.puzzleHintDefault)) next.puzzleHintDefault = 2
+      if (typeof next.puzzleWakePolicy !== 'string') next.puzzleWakePolicy = 'coexist'
+      if (typeof next.puzzleBanterPolicy !== 'string') next.puzzleBanterPolicy = 'defer'
+      if (!Number.isFinite(next.puzzlePromptBudget)) next.puzzlePromptBudget = 300
+      if (typeof next.puzzleOcrPriority !== 'string') next.puzzleOcrPriority = 'subtitle'
+      if (typeof next.puzzleSpoilerGuard !== 'boolean') next.puzzleSpoilerGuard = true
+      if (typeof next.puzzleShareQuota !== 'boolean') next.puzzleShareQuota = true
+      if (!Number.isFinite(next.puzzleTotalWritesPer10Min)) next.puzzleTotalWritesPer10Min = 20
       return { values: next, dirty: false }
     }
 
@@ -1978,7 +2062,7 @@ window.__ModuleLoader__.load({
         if (key === 'gameMode') value = value === 'horror-puzzle' ? 'horror-puzzle' : 'watch'
         if (key === 'puzzleGameId') value = String(value ?? '').trim().slice(0, 40)
         if (key === 'puzzlePlaythrough') value = String(value ?? '').trim().slice(0, 24)
-        if (key === 'puzzleScanSec') value = clamp(Number(value), 0, 300, 20)
+        if (key === 'puzzleScanSec') value = clamp(Number(value), 0, 300, 30)
         if (key === 'puzzleClueRegion') value = String(value ?? '').trim().slice(0, 40) || 'full'
         if (key === 'puzzleOcrEnhance') value = value !== false
         if (key === 'puzzleMaxChars') value = clamp(Number(value), 40, 300, 120)
@@ -1990,6 +2074,13 @@ window.__ModuleLoader__.load({
         if (key === 'puzzleSpoilerLog') value = value !== false
         if (key === 'puzzleNoticeGapSec') value = clamp(Number(value), 0, 3600, 120)
         if (key === 'puzzleHintDefault') value = clamp(Number(value), 0, 5, 2)
+        if (key === 'puzzleWakePolicy') value = ['coexist', 'quiet', 'passive'].includes(value) ? value : 'coexist'
+        if (key === 'puzzleBanterPolicy') value = ['keep', 'defer', 'off'].includes(value) ? value : 'defer'
+        if (key === 'puzzlePromptBudget') value = clamp(Number(value), 0, 800, 300)
+        if (key === 'puzzleOcrPriority') value = ['subtitle', 'clue'].includes(value) ? value : 'subtitle'
+        if (key === 'puzzleSpoilerGuard') value = value !== false
+        if (key === 'puzzleShareQuota') value = value !== false
+        if (key === 'puzzleTotalWritesPer10Min') value = clamp(Number(value), 1, 200, 20)
         ops.push({ op: 'set', path: [key], value })
       }
       return ops
