@@ -1736,6 +1736,8 @@ export function apply(ctx, rawConfig) {
   let puzzleState = { clues: [], puzzles: [] }
   /** The `[谜题]` block, cached so the synchronous system prompt can read it. */
   let puzzleDigestCache = ''
+  /** Set once the tables have been read from disk; tools load lazily before use. */
+  let puzzleLoaded = false
   /** Write budget for model-driven clue/puzzle writes, separate from story memory. */
   const puzzleWriteLog = []
 
@@ -1759,8 +1761,20 @@ export function apply(ctx, rawConfig) {
       clues: await readPuzzleFile(dir, 'clues.json'),
       puzzles: await readPuzzleFile(dir, 'puzzles.json'),
     }
+    puzzleLoaded = true
     refreshPuzzleDigest()
     return puzzleState
+  }
+
+  /**
+   * Make sure the tables are in memory before a tool touches them.
+   *
+   * The tools work with 盯屏 off, and a write against an empty in-memory state
+   * would overwrite the persisted clue file. Lazy loading is what keeps "ask
+   * about the puzzle while the switch is off" from destroying the file.
+   */
+  async function ensurePuzzleLoaded() {
+    if (!puzzleLoaded) await loadPuzzleState()
   }
 
   /** Persist the tables, refresh the digest cache, and keep one decision-log line. */
@@ -4835,7 +4849,10 @@ export function apply(ctx, rawConfig) {
         required: ['ok'],
       },
       render: (_args, value) => {
-        if (!value.ok) return [{ type: 'text', text: '没有写入：' + (value.reason || 'unknown') + '。' }]
+        if (!value.ok) {
+          const reason = String(value.reason || 'unknown').replace(/[。.!！?？]+$/, '')
+          return [{ type: 'text', text: '没有写入：' + reason + '。' }]
+        }
         if (value.action === 'add') {
           const clue = value.clue || {}
           const note = value.created ? '已记下' : '已更新'
@@ -4862,6 +4879,7 @@ export function apply(ctx, rawConfig) {
       if (!puzzleMode()) {
         return { ok: false, action: args.action || 'list', reason: '线索表只在恐怖解谜模式下可用：先用 game_config 把 gameMode 切到 horror-puzzle' }
       }
+      await ensurePuzzleLoaded()
       const action = ['add', 'link', 'drop'].includes(args.action) ? args.action : 'list'
       if (action === 'list') {
         const limit = Math.max(1, Math.min(100, Math.round(Number(args.limit) || 40)))
@@ -4974,7 +4992,17 @@ export function apply(ctx, rawConfig) {
         required: ['ok'],
       },
       render: (_args, value) => {
-        if (!value.ok) return [{ type: 'text', text: '没有执行：' + (value.reason || 'unknown') + '。' }]
+        const reason = String(value.reason || 'unknown').replace(/[。.!！?？]+$/, '')
+        if (!value.ok) return [{ type: 'text', text: '没有执行：' + reason + '。' }]
+        if (value.action === 'define') {
+          const puzzle = value.puzzle || {}
+          const linkNote = (puzzle.clues || []).length > 0 ? `已挂上 ${(puzzle.clues || []).length} 条线索。` : '还没有挂线索，用 game_clues action=link 把线索连进来。'
+          return [{
+            type: 'text',
+            text: `${value.created ? '已登记' : '已更新'} ${puzzle.puzzleId || ''} ${puzzle.location ? puzzle.location + '·' : ''}${puzzle.description || ''}`
+              + `（提示 L${puzzle.hintLevel ?? 0}）。${linkNote}` + (value.digest ? '\n' + value.digest : ''),
+          }]
+        }
         if (value.action === 'read') {
           const puzzle = value.puzzle || {}
           const clues = Array.isArray(value.clues) ? value.clues : []
@@ -4995,6 +5023,7 @@ export function apply(ctx, rawConfig) {
       if (!puzzleMode()) {
         return { ok: false, action: args.action || 'list', reason: '谜题表只在恐怖解谜模式下可用：先用 game_config 把 gameMode 切到 horror-puzzle' }
       }
+      await ensurePuzzleLoaded()
       const action = ['read', 'define'].includes(args.action) ? args.action : 'list'
       if (action === 'read') {
         const puzzle = puzzleState.puzzles.find((row) => row.puzzleId === String(args.puzzleId || ''))

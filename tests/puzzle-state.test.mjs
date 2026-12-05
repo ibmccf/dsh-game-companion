@@ -119,9 +119,10 @@ test('the digest shows open puzzles and loose clues, never hypotheses', () => {
     { clueId: 'c_001', value: '2413', location: '书房', layer: 'observation', linkedPuzzles: ['p_001'] },
     { clueId: 'c_002', value: '门牌 1-4', location: '走廊', layer: 'inference', linkedPuzzles: [] },
     { clueId: 'c_003', value: '猜测', location: '', layer: 'hypothesis', linkedPuzzles: [] },
+    { clueId: 'c_004', value: '瞎猜的线索', location: '书房', layer: 'hypothesis', linkedPuzzles: ['p_001'] },
   ]
   const puzzles = [{
-    puzzleId: 'p_001', location: '书房', description: '四位数密码锁', clues: ['c_001'], status: 'unsolved', hintLevel: 2,
+    puzzleId: 'p_001', location: '书房', description: '四位数密码锁', clues: ['c_001', 'c_004'], status: 'unsolved', hintLevel: 2,
   }]
   const digest = formatPuzzleDigest({ puzzles, clues })
   assert.match(digest, /未解：书房·四位数密码锁/)
@@ -130,6 +131,10 @@ test('the digest shows open puzzles and loose clues, never hypotheses', () => {
   assert.match(digest, /未归类线索/)
   assert.match(digest, /门牌 1-4/)
   assert.doesNotMatch(digest, /猜测/)
+  // A hypothesis linked to a puzzle is still not shown as a clue.
+  assert.doesNotMatch(digest, /瞎猜的线索/)
+  // ... and the clue count only counts what can be shown.
+  assert.match(digest, /线索 1 条/)
 })
 
 test('solved puzzles are left out and an empty state renders empty', () => {
