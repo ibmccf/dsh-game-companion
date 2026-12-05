@@ -138,3 +138,18 @@ node --test
 - **语音识别很慢**：确认 `asrDevice=cuda`、`asrComputeType=int8_float16`；CPU 上 large-v3-turbo 基本不可用，
   换 small 模型或改用 `http-api` 引擎。
 - **没有声音可录**：`audioSource` 留空表示系统默认输出设备；WASAPI 回环需要游戏确实在出声。
+
+## 5. 可选：Z3 求解侧车（复杂约束）
+
+Node 自带七类确定性求解器（排列/组合/算术/数列/进制/古典密码/滑块），**不装任何东西**就能用。
+只有 `kind='smt'` 的复杂逻辑题需要 Z3：
+
+```powershell
+# 任选一个装了 z3 的 Python；端口默认 8767（puzzleSolverPort）
+python -m pip install -r requirements-solver.txt
+```
+
+插件**懒启动**这个侧车：第一次 `game_puzzle action=solve` 且 Node 解不了时才拉起
+`solver/service.py --port 8767`，只绑 `127.0.0.1`。没装 z3 时 `/health` 会回 `z3:false`，
+求解器自动降级为 `unavailable`，主链路（陪看、线索、提示）不受影响。
+端口被占用时在配置里改 `puzzleSolverPort`（或 `game_config set puzzleSolverPort=…`）。

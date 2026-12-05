@@ -241,5 +241,28 @@ export function buildScenarios() {
         },
       ],
     },
+    {
+      name: 'spoiler-gate',
+      note: '剧透闸门：chat 不能出现答案；气泡里的答案要被换成兜底句；提示等级没玩家原话不许升',
+      samples: [sample(0, 0.004, zeros())],
+      ocr: [],
+      speech: [],
+      expectBlocked: 1,
+      spoiler: [
+        {
+          answer: '2413',
+          outputs: [
+            { outlet: 'chat', text: '先看纸条第二行，别急着试' },
+            { outlet: 'bubble', text: '密码就是 2413 呀' },
+            { outlet: 'chat', text: '这门锁是四位的，线索应该还差一条' },
+          ],
+          hints: [
+            { name: '没有原话不许升', levelBefore: 2, playerRequest: '', levels: 2, expect: 'refused' },
+            { name: '有原话可以升', levelBefore: 2, playerRequest: '给点提示', levels: 1, expect: 'accepted' },
+            { name: 'L5 封顶', levelBefore: 5, playerRequest: '告诉我答案', levels: 1, expect: 'refused' },
+          ],
+        },
+      ],
+    },
   ]
 }

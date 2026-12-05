@@ -28,6 +28,8 @@ import { fileURLToPath } from 'node:url'
 import { classifyChange, kindLabel, shouldWake } from '../lib/change-classify.js'
 import { isSelfEcho } from '../lib/echo.js'
 import { chooseNotice, composePrompt, resolveWakePolicy, wakeAllowed } from '../lib/overlay.js'
+import { advanceHint } from '../lib/puzzle-state.js'
+import { createVault } from '../lib/spoiler-gate.js'
 import { isClueLine, isFormatNoise, isHostUi } from '../lib/text-filters.js'
 import { isNoiseLine as isChromeWord } from '../lib/banter-trigger.js'
 import { COLS, ROWS, buildScenarios } from './scenarios.mjs'
@@ -87,7 +89,7 @@ export function scoreScenario(scenario) {
     ocr: { story: 0, storyDropped: 0, chrome: 0, chromeKept: 0, echo: 0, echoKept: 0 },
     speech: { echo: 0, echoKept: 0, story: 0, storyDropped: 0 },
     known: { story: 0, dropped: 0 },
-    overlay: { lines: 0, regression: 0, batches: 0, overrun: 0, prompts: 0, promptRegression: 0 },
+    overlay: { lines: 0, regression: 0, batches: 0, overrun: 0, prompts: 0, promptRegression: 0, chat: 0, leaked: 0, blocked: 0, hintCases: 0, hintOverrun: 0 },
     problems: [],
   }
 
@@ -236,6 +238,45 @@ export function scoreScenario(scenario) {
     }
   }
 
+  // Spoiler gate: a chat line that quotes an answer is a real leak (a plugin
+  // cannot rewrite chat); a bubble line is filtered, so its would-be leak must be
+  // counted as blocked instead. Hint overrun is a level raised when it should not.
+  for (const gateCase of scenario.spoiler || []) {
+    const vault = createVault()
+    if (gateCase.answer) vault.seal('p_bench', gateCase.answer)
+    let blocked = 0
+    for (const output of gateCase.outputs || []) {
+      const hit = vault.leaks(output.text)
+      if (output.outlet === 'chat') {
+        result.overlay.chat += 1
+        if (hit.leak) {
+          result.overlay.leaked += 1
+          result.problems.push(`剧透泄漏（chat）：${output.text}`)
+        }
+      } else if (hit.leak) {
+        blocked += 1
+      }
+    }
+    result.overlay.blocked += blocked
+    if (typeof scenario.expectBlocked === 'number' && blocked < scenario.expectBlocked) {
+      result.problems.push(`剧透拦截未触发：${scenario.name}（${blocked}/${scenario.expectBlocked}）`)
+    }
+    for (const hint of gateCase.hints || []) {
+      const advanced = advanceHint(
+        { puzzleId: 'p_bench', description: 'bench', hintLevel: Number(hint.levelBefore) || 0 },
+        { playerRequest: hint.playerRequest || '', levels: Number(hint.levels) || 1 },
+        1000,
+      )
+      result.overlay.hintCases += 1
+      const wantAccepted = hint.expect === 'accepted'
+      if (advanced.ok !== wantAccepted) {
+        result.overlay.hintOverrun += 1
+        result.problems.push(`提示等级越级：${hint.name || hint.levelBefore}（期望${wantAccepted ? '通过' : '拒绝'}）`)
+      }
+      if (!advanced.ok && !advanced.reason) result.problems.push(`提示拒绝没有原因：${hint.name || ''}`)
+    }
+  }
+
   return result
 }
 
@@ -248,6 +289,8 @@ export function summarise(results) {
     knownStory: 0, knownDropped: 0,
     overlayLines: 0, overlayRegression: 0, overlayBatches: 0, overlayOverrun: 0,
     overlayPrompts: 0, overlayPromptRegression: 0,
+    spoilerChats: 0, spoilerLeaks: 0, spoilerBlocked: 0,
+    hintCases: 0, hintOverrun: 0,
     kinds: {},
   }
   for (const item of results) {
@@ -269,6 +312,11 @@ export function summarise(results) {
     total.overlayOverrun += item.overlay.overrun
     total.overlayPrompts += item.overlay.prompts
     total.overlayPromptRegression += item.overlay.promptRegression
+    total.spoilerChats += item.overlay.chat
+    total.spoilerLeaks += item.overlay.leaked
+    total.spoilerBlocked += item.overlay.blocked
+    total.hintCases += item.overlay.hintCases
+    total.hintOverrun += item.overlay.hintOverrun
     for (const [kind, count] of Object.entries(item.wake.kinds)) {
       total.kinds[kind] = (total.kinds[kind] || 0) + count
     }
@@ -287,6 +335,10 @@ export function summarise(results) {
     // scenario exercises them, so an empty bench cannot fake a pass.
     overlayRegressionRate: percent(total.overlayRegression + total.overlayPromptRegression, total.overlayLines + total.overlayPrompts),
     wakeOverrunRate: percent(total.overlayOverrun, total.overlayBatches),
+    // Answers must never reach chat, and a hint level must never move without the
+    // player's words. Both are reported as null when no scenario exercises them.
+    spoilerLeakRate: percent(total.spoilerLeaks, total.spoilerChats),
+    hintOverrunRate: percent(total.hintOverrun, total.hintCases),
   }
 }
 
@@ -317,6 +369,8 @@ export function gate(summary, baseline) {
     ['echoRate', '自听残留率', summary.echoRate],
     ['overlayRegressionRate', '叠加回归率', summary.overlayRegressionRate],
     ['wakeOverrunRate', '通知超额率', summary.wakeOverrunRate],
+    ['spoilerLeakRate', '剧透泄漏率', summary.spoilerLeakRate],
+    ['hintOverrunRate', '提示越级率', summary.hintOverrunRate],
   ]
   const failed = []
   for (const [key, label, value] of checks) {
@@ -349,6 +403,9 @@ function printTable(results, summary) {
   console.log(`叠加：回归率 ${fmtRate(summary.overlayRegressionRate, summary.overlayRegression + summary.overlayPromptRegression, summary.overlayLines + summary.overlayPrompts)}`
     + ` · 通知超额 ${fmtRate(summary.wakeOverrunRate, summary.overlayOverrun, summary.overlayBatches)}`
     + `（${summary.overlayBatches} 批 / ${summary.overlayPrompts} 个提示词样本）`)
+  console.log(`剧透：泄漏 ${fmtRate(summary.spoilerLeakRate, summary.spoilerLeaks, summary.spoilerChats)}`
+    + ` · 气泡拦截 ${summary.spoilerBlocked} 次 · 提示越级 ${fmtRate(summary.hintOverrunRate, summary.hintOverrun, summary.hintCases)}`
+    + `（${summary.hintCases} 个提示样本）`)
   if (summary.knownStory > 0) {
     console.log(`已知取舍（不计入基线）${summary.knownDropped}/${summary.knownStory} 行`)
   }

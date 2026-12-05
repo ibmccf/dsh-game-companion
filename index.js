@@ -71,10 +71,15 @@ import {
 import { extractClues } from './lib/clue-extract.js'
 import { createEvidenceStore } from './lib/evidence.js'
 import { isScanDue, scanIntervalMs } from './lib/scan.js'
+import { solve as solvePuzzleSpec, statusLabel as solverStatusLabel, validateSpec as validateSolverSpec, verify as verifyPuzzleSpec } from './lib/solver/index.mjs'
+import { createZ3Client } from './lib/solver/z3-client.js'
+import { HINT_LEVELS, SPOILER_FALLBACK, createVault } from './lib/spoiler-gate.js'
 import {
   CLUE_KINDS,
+  advanceHint,
   formatPuzzleDigest,
   linkClueToPuzzle,
+  markSolved,
   upsertClue,
   upsertPuzzle,
 } from './lib/puzzle-state.js'
@@ -107,7 +112,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 34
+export const BUILD = 35
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -1423,6 +1428,12 @@ export function apply(ctx, rawConfig) {
       + '[肥鱼实况·解谜] 画面/字幕里出现了线索：' + values + '。'
       + '不要直接给答案；如果它和正在解的机关有关，用一句话点出可以往哪个方向想。'
       + '（如果值得说，把这句话以 ' + PUZZLE_MARKER + ' 开头；没什么值得说的就只回「无」，不要加 ' + PUZZLE_MARKER + '。）'
+    if (puzzleSpoilerGuard() && vault.size() > 0 && vault.leaks(textOut).leak) {
+      // Defensive: the notice is built from clues, not answers, so this only fires
+      // if a clue value happens to equal a sealed answer. Drop it rather than leak.
+      void appendDecision({ t: Date.now(), kind: 'spoiler-block', outlet: 'notice', puzzleId: vault.leaks(textOut).puzzleId })
+      return
+    }
     requestNotice({
       kind: 'puzzle-notice',
       text: textOut,
@@ -1435,6 +1446,38 @@ export function apply(ctx, rawConfig) {
           values,
           chars: textOut.length,
         })
+      },
+    })
+  }
+
+  /**
+   * Tell the model that a puzzle just became solvable.
+   *
+   * The notification says "unique solution, sealed" and never the answer: the
+   * model's job at this moment is to decide whether a hint is appropriate, not to
+   * read the answer out.
+   *
+   * @param {object} puzzle
+   */
+  function notifyPuzzleSolvable(puzzle) {
+    if (!puzzleMode() || !watcher.running || watcher.notifyAgent === null) return
+    const now = Date.now()
+    const gapMs = puzzleNoticeGapSec() * 1000
+    if (gapMs > 0 && now - watcher.puzzle.lastNoticeAt < gapMs) return
+    const textOut = '[谜题]\n' + (puzzleDigestCache || '')
+      + '\n\n[肥鱼实况·解谜] 谜题「' + puzzle.description + '」的约束现在有唯一解；答案已封存，不会出现在对话里。'
+      + '不要说出答案；如果玩家在卡着，用一句 🧩 点一下该看哪条线索。'
+      + '（如果值得说，把这句话以 ' + PUZZLE_MARKER + ' 开头；没什么值得说的就只回「无」，不要加 ' + PUZZLE_MARKER + '。）'
+    if (puzzleSpoilerGuard() && vault.size() > 0 && vault.leaks(textOut).leak) {
+      void appendDecision({ t: Date.now(), kind: 'spoiler-block', outlet: 'notice', puzzleId: puzzle.puzzleId })
+      return
+    }
+    requestNotice({
+      kind: 'puzzle-notice',
+      text: textOut,
+      onSent: () => {
+        watcher.puzzle.lastNoticeAt = Date.now()
+        void appendDecision({ t: Date.now(), kind: 'puzzle-solvable', puzzleId: puzzle.puzzleId, chars: textOut.length })
       },
     })
   }
@@ -1935,6 +1978,184 @@ export function apply(ctx, rawConfig) {
   /** Old flat directory from before the overlay split; read once for migration. */
   const legacyPuzzleDir = () => join(memoryDir(), 'puzzle')
 
+  // ---- answer vault + optional solver sidecar ---------------------------
+  /**
+   * Plaintext answers for this process only.
+   *
+   * The disk file keeps sha256 + masked + revealed metadata; a restart loses the
+   * plaintext on purpose (the plugin cannot reveal what it no longer holds), so
+   * L4/L5 after a restart asks the player to re-solve first.
+   */
+  let vault = createVault()
+  /** puzzleId → disk-safe vault metadata (never contains the answer). */
+  let puzzleVaultMeta = {}
+  /** Lazy Z3 sidecar: one attempt per session, never on the hot path. */
+  const solverSidecar = { child: null, ready: false, starting: null, error: '', port: 0 }
+  const solverScript = join(dirname(fileURLToPath(import.meta.url)), 'solver', 'service.py')
+
+  /** Where the answer metadata lives (same nested puzzle directory). */
+  const vaultFile = () => join(puzzleDir(), 'answer-vault.json')
+
+  /** Read the on-disk vault metadata, tolerating a missing file. */
+  async function readVaultMeta() {
+    try {
+      const parsed = JSON.parse(await readFile(vaultFile(), 'utf8'))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+    } catch {
+      // missing / hand-edited: fall through to empty
+    }
+    return {}
+  }
+
+  /** Persist the disk-safe metadata (never the plaintext). */
+  async function saveVaultMeta() {
+    try {
+      const dir = puzzleDir()
+      await mkdir(dir, { recursive: true })
+      await writeFile(vaultFile(), JSON.stringify(puzzleVaultMeta, null, 2), 'utf8')
+    } catch (error) {
+      watcher.error = error instanceof Error ? error.message : String(error)
+    }
+  }
+
+  /** Reset the in-memory vault for a fresh watch session. */
+  function resetVaultForSession() {
+    vault = createVault()
+    puzzleVaultMeta = {}
+  }
+
+  /** Merge a seal result into the metadata (keeping reveal history). */
+  function rememberVaultMeta(puzzleId, meta) {
+    if (!meta) return
+    const previous = puzzleVaultMeta[puzzleId] || {}
+    puzzleVaultMeta[puzzleId] = {
+      sha256: meta.sha256,
+      masked: meta.masked,
+      length: meta.length,
+      sealedAt: meta.sealedAt,
+      revealed: Array.isArray(previous.revealed) ? previous.revealed : [],
+    }
+  }
+
+  /**
+   * Python candidates for the solver sidecar, most likely first.
+   *
+   * z3 is optional, so a candidate that starts but reports `z3:false` is killed
+   * and the next one tried; only when every candidate fails does `ensureZ3()`
+   * report unavailable.
+   */
+  function solverPythonCandidates() {
+    const root = dirname(fileURLToPath(import.meta.url))
+    const venv = join(root, 'ocr', 'venv', 'Scripts', 'python.exe')
+    return [...new Set([
+      process.env.DSH_PYTHON || '',
+      venv,
+      'python',
+      'python3',
+    ].filter(Boolean))]
+  }
+
+  /** Poll the sidecar health endpoint until it answers or the timeout passes. */
+  async function waitSolverHealth(port, timeoutMs) {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(500) })
+        if (response.ok) return true
+      } catch {
+        // not up yet
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200))
+    }
+    return false
+  }
+
+  /**
+   * Start the Z3 sidecar on demand.
+   *
+   * @returns {Promise<boolean>} true when a sidecar with a working z3 answers
+   */
+  async function ensureZ3() {
+    if (solverSidecar.ready) return true
+    if (solverSidecar.starting !== null) return solverSidecar.starting
+    solverSidecar.starting = (async () => {
+      const port = puzzleSolverPort()
+      solverSidecar.port = port
+      const client = createZ3Client({ baseUrl: `http://127.0.0.1:${port}` })
+      for (const python of solverPythonCandidates()) {
+        let child = null
+        try {
+          child = spawn(python, [solverScript, '--port', String(port)], { stdio: 'ignore', windowsHide: true })
+        } catch {
+          continue
+        }
+        try {
+          const up = await waitSolverHealth(port, 4000)
+          if (up) {
+            const health = await client.health()
+            if (health.ok && health.z3) {
+              solverSidecar.child = child
+              solverSidecar.ready = true
+              solverSidecar.error = ''
+              return true
+            }
+          }
+        } finally {
+          if (solverSidecar.child !== child) {
+            try { child.kill() } catch { /* already gone */ }
+          }
+        }
+      }
+      solverSidecar.error = 'z3 未安装或侧车启动失败（pip install -r requirements-solver.txt）'
+      return false
+    })().finally(() => { solverSidecar.starting = null })
+    return solverSidecar.starting
+  }
+
+  /** Kill the solver sidecar on switch-off; it is lazy, so usually absent. */
+  function stopSolverSidecar() {
+    if (solverSidecar.child !== null) {
+      try { solverSidecar.child.kill() } catch { /* already gone */ }
+    }
+    solverSidecar.child = null
+    solverSidecar.ready = false
+  }
+
+  /**
+   * Run one spec: Node first, Z3 only when the spec needs it or Node gave up.
+   *
+   * @param {object} spec
+   * @returns {Promise<{status:string,count:number,reason:string,elapsedMs:number,candidates?:any[]}>}
+   */
+  async function runSolver(spec) {
+    const checked = validateSolverSpec(spec)
+    if (!checked.ok) return { status: 'invalid', count: 0, reason: checked.reason, elapsedMs: 0 }
+    const nodeResult = solvePuzzleSpec(spec, { timeoutMs: 2000 })
+    if (spec.kind !== 'smt' && nodeResult.status !== 'unavailable') return nodeResult
+    const ready = await ensureZ3()
+    if (!ready) {
+      return {
+        status: 'unavailable',
+        count: 0,
+        reason: spec.kind === 'smt' ? solverSidecar.error : (nodeResult.reason || solverSidecar.error),
+        elapsedMs: nodeResult.elapsedMs,
+      }
+    }
+    const z3 = createZ3Client({ baseUrl: `http://127.0.0.1:${solverSidecar.port}` })
+    const result = await z3.solve(spec)
+    // The sidecar's /solve intentionally omits candidates; ask for the single
+    // candidate when it claims uniqueness, so the plugin can seal it and keep the
+    // "unique" promise without the model ever seeing it.
+    if (result && result.status === 'unique') {
+      const listed = await z3.enumerate(spec, 1)
+      if (Array.isArray(listed.items) && listed.items.length === 1) {
+        return { ...result, candidates: listed.items }
+      }
+    }
+    return result
+  }
+
+
   /** Read one JSON array, tolerating a missing or hand-edited file. */
   async function readPuzzleFile(dir, name) {
     try {
@@ -1959,6 +2180,11 @@ export function apply(ctx, rawConfig) {
       puzzles = await readPuzzleFile(legacy, 'puzzles.json')
     }
     puzzleState = { clues, puzzles }
+    // Vault metadata follows the puzzle tables; the plaintext stays in memory only.
+    puzzleVaultMeta = await readVaultMeta()
+    for (const puzzle of puzzleState.puzzles) {
+      if (puzzle && puzzle.vault && puzzle.puzzleId) puzzleVaultMeta[puzzle.puzzleId] = puzzle.vault
+    }
     puzzleLoaded = true
     refreshPuzzleDigest()
     return puzzleState
@@ -1984,6 +2210,7 @@ export function apply(ctx, rawConfig) {
       await mkdir(dir, { recursive: true })
       await writeFile(join(dir, 'clues.json'), JSON.stringify(puzzleState.clues, null, 2), 'utf8')
       await writeFile(join(dir, 'puzzles.json'), JSON.stringify(puzzleState.puzzles, null, 2), 'utf8')
+      await saveVaultMeta()
       void appendDecision({
         t: Date.now(),
         kind: 'puzzle-save',
@@ -3340,6 +3567,20 @@ export function apply(ctx, rawConfig) {
       value = clampText(value, split.marker === 'puzzle' ? puzzleMaxChars() : wakeMaxChars())
     }
     if (value === '') return
+    // Last line of defence (F-04): a reply may quote an answer the player never
+    // asked for. Chat text cannot be rewritten from a plugin, so a leaking chat
+    // reply is logged; the bubble copy is always replaced by a neutral line.
+    if (puzzleMode() && puzzleSpoilerGuard() && vault.size() > 0) {
+      const chatLeak = vault.leaks(block.text)
+      if (chatLeak.leak) {
+        void appendDecision({ t: Date.now(), kind: 'spoiler-block', outlet: 'chat', puzzleId: chatLeak.puzzleId, chars: block.text.length })
+      }
+      const bubbleLeak = vault.leaks(value)
+      if (bubbleLeak.leak) {
+        void appendDecision({ t: Date.now(), kind: 'spoiler-block', outlet: 'bubble', puzzleId: bubbleLeak.puzzleId, chars: value.length })
+        value = clampText(SPOILER_FALLBACK, wakeMaxChars())
+      }
+    }
     // A scare also closes the bubble: a cheerful line over a jump scare reads as
     // if nobody was watching. Logged, because the model did answer.
     if (puzzleMode() && isScareMutedNow()) {
@@ -4610,7 +4851,9 @@ export function apply(ctx, rawConfig) {
     }
     // Puzzle mode adds a slow scan channel on top of the change-driven sampler:
     // a number painted on a wall is a clue even when nothing moves. The clue and
-    // puzzle tables are loaded first, so the scan can merge into them.
+    // puzzle tables are loaded first, so the scan can merge into them; the answer
+    // vault starts empty because its plaintext only ever lives in this process.
+    resetVaultForSession()
     await loadPuzzleState()
     armPuzzleScan(1000)
     return watchState()
@@ -4620,6 +4863,7 @@ export function apply(ctx, rawConfig) {
   async function stopWatching() {
     stopPuzzleScan()
     stopNoticeQueue()
+    stopSolverSidecar()
     stopNativeWatch()
     stopWatcher()
     await stopAudioCapture().catch(() => {})
@@ -5370,18 +5614,25 @@ export function apply(ctx, rawConfig) {
     description:
       'The puzzle list for the game in progress. action=define creates or updates one puzzle (location + description + clueIds); '
       + 'action=read shows a puzzle with its clues; action=list shows all open puzzles and the digest. '
-      + 'This tool does not solve anything yet: define what the player is facing so clues have somewhere to belong. '
+      + 'action=solve runs the deterministic solver on a constraints object (spec §8.1) and returns only status/count — never the answer; '
+      + 'the candidate is sealed into the answer vault. action=verify checks a guess the player typed. '
+      + 'action=advance_hint raises the hint level, but ONLY with playerRequest containing the player\'s own words; L0–L2 reveal nothing, '
+      + 'L3 a method, L4 a masked answer, L5 the full answer. action=solve_done marks a puzzle solved by the player. '
       + 'Only available in horror-puzzle mode.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['list', 'read', 'define'], description: 'list puzzles, read one, or define/update one.' },
-        puzzleId: { type: 'string', description: 'action=read: the puzzle id, e.g. p_001.' },
+        action: { type: 'string', enum: ['list', 'read', 'define', 'solve', 'verify', 'advance_hint', 'solve_done'], description: 'list puzzles, read one, define one, solve constraints, verify a candidate, advance the hint level, or mark solved.' },
+        puzzleId: { type: 'string', description: 'Puzzle id, e.g. p_001 (required for every action except list).' },
         description: { type: 'string', description: 'action=define: what the puzzle is, e.g. "四位数密码锁".' },
         location: { type: 'string', description: 'action=define: where it is, e.g. 书房.' },
         clues: { type: 'array', items: { type: 'string' }, description: 'action=define: clue ids that belong to this puzzle.' },
         hintLevel: { type: 'integer', description: 'action=define: starting hint level 0–5 (defaults to puzzleHintDefault).' },
+        constraints: { type: 'object', additionalProperties: true, description: 'action=solve: the §8.1 DSL object ({kind, domain, constraints}); see the puzzle-mode appendix for the supported kinds.' },
+        candidate: { type: 'string', description: 'action=verify: the answer the player typed (digits or text).' },
+        playerRequest: { type: 'string', description: 'action=advance_hint: the player\'s own words asking for a hint. Required — the model cannot raise a level by itself.' },
+        levels: { type: 'integer', description: 'action=advance_hint: how many levels to raise (default 1).' },
       },
       required: ['action'],
     },
@@ -5398,6 +5649,13 @@ export function apply(ctx, rawConfig) {
           puzzles: { type: 'array', items: { type: 'object', additionalProperties: true } },
           clues: { type: 'array', items: { type: 'object', additionalProperties: true } },
           digest: { type: 'string' },
+          puzzleId: { type: 'string' },
+          status: { type: 'string' },
+          hintLevel: { type: 'integer' },
+          solver: { type: 'object', additionalProperties: true },
+          hint: { type: 'object', additionalProperties: true },
+          match: { type: 'boolean' },
+          playerRequest: { type: 'string' },
         },
         required: ['ok'],
       },
@@ -5412,6 +5670,32 @@ export function apply(ctx, rawConfig) {
             text: `${value.created ? '已登记' : '已更新'} ${puzzle.puzzleId || ''} ${puzzle.location ? puzzle.location + '·' : ''}${puzzle.description || ''}`
               + `（提示 L${puzzle.hintLevel ?? 0}）。${linkNote}` + (value.digest ? '\n' + value.digest : ''),
           }]
+        }
+        if (value.action === 'solve') {
+          const solver = value.solver || {}
+          const label = solverStatusLabel(String(solver.status || ''))
+          const extra = solver.status === 'unique'
+            ? '候选已封存（不会出现在对话里）。玩家要提示时按等级揭示。'
+            : solver.status === 'multiple'
+              ? '线索不足：先补线索，不要放宽约束去凑答案。'
+              : solver.status === 'none'
+                ? '约束自相矛盾：线索可能读错，先用 game_evidence 回看那一帧。'
+                : (solver.reason || '')
+          return [{
+            type: 'text',
+            text: `求解 ${value.puzzleId}：${label}（${solver.count ?? 0}）${solver.elapsedMs ? ' · ' + solver.elapsedMs + 'ms' : ''}\n${extra}`,
+          }]
+        }
+        if (value.action === 'verify') {
+          return [{ type: 'text', text: value.match ? `匹配：${value.puzzleId} 的答案对上了，已标记为已解。` : `不匹配：${value.puzzleId} 的候选与约束不符。` }]
+        }
+        if (value.action === 'advance_hint') {
+          const hint = value.hint || null
+          const text = hint && hint.text ? '\n提示文本（由插件生成，不要自行改写答案）：' + hint.text : '\n这一级只给方向，不揭示答案。'
+          return [{ type: 'text', text: `提示等级已到 L${value.hintLevel ?? '?'}（玩家要求：${(value.playerRequest || '').slice(0, 60)}）。${text}` }]
+        }
+        if (value.action === 'solve_done') {
+          return [{ type: 'text', text: `已把 ${value.puzzleId} 标记为已解。` }]
         }
         if (value.action === 'read') {
           const puzzle = value.puzzle || {}
@@ -5434,10 +5718,16 @@ export function apply(ctx, rawConfig) {
         return { ok: false, action: args.action || 'list', reason: '谜题表只在恐怖解谜模式下可用：先用 game_config 把 gameMode 切到 horror-puzzle' }
       }
       await ensurePuzzleLoaded()
-      const action = ['read', 'define'].includes(args.action) ? args.action : 'list'
+      const ALLOWED = ['list', 'read', 'define', 'solve', 'verify', 'advance_hint', 'solve_done']
+      const action = ALLOWED.includes(args.action) ? args.action : 'list'
+      if (action === 'list') {
+        return { ok: true, action, puzzles: puzzleState.puzzles, digest: puzzleDigestCache }
+      }
+      const puzzle = puzzleState.puzzles.find((row) => row.puzzleId === String(args.puzzleId || ''))
+      if (!puzzle && action !== 'define') {
+        return { ok: false, action, reason: '没有这个谜题：' + (args.puzzleId || '(空)') + '；先用 action=define 建一个。' }
+      }
       if (action === 'read') {
-        const puzzle = puzzleState.puzzles.find((row) => row.puzzleId === String(args.puzzleId || ''))
-        if (!puzzle) return { ok: false, action, reason: '没有这个谜题：' + (args.puzzleId || '(空)') }
         const byId = new Map(puzzleState.clues.map((clue) => [clue.clueId, clue]))
         return {
           ok: true,
@@ -5447,21 +5737,149 @@ export function apply(ctx, rawConfig) {
           digest: puzzleDigestCache,
         }
       }
-      if (action === 'list') {
-        return { ok: true, action, puzzles: puzzleState.puzzles, digest: puzzleDigestCache }
+
+      const replacePuzzle = (next) => {
+        puzzleState.puzzles = puzzleState.puzzles.map((row) => (row.puzzleId === next.puzzleId ? next : row))
       }
-      const budget = spendPuzzleWrite()
-      if (!budget.ok) return { ok: false, action: 'define', reason: budget.reason }
-      const result = upsertPuzzle(puzzleState.puzzles, {
-        description: args.description,
-        location: args.location,
-        clues: args.clues,
-        hintLevel: Number.isFinite(Number(args.hintLevel)) ? Number(args.hintLevel) : puzzleHintDefault(),
-      })
-      if (result.puzzle === null) return { ok: false, action: 'define', reason: 'description 不能为空：一句话说清这是什么机关。' }
-      puzzleState.puzzles = result.puzzles
-      await savePuzzleState('puzzle-defined')
-      return { ok: true, action: 'define', created: result.created, puzzle: result.puzzle, digest: puzzleDigestCache }
+
+      if (action === 'define') {
+        const budget = spendPuzzleWrite()
+        if (!budget.ok) return { ok: false, action, reason: budget.reason }
+        const result = upsertPuzzle(puzzleState.puzzles, {
+          description: args.description,
+          location: args.location,
+          clues: args.clues,
+          hintLevel: Number.isFinite(Number(args.hintLevel)) ? Number(args.hintLevel) : puzzleHintDefault(),
+        })
+        if (result.puzzle === null) return { ok: false, action, reason: 'description 不能为空：一句话说清这是什么机关。' }
+        puzzleState.puzzles = result.puzzles
+        await savePuzzleState('puzzle-defined')
+        return { ok: true, action, created: result.created, puzzle: result.puzzle, digest: puzzleDigestCache }
+      }
+
+      if (action === 'solve') {
+        const budget = spendPuzzleWrite()
+        if (!budget.ok) return { ok: false, action, reason: budget.reason }
+        if (!args.constraints || typeof args.constraints !== 'object') {
+          return { ok: false, action, reason: 'solve 需要 constraints 对象（§8.1 DSL：kind/domain/constraints）。' }
+        }
+        const result = await runSolver(args.constraints)
+        const publicSolver = {
+          status: result.status,
+          count: Number(result.count) || 0,
+          reason: String(result.reason || ''),
+          elapsedMs: Number(result.elapsedMs) || 0,
+        }
+        let sealed = null
+        if (result.status === 'unique' && Array.isArray(result.candidates) && result.candidates.length === 1) {
+          sealed = vault.seal(puzzle.puzzleId, result.candidates[0], Date.now())
+          rememberVaultMeta(puzzle.puzzleId, sealed)
+        }
+        const next = {
+          ...puzzle,
+          constraints: args.constraints,
+          solverResult: publicSolver,
+          vault: sealed || puzzle.vault || null,
+          status: result.status === 'unique' ? 'candidate' : puzzle.status,
+        }
+        replacePuzzle(next)
+        await savePuzzleState('puzzle-solved-constraints')
+        if (result.status === 'unique') notifyPuzzleSolvable(next)
+        return {
+          ok: true,
+          action,
+          puzzleId: next.puzzleId,
+          status: next.status,
+          hintLevel: next.hintLevel,
+          solver: publicSolver,
+          reason: result.status === 'none'
+            ? '无解：线索可能读错，请回看证据帧'
+            : result.status === 'multiple' ? '线索不足，存在多个候选' : '',
+        }
+      }
+
+      if (action === 'verify') {
+        const candidate = String(args.candidate === undefined || args.candidate === null ? '' : args.candidate).trim()
+        if (candidate === '') return { ok: false, action, reason: 'verify 需要 candidate：玩家试的答案。' }
+        const normalize = (value) => String(value).replace(/\s+/g, '').toUpperCase()
+        let match = false
+        let why = ''
+        const plain = vault.plaintext(puzzle.puzzleId)
+        if (plain !== null) {
+          match = normalize(plain) === normalize(candidate)
+          if (!match) why = '与已封存的解不一致'
+        } else if (puzzle.constraints && typeof puzzle.constraints === 'object') {
+          const verdict = verifyPuzzleSpec(puzzle.constraints, candidate)
+          match = verdict.match === true
+          why = verdict.reason || ''
+        } else {
+          return { ok: false, action, reason: '这个谜题还没有可验证的约束：先 solve 一次。' }
+        }
+        if (match) {
+          replacePuzzle(markSolved(puzzle, Date.now()))
+          await savePuzzleState('puzzle-verified')
+          void appendDecision({ t: Date.now(), kind: 'puzzle-solved', puzzleId: puzzle.puzzleId })
+        }
+        return { ok: true, action, puzzleId: puzzle.puzzleId, match, status: match ? 'solved' : puzzle.status, reason: why }
+      }
+
+      if (action === 'advance_hint') {
+        const request = String(args.playerRequest || '').trim()
+        if (request === '') {
+          return { ok: false, action, reason: '需要玩家明确要求才能提高提示等级：把玩家原话传进 playerRequest。' }
+        }
+        const budget = spendPuzzleWrite()
+        if (!budget.ok) return { ok: false, action, reason: budget.reason }
+        const advanced = advanceHint(puzzle, {
+          playerRequest: request,
+          levels: Number.isFinite(Number(args.levels)) ? Number(args.levels) : 1,
+        }, Date.now())
+        if (!advanced.ok) return { ok: false, action, reason: advanced.reason }
+        const level = advanced.puzzle.hintLevel
+        const peek = vault.peek(puzzle.puzzleId, level)
+        if (level >= 4 && peek.missing) {
+          return {
+            ok: false,
+            action,
+            reason: '答案明文不在内存（插件重启会丢失明文，或这个谜题还没 solve）：先 action=solve 重新封存，再提高提示等级。',
+            hintLevel: puzzle.hintLevel,
+          }
+        }
+        if (peek.reveals !== null && peek.reveals !== undefined) {
+          vault.recordReveal(puzzle.puzzleId, { level, playerRequest: request, at: Date.now() })
+          const meta = puzzleVaultMeta[puzzle.puzzleId]
+          if (meta) {
+            meta.revealed = [...(Array.isArray(meta.revealed) ? meta.revealed : []), { level, at: Date.now(), playerRequest: request.slice(0, 160) }]
+          }
+        }
+        replacePuzzle(advanced.puzzle)
+        await savePuzzleState('puzzle-hint')
+        void appendDecision({
+          t: Date.now(),
+          kind: 'hint',
+          puzzleId: puzzle.puzzleId,
+          from: puzzle.hintLevel,
+          hintLevel: level,
+          playerRequest: request.slice(0, 120),
+        })
+        return {
+          ok: true,
+          action,
+          puzzleId: puzzle.puzzleId,
+          hintLevel: level,
+          playerRequest: request,
+          status: advanced.puzzle.status,
+          hint: peek.reveals === null || peek.reveals === undefined
+            ? { level }
+            : { level: peek.level, kind: peek.reveals, text: peek.text },
+        }
+      }
+
+      // solve_done: the player says the puzzle is finished; no answer needed.
+      replacePuzzle(markSolved(puzzle, Date.now()))
+      await savePuzzleState('puzzle-solved-done')
+      void appendDecision({ t: Date.now(), kind: 'puzzle-solved', puzzleId: puzzle.puzzleId, reason: 'solve_done' })
+      return { ok: true, action: 'solve_done', puzzleId: puzzle.puzzleId, status: 'solved', hintLevel: puzzle.hintLevel }
     },
   })
 

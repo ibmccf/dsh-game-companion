@@ -679,3 +679,22 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
   - 测试：重写 `mode`/`mode-isolation`，新增 `overlay`、`marker`、`overlay-safety`；
     合计 244 条用例全绿；bench 新增 `dual-notice`、`prompt-growth` 场景与
     `overlayRegressionRate`、`wakeOverrunRate`（均 0）。
+- **build 35**（M3 求解器 + M4 剧透闸门，v0.10.0）：
+  - **确定性求解器**（`lib/solver/index.mjs`，纯函数）：`permutation` / `combination` / `arithmetic` /
+    `sequence` / `base` / `classicalCipher`（凯撒/仿射/摩斯/栅栏）/ `sliding`（分层 BFS，状态上限
+    200k）；DSL 校验先于求解，不合法回 `invalid` 而不猜；`none` 的文案固定为「线索可能读错，请回看
+    证据帧」，`multiple` 只回候选数量、不列候选。
+  - **Z3 可选侧车**（`solver/service.py` + `lib/solver/z3-client.js`）：只绑 127.0.0.1，懒启动
+    （首次 `kind='smt'` 或 Node 解不了时），`/health` 报告 `z3:false` 时全链路降级为
+    `unavailable`，主链路不受影响；`requirements-solver.txt` 与 `docs/INSTALL.md` §5。
+  - **答案保险箱**（`lib/spoiler-gate.js`）：`seal/peek/mask/leaks/revealLog`；明文只在进程内存，
+    `answer-vault.json` 只存 `sha256 + masked + length + revealed`；重启后明文丢失，L4/L5 需重新 solve。
+    提示阶梯：L0–L2 不回值、L3 方法、L4 掩码、L5 全解。
+  - **`game_puzzle` 扩展**：`solve`（只回 status/count/reason/elapsedMs，唯一解封存 vault 并通知
+    「可解」）、`verify`（猜答案，命中即标记已解）、`advance_hint`（必须带 `playerRequest`，记录
+    `hintHistory` 与 `appendDecision kind:'hint'`）、`solve_done`；`define/read/list` 不变。
+  - **出口拦截**（F-04）：宠物气泡出现答案 → 换兜底句并写 `spoiler-block`；chat 文本插件无法改写，
+    只能检测并记日志（记在 `docs/DETAIL.md` 已知限制）；`puzzleSpoilerGuard` 关闭时整段不启用。
+  - **bench**：新增 `spoiler-gate` 场景与 `spoilerLeakRate`、`hintOverrunRate`（均 0）；
+    合计 9 个场景、9 项指标。
+  - 测试：新增 `solver`（11 条）、`spoiler-gate`（10 条）、`z3-client`（3 条）；合计 268 条用例全绿。

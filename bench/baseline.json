@@ -1,10 +1,12 @@
 {
-  "_note": "bench/run.mjs 的回退闸门：任何一项超过这里就退出非 0。数字是人工语料上的当前水平，不是质量目标；加进真实录屏后按新基线重记。overlayRegressionRate / wakeOverrunRate 必须为 0。",
+  "_note": "bench/run.mjs 的回退闸门：任何一项超过这里就退出非 0。数字是人工语料上的当前水平，不是质量目标；加进真实录屏后按新基线重记。overlayRegressionRate / wakeOverrunRate / spoilerLeakRate / hintOverrunRate 必须为 0。",
   "wakeMissRate": 0,
   "wakeFalseRate": 0,
   "ocrMissRate": 0,
   "ocrPollutionRate": 0.23,
   "echoRate": 0,
   "overlayRegressionRate": 0,
-  "wakeOverrunRate": 0
+  "wakeOverrunRate": 0,
+  "spoilerLeakRate": 0,
+  "hintOverrunRate": 0
 }
