@@ -9,8 +9,10 @@ is a configuration change, not a code change:
   engine "http-api"        -> any OpenAI-compatible /v1/audio/transcriptions endpoint
 
 Every backend implements `transcribe(pcm_float32_16k) -> {"text", "language", "ms"}`.
-The VAD segmenter below is backend-independent: it cuts the stream into utterances
-by energy so each backend only sees speech.
+The speech gate below is backend-independent: `SileroGate` decides what counts as
+speech (an ONNX model, ~2 MB), and `Segmenter` is the energy fallback for a
+profile without that model. It cuts the stream into utterances so each backend
+only sees speech.
 
 Step 2 only needs speech-to-text; emotion/event tags stay in the acoustic layer.
 """
@@ -37,6 +39,56 @@ def pcm_to_wav_bytes(pcm, sample_rate=SAMPLE_RATE):
         handle.setframerate(sample_rate)
         handle.writeframes(int16.tobytes())
     return buffer.getvalue()
+
+
+class SileroGate:
+    """
+    Segmentation from Silero VAD instead of loudness.
+
+    The energy segmenter cannot tell speech from music, and everything it lets
+    through is transcribed: on this machine two seconds of white noise came back
+    as a subtitle credit. Silero answers "is this a human voice" per 32 ms frame,
+    so the transcriber only sees what it should.
+
+    Same contract as `Segmenter`: `feed(pcm) -> [utterance, ...]`.
+    """
+
+    name = "silero"
+
+    def __init__(self, model_path, threshold=0.5, min_silence_ms=250,
+                 min_speech_ms=200, max_speech_ms=12000, buffer_seconds=40):
+        import sherpa_onnx  # noqa: PLC0415 - optional dependency
+
+        config = sherpa_onnx.VadModelConfig()
+        config.silero_vad.model = str(model_path)
+        config.silero_vad.threshold = float(threshold)
+        config.silero_vad.min_silence_duration = max(0.05, min_silence_ms / 1000.0)
+        config.silero_vad.min_speech_duration = max(0.05, min_speech_ms / 1000.0)
+        config.silero_vad.max_speech_duration = max(1.0, max_speech_ms / 1000.0)
+        config.silero_vad.window_size = 512
+        config.sample_rate = SAMPLE_RATE
+        config.num_threads = 1
+        config.provider = "cpu"
+        if not config.validate():
+            raise ValueError("silero vad config is not valid")
+        self.vad = sherpa_onnx.VoiceActivityDetector(config, buffer_size_in_seconds=int(buffer_seconds or 40))
+        self.threshold = float(threshold)
+
+    def reset(self):
+        self.vad.reset()
+
+    def feed(self, pcm):
+        """Feed 16 kHz mono float32; return completed utterances as arrays."""
+        self.vad.accept_waveform(np.asarray(pcm, dtype=np.float32))
+        done = []
+        while not self.vad.empty():
+            done.append(np.asarray(self.vad.front.samples, dtype=np.float32))
+            self.vad.pop()
+        return done
+
+    def speech_detected(self):
+        """True while the model currently hears a voice (for status/UX)."""
+        return bool(self.vad.is_speech_detected())
 
 
 class Segmenter:
@@ -124,11 +176,14 @@ class FasterWhisperBackend:
         if self.initial_prompt:
             kwargs["initial_prompt"] = self.initial_prompt
         if self.hotwords:
-            kwargs["hotwords"] = self.hotwords
+            # faster-whisper >= 1.1 types `hotwords` as one string and calls
+            # .strip() on whatever it gets; handing it the list raises
+            # "'list' object has no attribute 'strip'" on every utterance.
+            kwargs["hotwords"] = " ".join(self.hotwords)
         try:
             segments, info = self.model.transcribe(pcm, **kwargs)
         except TypeError:
-            # Older faster-whisper builds do not accept `hotwords`.
+            # Older faster-whisper builds do not accept `hotwords` at all.
             kwargs.pop("hotwords", None)
             segments, info = self.model.transcribe(pcm, **kwargs)
         text = "".join(segment.text for segment in segments).strip()
@@ -196,6 +251,42 @@ def parse_hotwords(value):
     else:
         return []
     return [item.strip() for item in raw if str(item).strip()][:20]
+
+
+def create_segmenter(config):
+    """
+    Pick the speech gate.
+
+    Silero when its ONNX file is present (`vadEngine: auto`): it is the only thing
+    here that can tell a voice from a loud soundtrack, and everything the gate
+    lets through gets transcribed — including the nonsense Whisper invents from
+    music. Falls back to the energy segmenter, and says why, when the model or the
+    wheel is missing, so a profile without the extra 2 MB still records something.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    engine = str(config.get("vadEngine") or "auto").lower()
+    model = str(config.get("vadModel") or "").strip()
+    if model == "":
+        model = os.path.join(root, "asr", "models", "silero_vad_v4.onnx")
+    energy = Segmenter(
+        threshold_db=float(config.get("vadThreshold") or -42.0),
+        hangover_ms=int(config.get("vadHangoverMs") or 450),
+    )
+    if engine == "energy":
+        return energy, ""
+    if not os.path.exists(model):
+        return energy, "silero model not found, using energy VAD"
+    try:
+        gate = SileroGate(
+            model,
+            threshold=float(config.get("vadSpeechThreshold") or 0.5),
+            min_silence_ms=int(config.get("vadMinSilenceMs") or 250),
+            min_speech_ms=int(config.get("vadMinSpeechMs") or 200),
+            max_speech_ms=int(config.get("vadMaxSpeechMs") or 12000),
+        )
+        return gate, ""
+    except Exception as exc:  # noqa: BLE001 - degrade to energy, keep the reason
+        return energy, f"silero VAD unavailable ({exc}), using energy VAD"
 
 
 def create_backend(config):

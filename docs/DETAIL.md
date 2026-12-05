@@ -19,9 +19,9 @@
 
 | 工具 | 作用 |
 |---|---|
-| `game_look` | 立刻截一帧存 PNG，返回路径给 `read_image`。默认 **640 宽**（省一半图像 token），`hd:true` 用配置宽度；`frames:2–9` 返回最近几帧拼图；返回值顺带最近 10 秒的文字与语音。 |
+| `game_look` | 立刻截一帧存 PNG，返回路径给 `read_image`。默认 **640 宽**（省一半图像 token），`hd:true` 用配置宽度；`frames:2–9` 返回最近几帧**带编号的拼图**，并逐格列 `cell NN | 时刻 | 变化 | 类型`；`cell:"03"` 把那一格按台词区放大重发（`full:true` 整帧），读的是已存帧，不重新截屏。返回值顺带最近 10 秒的文字与语音。 |
 | `game_watch` | **只有 `status`**。查看采样状态；启停由左侧栏开关决定，工具没有启停入口。 |
-| `game_events` | 读时间线（画面变化 / 屏幕文字 / 语音），带时刻和共享 id；`lastSec` 问「刚才」，`sinceId` 续读，`wait` 长轮询默认 0。 |
+| `game_events` | 读时间线（画面变化 / 屏幕文字 / 语音），带时刻和共享 id；`lastSec` 问「刚才」，`sinceId` 续读，`wait` 长轮询默认 0；`outline:true` 换成 0 视觉 token 的文本地图。 |
 | `game_config` | `status` 自检 Host 是否暴露配置命名空间并读当前值；`set` 写配置，作为配置页不可用时的兜底。 |
 
 ## 采样与变化检测
@@ -29,17 +29,35 @@
 - 常驻 PowerShell agent（`lib/capture-agent.ps1`）在进程内做 GDI `BitBlt` + `GetDIBits`，
   入口声明 per-monitor DPI 感知，所以 150% 缩放下坐标和像素是同一把尺子。
 - 默认 8fps 采样；每帧压成 **24×14 网格**（每格是区域平均色），只比较网格。
-- 变化比例超过 `changeThreshold`（默认 0.03）**且**距上次存帧超过 `minGapMs`（默认 3000ms）才落盘，
+- 变化比例超过 `changeThreshold`（默认 0.03）**且**距上次事件超过 `minGapMs`（默认 3000ms）才处理，
   所以静止的菜单页零成本。
+- 光有比例不够：agent 每帧顺带回报**逐行变化数**和「与两帧前的差异」，`lib/change-classify.js` 据此分四类
+  （纯函数，`tests/change-classify.test.mjs` 钉住边界）：
+  - `overlay`：变化基本落在台词区 → 字幕/提示/UI。**只记事件，不存帧、不唤醒**——文字本来就由 OCR 读；
+  - `cut`：整屏替换，或在整屏高度上铺开 → 换镜，累加 `cuts`（`game_watch status` 可见）；
+  - `partial`：场景内的运动（走路、开门、物品）。只有变化 ≥10% 才**唤醒**，更小的只进事件流；
+  - `flash`：下一帧又回到两帧前的画面 → 白闪/菜单闪一下。撤销上一帧的事件标注和帧记录，
+    拼图里不会混进白屏。
+  这就是「字幕出现」不再被当成「画面变了」的原因：事件照记，唤醒只留给换镜和真正的场景事件。
 - agent 起不来时回退到一次性 PowerShell 截图（慢 0.6–1.5 秒，但能跑）。
 
 ## 画面帧
 
 - 磁盘：`%TEMP%\dsh-game-companion\frames`（可用 `outDir` 改），保留 `keepFrames` 张（默认 **60**），
   每次存帧后按修改时间淘汰最旧的。
-- 内存：最近 60 条 `{path, at, ratio}`，拼图和提醒从这儿取。
+- 内存：最近 60 条 `{path, at, ratio, change}`，拼图和提醒从这儿取。
 - `game_look frames:6` → 取最近 6 张，交给 OCR 服务的 `/sheet` 拼成 2×3 / 3×2 网格 PNG，
   文件名 `frame-sheet-*.png`，因此会被同一个淘汰逻辑收走，不会堆积。
+  - 每格烧上 `NN HH:MM:SS` 角标，和返回的 `cell NN | 时刻 | 变化 | 类型` 清单一一对应，
+    模型因此可以说「第三格」而不是「画面里有一张图」。
+  - 长边压到 **1500px**（每格约 500px），因为宿主还会把大图再缩一次；那一次缩小正是以前角标糊掉的原因。
+    缩小时用 `INTER_AREA`，放大用 `INTER_CUBIC`——中文小字在最近邻缩放下会碎成色块。
+  - `game_look cell:"03"` 走 `/zoom`：从**已存帧**裁出台词区（`ocrBandRect` 或上下比例）并放大到 1400px 长边，
+    所以隔几秒再问「那一格」仍然拿到那一刻，而不是玩家已经翻页的画面。
+  - **清晰度是算出来的，不是猜的**（`lib/legibility.js`）：用 PNG 头里的帧尺寸 + 列数 + 台词区比例，
+    算出这一格里的台词大约多少像素高。低于 11px 就认为读不清，工具结果直接写
+    「⚠ 每格台词只剩约 9px 高，多半读不清：要文字就用 cell 放大那一格」，清单里每格也多一个 `| zoom` 标记。
+    放大回来同样量一次：裁出来的图不够高就直说，避免「放大了但其实还是糊的」。
 
 ## 文字（OCR）
 
@@ -69,7 +87,7 @@
 
 | kind | 来源 | 内容 |
 |---|---|---|
-| `motion` | 采样器 | 变化比例 |
+| `motion` | 采样器 | 变化比例 + `change`（`cut` / `partial` / `overlay` / `flash`）+ `cuts` 累计 |
 | `ocr` | OCR 管线 | 一行文字 + 命中次数 |
 | `speech` | ASR | 一条转写 |
 
@@ -80,17 +98,50 @@
 - 外部入口：`GET /dsh-game-companion/events?sinceId=&lastSec=&wait=`（仅回环）。
   读时间线不要求开关是开的，关掉之后仍可回看。
 
+## 文本地图（0 视觉 token）
+
+`game_events outline:true` 不读画面、不花钱，把最近 N 秒（默认 600）折成等长窗口，一行一个：
+
+```text
+12:00:10~12:00:25 ▂▁▁▃▅█▁▁ cuts=2 字=18 话=4 换场+对话 ← 推荐（约 105s 前）
+12:00:25~12:00:40 ▁▁▁▁▁▁▁▁ cuts=0 字=0 话=0 安静
+```
+
+- 八格条是窗口内八个等分格的活跃度：一个字符 = 一段，所以看得出「戏在哪半段」。
+- 分数：换镜 ×2.5 > 对话（最多 5）> 字幕字数（最多 1.5）> 场景内运动（最多 1）。
+  一次换镜必须压过一墙字幕，否则地图会把模型送到最吵的那段而不是最要紧的那段。
+- `← 推荐` 取分数最高的 3 个窗口，并给「约 N 秒前」——`lastSec` 是从现在算的，
+  地图只有钟点，这个换算省掉模型自己数时间。
+- 空会话（还没采到东西）返回空数组并标 `quiet`，不编造窗口。
+
+代码在 `lib/outline.js`（纯函数，`tests/outline.test.mjs` 钉住窗口划分和推荐顺序）。
+
 ## 音频与语音
 
 - 音频通道：WASAPI 环路（系统输出）或麦克风，只产出粗粒度标签——响度、低频占比、BPM、沉默。
   用来判断「紧张 / 平静 / 安静 / 在铺垫」，不做语音识别。
+- **静音判定**（`asrVad`）：默认 `auto` → 装了 `silero_vad_v4.onnx` 就用 Silero，否则退回能量阈值。
+  差别不是精度而是**对错**：能量阈值把 BGM 和轰鸣当成语音送进 Whisper，Whisper 会凭空写台词
+  （本机实测：2 秒白噪声换回一句带英文字幕水印的假字幕）。退回能量阈值时 `game_speech status` 会写明原因。
 - 语音转写：`faster-whisper` 本地（默认 large-v3-turbo）或任意 OpenAI 兼容 `/audio/transcriptions`。
-  按静音切句，模型加载在第一个请求时发生。
-- 字幕融合：同一时间窗里 OCR 和 ASR 描述同一句时，用 OCR 的精确文字，ASR 原文留作对照。
+  按静音切句，模型加载在第一个请求时发生。本机实测 CUDA/int8_float16 约 0.6 倍实时，CPU 约 9 倍慢于实时。
+- **编造过滤**（`asrArtifactFilter`）：转写结果先过一遍三条判据——已知水印句式、同一片段重复循环、
+  超过 10 字/秒的不可能语速。命中就丢弃并计数，**不写进时间线、不进记忆**。
+- **听觉标签**（`asrTags`，SenseVoice int8 ONNX，CPU 约 0.3 s/句）：
+  - `emotion`：happy / sad / angry / fear / surprise / neutral / unknown
+  - `event`：speech / laughter / cry / applause / bgm / speech_noise
+  - `style`：喊 / 低声 / 轻声 / 发抖 / 平静 —— **相对**上一段语音的中位音量判断，
+    不是绝对分贝；会话第一句没有基线，只敢说「低声」，不敢说「喊」
+  - 少于 1 秒的片段一律 `unknown`：200ms 的「啊」判断不了害怕还是惊讶
+- **声音事件**（`asrSounds`，CED mini AudioSet，CPU 约 0.02 s/1.5 秒窗）：
+  敲门、脚步、警报、玻璃碎、心跳、雷声、动物叫……只报「值得进时间线」的类别（一张关键词表），
+  同一个声音 8 秒内只报一次。事件在时间线里是独立的 `sound` 类，唤醒提示里出现为「响声：Knock」。
+- 字幕融合：同一时间窗里 OCR 和 ASR 描述同一句时，用 OCR 的精确文字，ASR 原文留作对照；
+  语气标签跟着合并后的那条走。
 - 热词：`asrHotwords`（逗号分隔）作为 `initial_prompt` / `hotwords` 交给 faster-whisper，专有名词
   （松崎小百合 → 宋奇/冲击 这类）会明显好一些；同一份词表也用来做「人物首次出现自动记忆」。
-- 落盘：每条转写追加到 `<插件或 outDir>/logs/speech-YYYY-MM-DD.jsonl`（`t / text / id`），
-  复盘工具因此可以离线回放和标注。
+- 落盘：每条转写追加到 `<插件或 outDir>/logs/speech-YYYY-MM-DD.jsonl`
+  （`t / text / id / durSec / emotion / style / soundTags`），复盘工具因此可以离线回放和标注。
 
 ## 盯屏开关（唯一入口）
 
@@ -487,3 +538,32 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
   - **记忆自动化**：`memoryAutoCharacter`——尖括号说话人或热词首次出现自动建人物档。
   - **ASR 热词**（`asrHotwords`）与**语音事件落盘**（`logs/speech-*.jsonl`）；`tools/debrief.mjs`
     一条命令出一整套复盘（时间线 HTML / data.json / images / 采样帧 / 联系表）。
+- **build 25**（视频采样报告的 A/B 两项）：
+  - **变化分类**（`lib/change-classify.js`）：agent 每帧多报「逐行变化数」和「与两帧前的差异」，
+    插件据此分 `overlay` / `cut` / `partial` / `flash`。字幕和 UI 刷新（`overlay`）不再存帧、不再唤醒；
+    白闪（`flash`）会撤销上一帧的事件与帧记录；换镜计数 `cuts` 进 `game_watch status`。
+    agent 是旧版、没有 `rows` 字段时自动退回「只看比例」的旧规则。
+  - **拼图可寻址**：`frames:N` 的每格烧上 `NN HH:MM:SS` 角标，返回值多一段
+    `cell NN | 时刻 | Ns前 | Δ百分比 | 类型` 清单；新增 `game_look cell:"03"`（`full:true` 看整帧）
+    走 OCR 服务的 `/zoom`，从已存帧裁台词区放大——不再需要为了看清一格重看整张图。
+    拼图长边压到 1500px、缩小改 `INTER_AREA`，避免宿主二次缩放把角标和中文字一起糟蹋掉。
+- **build 26**（视频采样报告的 C/D/E 三项）：
+  - **文本地图**（`lib/outline.js`）：`game_events outline:true` 把最近 N 秒折成等长窗口，
+    一行一个 `时刻~时刻 + 八格活跃度条 + cuts/字/话 + 标签`，并给「← 推荐（约 N 秒前）」。
+    0 图片 token，长会话先用它决定看哪段，再 `lastSec` 或 `frames:N` 精读。
+  - **清晰度自检**（`lib/legibility.js`）：读 PNG 头拿帧尺寸，算出这一格里的台词约多少像素；
+    低于 11px 就在工具结果里明说「多半读不清，用 cell 放大」，清扫清单里每格加 `| zoom`；
+    放大图同样量一次，避免「放大了还是糊」。
+  - **基准**（`bench/`）：6 段人工会话回放插件真实的判断函数，出四个数——漏报率、误报率、
+    OCR 污染率、自听残留率，超过 `bench/baseline.json` 就退出非 0；`--verbose` 列出每条错判。
+    过滤器也为此抽到 `lib/text-filters.js`，让基准测的就是线上那一份。见 [bench/README.md](../bench/README.md)。
+- **build 27**（听觉层）：
+  - **Silero VAD**（2 MB ONNX）替掉能量阈值做静音判定：音乐和轰鸣不再被当成语音送进 Whisper。
+    模型缺失时自动退回能量阈值并在 `game_speech status` 写原因。
+  - **编造过滤**：已知水印句式 / 循环重复 / 不可能语速三条判据，命中就丢弃并计数。
+    本机实测 2 秒白噪声会被 Whisper 写成一句带英文字幕水印的假台词，这条链路现在被掐断。
+  - **情绪与声学事件**（SenseVoice int8 ONNX）：每句带 `emotion` / `event` / `style`，
+    语音事件、时间线、唤醒提示词里都显示为「（害怕·喊）」；`style` 用相对音量判断，短句一律 unknown。
+  - **声音事件**（CED mini AudioSet）：敲门、脚步、警报等作为独立 `sound` 事件进时间线，
+    唤醒提示里显示「响声：Knock」，8 秒内去重。
+  - 三个模型都可选、都缺省降级；`game_speech` / `game_audio` status 分别报告打标器与声音事件的就绪状态。

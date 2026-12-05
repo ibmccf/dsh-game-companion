@@ -35,7 +35,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { appendFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { CaptureAgent } from './lib/agent-client.js'
 import { composeBanterMessage } from './lib/banter.js'
@@ -54,9 +54,18 @@ import {
   upsertThread,
 } from './lib/memory.js'
 import { isSelfEcho } from './lib/echo.js'
-import { clampLine, formatSpeechBlock, normalizeWakeReply } from './lib/wake-input.js'
+import { isFormatNoise, isHostUi } from './lib/text-filters.js'
+import { clampLine, deliveryTag, formatSpeechBlock, normalizeWakeReply } from './lib/wake-input.js'
 import { resolveCaptureRect } from './lib/capture-rect.js'
 import { createEventQueue } from './lib/event-queue.js'
+import {
+  classifyChange,
+  kindLabel,
+  rowCountsFromCells,
+  shouldWake,
+} from './lib/change-classify.js'
+import { buildOutline } from './lib/outline.js'
+import { pngSize, sheetLegibility, zoomLegibility } from './lib/legibility.js'
 import { createPetBackend, DSH_PET_ROUTE } from './lib/pet-backend.js'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
@@ -74,7 +83,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 24
+export const BUILD = 27
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -164,6 +173,17 @@ export const Config = z === undefined
     asrApiUrl: z.string().default('').volatile(),
     asrApiKeyEnv: z.string().default('').volatile(),
     asrVadThreshold: z.number().default(-42).volatile(),
+    /** Hearing tags: emotion + acoustic event for each utterance (needs the
+     *  SenseVoice weights; missing weights only mean no emotion, never no text). */
+    asrTags: z.boolean().default(true).volatile(),
+    /** Drop transcripts the model invented out of music or noise. */
+    asrArtifactFilter: z.boolean().default(true).volatile(),
+    /** Speech gate: auto (Silero when installed) | silero | energy. */
+    asrVad: z.string().default('auto').volatile(),
+    /** Discrete sound events (knock, footsteps, alarm …) from the AudioSet tagger. */
+    asrSounds: z.boolean().default(true).volatile(),
+    asrTagModel: z.string().default('').volatile(),
+    asrSoundModel: z.string().default('').volatile(),
     /** Comma-separated names the transcriber should hear correctly (and that
      *  auto-character memory treats as cast on first sighting). */
     asrHotwords: z.string().default('').volatile(),
@@ -259,7 +279,15 @@ const LOOK_PARAMETERS = {
     },
     frames: {
       type: 'integer',
-      description: 'Instead of one frame, return a grid of the last N saved frames (2–9), oldest to newest — "what happened in the last few moments" in one picture.',
+      description: 'Instead of one frame, return a grid of the last N saved frames (2–9), oldest to newest — "what happened in the last few moments" in one picture. Each cell is listed with a cell number, a clock time and what changed.',
+    },
+    cell: {
+      type: 'string',
+      description: 'A cell from the last frames:N sheet ("01".."09"): re-send that exact moment enlarged instead of looking at the screen now. Uses the saved frame, so it still works a few seconds later.',
+    },
+    full: {
+      type: 'boolean',
+      description: 'With cell: enlarge the whole frame instead of just the dialogue band (default). The band is what makes subtitles readable.',
     },
   },
 }
@@ -275,6 +303,15 @@ const LOOK_OUTPUT = {
     bytes: { type: 'integer' },
     text: { type: 'string' },
     sheetFrames: { type: 'integer' },
+    cell: { type: 'string' },
+    cols: { type: 'integer' },
+    cellWidth: { type: 'integer' },
+    cellHeight: { type: 'integer' },
+    sheetWidth: { type: 'integer' },
+    bandPx: { type: 'integer' },
+    glyphPx: { type: 'number' },
+    readable: { type: 'boolean' },
+    manifest: { type: 'array', items: { type: 'string' } },
     recent: {
       type: 'object',
       additionalProperties: true,
@@ -310,6 +347,8 @@ const WATCH_OUTPUT = {
     mode: { type: 'string' },
     samples: { type: 'integer' },
     changes: { type: 'integer' },
+    cuts: { type: 'integer' },
+    lastKind: { type: 'string' },
     latestPath: { type: 'string' },
     newestFrameAgeSeconds: { type: 'integer' },
     lastChangeAgeSeconds: { type: 'integer' },
@@ -376,6 +415,7 @@ const AUDIO_OUTPUT = {
     running: { type: 'boolean' },
     source: { type: 'string' },
     device: { type: 'string' },
+    sound: { type: 'object', additionalProperties: true },
     events: { type: 'array', items: { type: 'object', additionalProperties: true } },
     error: { type: 'string' },
   },
@@ -389,6 +429,15 @@ const SPEECH_OUTPUT = {
     running: { type: 'boolean' },
     loading: { type: 'boolean' },
     engine: { type: 'string' },
+    /** Which gate decides what reaches the transcriber: silero | energy. */
+    vad: { type: 'string' },
+    vadNote: { type: 'string' },
+    /** Emotion tagger state (model present or not). */
+    tags: { type: 'object', additionalProperties: true },
+    /** Transcripts dropped because the model invented them. */
+    artifacts: { type: 'integer' },
+    lastArtifact: { type: 'string' },
+    sound: { type: 'object', additionalProperties: true },
     events: { type: 'array', items: { type: 'object', additionalProperties: true } },
     error: { type: 'string' },
   },
@@ -442,6 +491,12 @@ const CONFIG_PARAMETERS = {
     notifyUnlimited: { type: 'boolean', description: 'Drop the per-window reminder cap entirely: real-time mode, one wake per change.' },
     notifyMaxPer10Min: { type: 'number', description: 'Reminder cap per ten-minute window while notifyUnlimited is off; 0 also means unlimited.' },
     asrHotwords: { type: 'string', description: 'Comma-separated names the transcriber should get right (also used as cast hints for auto-memory).' },
+    asrTags: { type: 'boolean', description: 'Tag each utterance with emotion and acoustic event (SenseVoice weights required; missing weights only mean no emotion, never no text).' },
+    asrArtifactFilter: { type: 'boolean', description: 'Drop transcripts the model invented out of music or noise (watermarks, loops, impossible speech rate).' },
+    asrVad: { type: 'string', enum: ['auto', 'silero', 'energy'], description: 'Speech gate: auto uses Silero when its ONNX model is installed, energy is the old loudness threshold.' },
+    asrSounds: { type: 'boolean', description: 'Name discrete sound events (knock, footsteps, alarm …) with the AudioSet tagger.' },
+    asrTagModel: { type: 'string', description: 'Directory of the SenseVoice ONNX model. Empty uses asr/models/sherpa-onnx-sense-voice-…' },
+    asrSoundModel: { type: 'string', description: 'Directory of the audio-tagging ONNX model. Empty uses asr/models/sherpa-onnx-ced-mini-audio-tagging-…' },
     ocrBandTop: { type: 'number', description: 'OCR band top edge as a fraction of the capture (0–1). Default 0.55.' },
     ocrBandBottom: { type: 'number', description: 'OCR band bottom edge as a fraction of the capture (0–1). Default 0.9.' },
     ocrBandRect: { type: 'string', description: "'x,y,w,h' OCR band relative to the capture; wins over the fractions when set." },
@@ -480,8 +535,20 @@ const watcher = {
   lastChangeAt: 0,
   lastFrameAt: 0,
   lastCells: null,
+  /** The grid two samples back, so a one-frame flash can be recognised. */
+  cells2: null,
   lastPath: '',
   lastRatio: 0,
+  /** What the last change was: cuts, partial motion, overlay text or a flash. */
+  lastKind: '',
+  /** Scene cuts seen since the switch was turned on. */
+  cuts: 0,
+  /** Gate for motion events (a save is not the only thing that costs a line). */
+  lastEventAt: 0,
+  /** The last change that could still turn out to be a flash: {event, frame, change}. */
+  lastMotion: null,
+  /** Frame pool of the newest contact sheet, so a cell number stays resolvable. */
+  lastSheet: null,
   frames: [],
   error: '',
   settings: null,
@@ -525,6 +592,8 @@ const watcher = {
   /** Largest picture change since the last beat, 0–1; the 'events' rhythm uses it. */
   peakMotion: 0,
   ocrBusy: false,
+  /** Last OCR failure, kept apart from `error` so the self-check can name it. */
+  ocrError: '',
   audioRunning: false,
   audioDevice: '',
   audioEvents: [],
@@ -532,6 +601,11 @@ const watcher = {
   asrNextId: 0,
   lastAudioTag: '',
   audioError: '',
+  /** Sound-event tagger state, reported by `/start` and refreshed by polling. */
+  soundReady: false,
+  soundError: '',
+  /** Last ASR status payload (vad engine, artifact count, tagger state). */
+  asrInfo: null,
   notifyAgent: null,
   notifyAt: 0,
   /** Last notice that actually carried data; the "did it look?" baseline. */
@@ -851,17 +925,9 @@ export function apply(ctx, rawConfig) {
   // Format-only noise that can never be a dialogue line. Word lists were tried
   // and abandoned upstream: OCR mangles watermarks (bilibili -> LiliLili), so a
   // list cannot keep up. What does work is the repeat counter below.
-  const NOISE_LINE_RES = [
-    /^\d{1,2}\s*[:：]\s*\d{2}(\s*[:：]\s*\d{2})?(\s*\/\s*\d{1,2}\s*[:：]\s*\d{2}(\s*[:：]\s*\d{2})?)?$/,
-    /^\d{1,3}\s*[xX×]$/,
-    /^(HD|SD|FHD|4K|UHD|1080P|720P)$/i,
-    /^https?:\/\//i,
-    /^[\d\s.,:：;；|/\\-]+$/,
-  ]
-  /** Full-desktop capture also reads the host's own chrome; that is never story text. */
-  const HOST_UI_RE = /DSH|盯屏|default-workspace|完全权限|调用指令|任务浮窗|新建会话|插件市场|自动化任务|本会话|缓存命中|深度求索|手动播报|通知播报|恢复默认|桌宠配置|采样间隔|变化阈值|识别引擎|上下文注入|费用明细|新建任务|工作区内修改/
-
-  const isNoiseLine = (text) => NOISE_LINE_RES.some((re) => re.test(text))
+  // The same filters the bench measures live in lib/text-filters.js, so a
+  // regression there shows up as a bench number instead of a bad subtitle.
+  const isNoiseLine = isFormatNoise
   const cjkCount = (text) => (String(text).match(/[\u4e00-\u9fff]/g) || []).length
 
   /**
@@ -879,7 +945,7 @@ export function apply(ctx, rawConfig) {
     for (const raw of lines) {
       const text = normalizeText(String(raw && raw.text !== undefined ? raw.text : '')).trim().slice(0, 200)
       if (text.length < 2) continue
-      if (isNoiseLine(text) || isChromeLine(text) || HOST_UI_RE.test(text)) continue
+      if (isNoiseLine(text) || isChromeLine(text) || isHostUi(text)) continue
       const key = normalizeForCompare(text)
       if (key.length === 0) continue
 
@@ -938,11 +1004,23 @@ export function apply(ctx, rawConfig) {
       : watcher.queue.read({ lastSec: win, limit: 200 })
     const events = Array.isArray(read.events) ? read.events : []
     const clock = (event) => new Date(event.at).toTimeString().slice(0, 8)
+    const motion = events.filter((event) => event.kind === 'motion')
     return {
       seconds: win,
       ocr: events.filter((event) => event.kind === 'ocr').slice(-20).map((event) => ({ clock: clock(event), at: Number(event.at) || 0, text: event.text })),
-      speech: events.filter((event) => event.kind === 'speech').slice(-20).map((event) => ({ clock: clock(event), at: Number(event.at) || 0, text: event.text })),
-      motionCount: events.filter((event) => event.kind === 'motion').length,
+      speech: events.filter((event) => event.kind === 'speech').slice(-20).map((event) => ({
+        clock: clock(event),
+        at: Number(event.at) || 0,
+        text: event.text,
+        ...(event.emotion ? { emotion: event.emotion } : {}),
+        ...(event.style ? { style: event.style } : {}),
+        ...(Number.isFinite(Number(event.durSec)) ? { durSec: Number(event.durSec) } : {}),
+      })),
+      // Text appearing is a motion event too, but counting it as "the picture
+      // changed" is what made a quiet dialogue scene look busy.
+      motionCount: motion.filter((event) => event.change !== 'overlay').length,
+      overlayCount: motion.filter((event) => event.change === 'overlay').length,
+      cuts: motion.filter((event) => event.change === 'cut').length,
     }
   }
 
@@ -1036,21 +1114,67 @@ export function apply(ctx, rawConfig) {
     return accepted
   }
 
+  /** `HH:MM:SS` of a timestamp, shared by the sheet labels and the manifest. */
+  function clockOf(at) {
+    return new Date(at).toTimeString().slice(0, 8)
+  }
+
+  /** `2` -> `02`. Cell numbers are fixed-width so they line up with the picture. */
+  function cellNumber(index) {
+    return String(index).padStart(2, '0')
+  }
+
   /**
-   * Compose the last N saved frames into one grid PNG, so "what happened these
-   * last few seconds" is a single picture instead of five read_image calls.
+   * One addressable line per cell: `cell 03 | 09:41:12 | 6.3s前 | Δ8.4% | 换镜`.
+   *
+   * This is the half of the sheet the model reads as text. Without it a sheet is
+   * a picture of five moments with no way to say "the third one" — with it the
+   * picture becomes an index and a follow-up (`game_look cell:"03"`) can zoom any
+   * cell without rescanning the whole scene.
+   */
+  function cellLine(cell, frame, now, readable = true) {
+    const age = Math.max(0, (now - frame.at) / 1000)
+    const ageText = age < 10 ? age.toFixed(1) + 's前' : Math.round(age) + 's前'
+    const delta = typeof frame.ratio === 'number' ? 'Δ' + (frame.ratio * 100).toFixed(1) + '%' : 'Δ?'
+    return 'cell ' + cellNumber(cell) + ' | ' + clockOf(frame.at) + ' | ' + ageText + ' | ' + delta
+      + ' | ' + kindLabel(frame.change) + (readable ? '' : ' | zoom')
+  }
+
+  /**
+   * Compose the last N saved frames into one labelled grid PNG, so "what happened
+   * these last few seconds" is a single picture instead of five read_image calls.
+   *
+   * The sheet is capped at ~1500 px on its long edge so the host does not shrink
+   * it a second time (that shrink is what used to destroy the burned-in labels),
+   * and every cell is listed as text so it can be referenced later.
    */
   async function buildSheet(count) {
     const want = Math.max(2, Math.min(9, Math.round(Number(count) || 6)))
-    const paths = watcher.frames.slice(-want).map((frame) => frame.path)
-    if (paths.length < 2) throw new Error('拼图需要至少两张帧：先让盯屏多跑一会儿，或先用 game_look 截一张。')
+    const picked = watcher.frames.slice(-want)
+    if (picked.length < 2) throw new Error('拼图需要至少两张帧：先让盯屏多跑一会儿，或先用 game_look 截一张。')
     await ensureOcrService()
-    const images = []
-    for (const path of paths) images.push((await readFile(path)).toString('base64'))
+    const now = Date.now()
+    const cols = picked.length <= 4 ? 2 : 3
+    const maxEdge = 1500
+    const labels = picked.map((frame, index) => cellNumber(index + 1) + ' ' + clockOf(frame.at))
+    const buffers = []
+    for (const frame of picked) buffers.push(await readFile(frame.path))
+    // PNG headers are enough for the legibility estimate; nothing is decoded.
+    const size = pngSize(buffers[0])
+    const band = bandFractionRect()
+    const legible = sheetLegibility({
+      frameWidth: size ? size.width : 0,
+      frameHeight: size ? size.height : 0,
+      cols,
+      maxEdge,
+      bandTop: band[1],
+      bandBottom: band[1] + band[3],
+    })
+    const images = buffers.map((buffer) => buffer.toString('base64'))
     const response = await fetch(`${ocrServiceUrl()}/sheet`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ images, cols: paths.length <= 4 ? 2 : 3 }),
+      body: JSON.stringify({ images, cols, labels, maxEdge }),
       signal: AbortSignal.timeout(30000),
     })
     if (!response.ok) throw new Error(`sheet endpoint answered HTTP ${response.status}`)
@@ -1059,7 +1183,115 @@ export function apply(ctx, rawConfig) {
     // mtime, so a sheet cannot pile up in the frames directory.
     const path = join(framesDir(), `frame-sheet-${new Date().toISOString().replace(/[:.]/g, '-')}.png`)
     await writeFile(path, bytes)
-    return { path, count: paths.length, bytes: bytes.length }
+    // Keep the cell -> moment mapping alive so `cell:"03"` means the same thing
+    // on the next call, even though the screen has moved on since.
+    watcher.lastSheet = {
+      at: now,
+      path,
+      cols,
+      readable: legible.readable,
+      cells: picked.map((frame, index) => ({
+        cell: cellNumber(index + 1),
+        path: frame.path,
+        at: frame.at,
+        ratio: frame.ratio,
+        change: frame.change || '',
+      })),
+    }
+    return {
+      path,
+      count: picked.length,
+      bytes: bytes.length,
+      cols,
+      readable: legible.readable,
+      sheetWidth: size ? size.width : 0,
+      cellWidth: legible.cellWidth,
+      cellHeight: legible.cellHeight,
+      bandPx: legible.bandPx,
+      glyphPx: legible.glyphPx,
+      manifest: picked.map((frame, index) => cellLine(index + 1, frame, now, legible.readable)),
+    }
+  }
+
+  /**
+   * The dialogue band as `[x, y, w, h]` fractions of a saved frame.
+   *
+   * `ocrBandRect` is configured in capture pixels, so it is converted against the
+   * size reported at start(); the fraction form is already in this shape.
+   */
+  function bandFractionRect() {
+    const band = bandOptions()
+    if (Array.isArray(band.rect)) {
+      const dimension = agentState.dimension || {}
+      const width = Number(dimension.width) || 0
+      const height = Number(dimension.height) || 0
+      if (width > 0 && height > 0) {
+        return [band.rect[0] / width, band.rect[1] / height, band.rect[2] / width, band.rect[3] / height]
+      }
+    }
+    const range = bandFractionRange()
+    const top = Math.max(0, Math.min(0.95, range.floor))
+    const bottom = Math.max(top + 0.05, Math.min(1, range.ceiling))
+    return [0, top, 1, bottom - top]
+  }
+
+  /**
+   * Re-send one cell of the newest sheet, enlarged.
+   *
+   * The saved frame is reused instead of the live screen: a question about "cell
+   * 03" three seconds late must show that moment, not whatever the player has
+   * moved on to. Default crop is the dialogue band, because that is the part a
+   * sheet cell cannot make readable.
+   */
+  async function zoomCell(reference, full) {
+    const sheet = watcher.lastSheet
+    const digits = String(reference === undefined || reference === null ? '' : reference).replace(/[^0-9]/g, '')
+    if (sheet === null || sheet.cells.length === 0) {
+      throw new Error('还没有拼图可放大：先用 game_look frames:N 拿一张，再用 cell:"03" 指定其中的格子。')
+    }
+    const index = Number(digits) - 1
+    if (digits === '' || !Number.isInteger(index) || index < 0 || index >= sheet.cells.length) {
+      throw new Error('cell 只能是 ' + sheet.cells.map((item) => item.cell).join('/') + '（对应最近一次 frames:N 拼图）。')
+    }
+    const target = sheet.cells[index]
+    await ensureOcrService()
+    const rect = full === true ? [0, 0, 1, 1] : bandFractionRect()
+    let image
+    try {
+      image = (await readFile(target.path)).toString('base64')
+    } catch {
+      // pruneFrames() keeps only the newest N frames; an old sheet can outlive
+      // one of its cells.
+      throw new Error('那一格的画面已经被清理掉了：重新 game_look frames:N 取一张新拼图，再用 cell 指格子。')
+    }
+    const response = await fetch(`${ocrServiceUrl()}/zoom`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ image, rect, maxEdge: full === true ? 1280 : 1400 }),
+      signal: AbortSignal.timeout(30000),
+    })
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '')
+      throw new Error(`zoom endpoint answered HTTP ${response.status}${detail ? ': ' + detail.slice(0, 120) : ''}`)
+    }
+    const bytes = Buffer.from(await response.arrayBuffer())
+    const path = join(framesDir(), `frame-zoom-${new Date().toISOString().replace(/[:.]/g, '-')}.png`)
+    await writeFile(path, bytes)
+    // The crop is only a zoom if it actually got big enough to read; report what
+    // came back instead of assuming the service did the right thing.
+    const look = zoomLegibility(pngSize(bytes))
+    return {
+      path,
+      bytes: bytes.length,
+      cell: target.cell,
+      at: target.at,
+      ratio: target.ratio,
+      change: target.change,
+      full: full === true,
+      width: look.width,
+      height: look.height,
+      readable: look.readable,
+    }
   }
 
   /** OCR the current frame with the configured engine. */
@@ -1562,10 +1794,17 @@ export function apply(ctx, rawConfig) {
     return fused
       .filter((item) => {
         const text = String(item.text || '').trim()
-        return text !== '' && !isNoiseLine(text) && !isChromeLine(text) && !isEchoOfSelf(text) && !HOST_UI_RE.test(text)
+        return text !== '' && !isNoiseLine(text) && !isChromeLine(text) && !isEchoOfSelf(text) && !isHostUi(text)
       })
       .slice(-wakeSpeechLines())
-      .map((item) => ({ clock: clockOf(Number(item.t) || Date.now()), text: String(item.text).trim().slice(0, 48) }))
+      .map((item) => ({
+        clock: clockOf(Number(item.t) || Date.now()),
+        text: String(item.text).trim().slice(0, 48),
+        // Delivery travels with the line: "害怕" and "喊" change the reaction, and
+        // the fused subtitle keeps the fields because fusion spreads the event.
+        ...(item.emotion ? { emotion: item.emotion } : {}),
+        ...(item.style ? { style: item.style } : {}),
+      }))
   }
 
   /**
@@ -1935,7 +2174,7 @@ export function apply(ctx, rawConfig) {
     const rawText = String((info && info.text) || '')
     // Full-screen capture also sees DSH's own UI (task badge, sidebar, composer).
     // Those repaints are not game content, so they never deserve a wake-up.
-    if (HOST_UI_RE.test(rawText)) return
+    if (isHostUi(rawText)) return
     // Everything below only looks at story lines. The raw text still decides the
     // wake (a repaint is worth a look), but counters, player chrome and the pet's
     // own bubble must not ride along as "屏幕文字" — that is what made the model
@@ -1952,9 +2191,24 @@ export function apply(ctx, rawConfig) {
     }
 
     const bits = []
-    if (info && typeof info.ratio === 'number') bits.push('画面变化 ' + (info.ratio * 100).toFixed(1) + '%')
+    if (info && typeof info.ratio === 'number') {
+      // Name the kind: "换镜 41%" and "局部变化 5%" deserve different reactions,
+      // and the wake prompt only carries this one prefix.
+      const label = typeof info.kind === 'string' && info.kind !== '' ? kindLabel(info.kind) : '画面变化'
+      bits.push(label + ' ' + (info.ratio * 100).toFixed(1) + '%')
+      if (info.kind === 'cut' && Number(info.cuts) > 0) bits.push('本段第 ' + Number(info.cuts) + ' 次换镜')
+    }
     if (uiText) bits.push('屏幕文字：' + uiText.slice(0, 60))
     if (watcher.lastAudioTag) bits.push('音频：' + watcher.lastAudioTag)
+    // Named sound events are the difference between "something happened" and
+    // "someone knocked". They arrive as their own timeline kind.
+    if (watcher.queue !== null) {
+      const heard = watcher.queue.read({ lastSec: Math.max(5, wakeSpeechSec()), limit: 40 }).events
+        .filter((event) => event.kind === 'sound')
+        .map((event) => String(event.text || '').trim())
+        .filter((name) => name !== '')
+      if (heard.length > 0) bits.push('响声：' + [...new Set(heard.slice(-3))].join('/'))
+    }
     if (speechLines.length > 0) bits.push('语音 ' + speechLines.length + ' 句')
     if (bits.length === 0) return
 
@@ -1986,6 +2240,7 @@ export function apply(ctx, rawConfig) {
     const defaultInstruction = '你是坐在玩家旁边的看剧搭子，不是解说员，也不是复盘作者。'
       + '只说当下这一下的反应：一句话，15~45字，最多45字；'
       + '禁止复述台词或画面内容、禁止解释人物心理和剧情作用、禁止列举外观和场景布局、禁止使用「画面/旁白/字幕/主播/主角」这类词；'
+      + '台词后面括号里的「害怕·喊」是听出来的语气，用来决定你怎么说，不要把括号念出来；'
       + '优先吐槽、玩梗、短问句、轻微拆台；没把握就只回「无」。'
     const fewShot = '示例——好：' + PET_MARKER + ' 这哪是工作电话，这是心动来电。 好：' + PET_MARKER + ' 电话还没拨，先把日语判死刑了。'
       + ' 坏：' + PET_MARKER + ' 画面切回拨号那一拍了：工位旁冒出个气泡…（复述画面，不要学）'
@@ -2068,8 +2323,10 @@ export function apply(ctx, rawConfig) {
       // Cut at a sentence boundary instead of letting the bubble recite a paragraph.
       value = clampText(value, wakeMaxChars())
     }
-    if (value === '' || value === watcher.petLastText) return
-    watcher.petLastText = value
+    // NB: the "same line twice" check lives in petSay(), which also owns
+    // petLastText. Assigning it here would make the very first send look like a
+    // repeat, so every reply was dropped while its animation still played.
+    if (value === '') return
     // Remember it: the next beat must not reuse this joke, and OCR will read
     // this exact string back out of the bubble a second from now.
     watcher.recentBanter.push(value)
@@ -2111,6 +2368,13 @@ export function apply(ctx, rawConfig) {
       apiUrl: String(readOption(config, 'asrApiUrl', '')),
       apiKeyEnv: String(readOption(config, 'asrApiKeyEnv', '')),
       vadThreshold: numberOption(readOption(config, 'asrVadThreshold', -42), -80, 0, -42),
+      // Hearing tags: emotion + acoustic event per utterance, and a gate on
+      // Whisper's invented lines. All three degrade to "off" on their own when
+      // the model or the wheel is missing — they never block transcription.
+      tags: readOption(config, 'asrTags', true) !== false,
+      filterArtifacts: readOption(config, 'asrArtifactFilter', true) !== false,
+      vadEngine: String(readOption(config, 'asrVad', 'auto')).trim().toLowerCase(),
+      tagModel: String(readOption(config, 'asrTagModel', '')).trim(),
     }
   }
 
@@ -2201,13 +2465,21 @@ export function apply(ctx, rawConfig) {
     const response = await fetch(`${audioUrl()}/start`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ device: selector }),
-      signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({
+        device: selector,
+        // Sound events need an AudioSet model; the sidecar loads it before it
+        // starts capture so the first second of audio is not dropped.
+        soundTags: readOption(config, 'asrSounds', true) !== false,
+        soundModel: String(readOption(config, 'asrSoundModel', '')).trim(),
+      }),
+      signal: AbortSignal.timeout(30000),
     })
     const payload = await response.json()
     if (!payload.ok) throw new Error(payload.error || 'audio capture failed to start')
     watcher.audioRunning = true
     watcher.audioDevice = payload.device ? payload.device.name : ''
+    watcher.soundReady = Boolean(payload.sound && payload.sound.enabled)
+    if (payload.sound && payload.sound.error) watcher.soundError = String(payload.sound.error)
     const speech = asrConfig()
     if (speech !== null) {
       try {
@@ -2253,10 +2525,22 @@ export function apply(ctx, rawConfig) {
         for (const event of payload.events) {
           watcher.audioEvents.push(event)
           watcher.audioNextId = Math.max(watcher.audioNextId, Number(event.id) || 0)
+          // A named sound event ("Knock 0.91") is its own kind: it is not the
+          // atmosphere of the moment, it is something that just happened.
+          if (event && event.kind === 'sound' && watcher.queue !== null) {
+            const names = Array.isArray(event.tags) ? event.tags.filter((name) => name !== '') : []
+            if (names.length > 0) {
+              watcher.queue.add('sound', {
+                at: Number(event.t) || Date.now(),
+                text: names.slice(0, 3).join('/'),
+                labels: Array.isArray(event.labels) ? event.labels.slice(0, 3) : [],
+              })
+            }
+          }
         }
         if (watcher.audioEvents.length > 30) watcher.audioEvents.splice(0, watcher.audioEvents.length - 30)
         const latest = watcher.audioEvents[watcher.audioEvents.length - 1]
-        watcher.lastAudioTag = Array.isArray(latest.tags) ? latest.tags.join('/') : ''
+        if (latest && latest.kind !== 'sound') watcher.lastAudioTag = Array.isArray(latest.tags) ? latest.tags.join('/') : ''
       }
       if (payload.error) watcher.audioError = String(payload.error)
       // Speech transcripts share the same timeline as picture and text, so
@@ -2265,15 +2549,26 @@ export function apply(ctx, rawConfig) {
         const speech = await fetch(`${audioUrl()}/asr/events?since=${watcher.asrNextId}`, { signal: AbortSignal.timeout(3000) })
         if (speech.ok) {
           const spoken = await speech.json()
+          if (spoken && spoken.status) watcher.asrInfo = spoken.status
           if (Array.isArray(spoken.events)) {
             for (const event of spoken.events) {
               const text = String((event && event.text) || '').trim()
               if (text !== '' && watcher.queue !== null) {
                 const at = Number(event.t) || Date.now()
-                watcher.queue.add('speech', { text, at })
+                // The sidecar already knows the delivery: how long the line took,
+                // whether it was shouted, and what emotion the acoustic model
+                // heard. Dropping those fields here is why the wake used to be
+                // blind to a line that was screamed rather than spoken.
+                const heard = {}
+                if (Number.isFinite(Number(event.durSec))) heard.durSec = Number(event.durSec)
+                if (typeof event.emotion === 'string' && event.emotion !== '' && event.emotion !== 'unknown') heard.emotion = event.emotion
+                if (typeof event.style === 'string' && event.style !== '' && event.style !== 'unknown') heard.style = event.style
+                if (typeof event.emotionEvent === 'string' && event.emotionEvent !== '' && event.emotionEvent !== 'unknown') heard.voiceEvent = event.emotionEvent
+                if (watcher.lastAudioTag !== '') heard.soundTags = watcher.lastAudioTag
+                watcher.queue.add('speech', { text, at, ...heard })
                 noteDialogueLine(text)
                 void maybeAutoCharacters(text)
-                void appendSpeech({ t: at, text, id: Number(event && event.id) || 0 })
+                void appendSpeech({ t: at, text, id: Number(event && event.id) || 0, ...heard })
               }
               watcher.asrNextId = Math.max(watcher.asrNextId, Number(event && event.id) || 0)
             }
@@ -2335,38 +2630,140 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  /** One agent frame: update the change log and save a picture on real change. */
+  /** Classify one sample's change against the configured dialogue band. */
+  function classifySample({ ratio, rowCounts = null, cols = GRID_COLS, rows = GRID_ROWS, back = null }) {
+    const range = bandFractionRange()
+    return classifyChange({
+      ratio,
+      rowCounts,
+      cols,
+      rows,
+      bandTop: range.floor,
+      bandBottom: range.ceiling,
+      back,
+    })
+  }
+
+  /**
+   * A flash means the sample *before* this one was the anomaly. Re-label it in
+   * the timeline, drop its frame (so a white blink cannot enter a contact sheet
+   * or be re-sent as a cell) and take back the cut it may have been counted as.
+   */
+  function markFlash() {
+    const last = watcher.lastMotion
+    if (last === null) return
+    if (last.event) last.event.change = 'flash'
+    if (last.frame !== null) {
+      const index = watcher.frames.lastIndexOf(last.frame)
+      if (index >= 0) watcher.frames.splice(index, 1)
+    }
+    if (last.change === 'cut') watcher.cuts = Math.max(0, watcher.cuts - 1)
+    watcher.lastMotion = null
+  }
+
+  /**
+   * Put one classified change on the timeline.
+   *
+   * `change` says what kind of motion it was, so the model reading `game_events`
+   * can tell "the scene changed" from "a line of text appeared" instead of
+   * getting forty identical "画面变化 8.4%" rows.
+   *
+   * @returns {object|null} the queue event, or null while the queue is not built
+   */
+  function recordMotion(change, frameRecord) {
+    watcher.lastChangeAt = Date.now()
+    watcher.lastKind = change.kind
+    // Only a picture change feeds the 'events' rhythm: a line of text appearing
+    // is not "something happened on screen".
+    if (change.kind !== 'overlay') watcher.peakMotion = Math.max(watcher.peakMotion, change.ratio)
+    if (change.kind === 'cut') watcher.cuts += 1
+    let event = null
+    if (watcher.queue !== null) {
+      event = watcher.queue.add('motion', {
+        ratio: change.ratio,
+        change: change.kind,
+        cuts: watcher.cuts,
+        text: (change.ratio * 100).toFixed(1) + '%',
+      })
+    }
+    watcher.lastMotion = { event, frame: frameRecord || null, change: change.kind }
+    return event
+  }
+
+  /**
+   * Run one OCR pass beside the frame loop.
+   *
+   * Text appearing is exactly the case that no longer saves a frame (an overlay
+   * change is cheaper and cleaner as an event), so OCR must be triggered by the
+   * change, not by the save. One pass at a time: a batch of three bands costs
+   * seconds and must never hold the sampler hostage.
+   */
+  function kickOcr(at) {
+    if (ocrEngine() === 'off' || watcher.ocrBusy || agentState.agent === null) return
+    watcher.ocrBusy = true
+    watcher.ocrError = ''
+    void ocrAndRecord(agentState.agent, at)
+      .catch((error) => {
+        watcher.ocrError = error instanceof Error ? error.message : String(error)
+        watcher.error = watcher.ocrError
+      })
+      .finally(() => { watcher.ocrBusy = false })
+  }
+
+  /**
+   * One agent frame: classify the change, then save / log / wake by kind.
+   *
+   * Overlay text never costs a picture or a wake-up (OCR already covers it), a
+   * flash is undone retroactively, and only a real picture change reaches
+   * `maybeNotify`.
+   */
   async function onAgentFrame(frame) {
     watcher.lastTickAt = Date.now()
     watcher.samples = frame.i
     watcher.lastRatio = frame.diff
     if (!watcher.running || agentState.saving) return
     if (frame.diff < watcher.settings.changeThreshold) return
-    if (Date.now() - watcher.lastFrameAt < watcher.settings.minGapMs) return
+    const rows = Array.isArray(frame.rows) ? frame.rows : null
+    const change = classifySample({
+      ratio: frame.diff,
+      rowCounts: rows,
+      cols: Number(frame.cols) || GRID_COLS,
+      rows: rows !== null && rows.length > 0 ? rows.length : GRID_ROWS,
+      back: typeof frame.back === 'number' ? frame.back : null,
+    })
+    if (change.kind === 'flash') {
+      // Only a picture change can be undone: a subtitle blinking back out is
+      // simply not worth an event.
+      if (watcher.lastMotion !== null && watcher.lastMotion.change !== 'overlay') markFlash()
+      return
+    }
+    const now = Date.now()
+    if (now - watcher.lastEventAt < watcher.settings.minGapMs) return
+    watcher.lastEventAt = now
+    if (change.kind === 'overlay') {
+      recordMotion(change, null)
+      kickOcr(now)
+      return
+    }
     agentState.saving = true
     try {
       const saved = await saveFromAgent(agentState.agent, watcher.settings.maxWidth)
       watcher.changes += 1
-      watcher.lastChangeAt = Date.now()
-      watcher.lastFrameAt = watcher.lastChangeAt
+      watcher.lastFrameAt = Date.now()
       watcher.lastPath = saved.path
-      watcher.frames.push({ path: saved.path, at: watcher.lastChangeAt, ratio: Number(frame.diff.toFixed(3)) })
-      if (watcher.queue !== null) {
-        watcher.queue.add('motion', { ratio: Number(frame.diff.toFixed(3)), text: '画面变化 ' + (frame.diff * 100).toFixed(1) + '%' })
+      const record = {
+        path: saved.path,
+        at: watcher.lastFrameAt,
+        ratio: Number(change.ratio.toFixed(3)),
+        change: change.kind,
       }
-      // The 'events' rhythm reads this back as "something moved on screen".
-      watcher.peakMotion = Math.max(watcher.peakMotion, Number(frame.diff.toFixed(3)))
-      if (ocrEngine() !== 'off' && !watcher.ocrBusy) {
-        // OCR is slow (a batch of three bands costs seconds) and must not hold
-        // the sampler hostage: run it beside the frame loop, one pass at a time.
-        watcher.ocrBusy = true
-        const at = watcher.lastChangeAt
-        void ocrAndRecord(agentState.agent, at)
-          .catch((error) => { watcher.error = error instanceof Error ? error.message : String(error) })
-          .finally(() => { watcher.ocrBusy = false })
-      }
+      watcher.frames.push(record)
+      recordMotion(change, record)
+      kickOcr(watcher.lastFrameAt)
       if (watcher.frames.length > frameHistory()) watcher.frames.splice(0, watcher.frames.length - frameHistory())
-      void maybeNotify({ ratio: frame.diff, text: watcher.lastText })
+      // The timeline got the event either way; only a cut or a big move is worth
+      // interrupting the player for.
+      if (shouldWake(change)) void maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts })
       await pruneFrames(framesDir(), keepFrames())
     } catch (error) {
       watcher.error = error instanceof Error ? error.message : String(error)
@@ -2429,8 +2826,11 @@ export function apply(ctx, rawConfig) {
         + 'only when the player explicitly asks you to; while it is off, do not capture the screen, transcribe audio, or wake them. '
         + 'Call game_look when they ask what you see, when they seem stuck, or when game_watch reports an unpulled change; '
         + 'read the returned path with read_image before answering anything about the picture. '
-        + 'game_events is the timeline (picture changes, on-screen text, speech, all timestamped): use lastSec for "what just happened" '
+        + 'game_events is the timeline (picture changes, on-screen text, speech, all timestamped): use lastSec for "what just happened", '
+        + 'outline:true for a text-only map of a long session (no image tokens), '
         + 'and game_look with frames:N for a grid of the last few moments when one still picture is not enough. '
+        + 'A frames:N sheet comes with one line per cell (cell number, clock, how much changed, what kind of change); '
+        + 'to read one moment closely call game_look with cell:"03" instead of re-reading the whole sheet. '
         + 'A wake reply that is worth showing on the desktop pet starts with ' + PET_MARKER + '; a wake reply with nothing to say is just 「无」. '
         + 'Stay a hint-giver, not a walkthrough: open with what the scene shows and what it implies, ask before escalating, '
         + 'and give the concrete solution only when they ask for it directly. Never claim to have moved the mouse or pressed a key — you cannot control the game.'
@@ -2447,11 +2847,26 @@ export function apply(ctx, rawConfig) {
     output: {
       schema: LOOK_OUTPUT,
       render: (_args, value) => {
-        const lines = [
-          `Captured "${value.window}" → ${value.path} (${value.width}x${value.height}, ${Math.round(value.bytes / 1024)} KiB). Call read_image on that path to see it.`,
-        ]
+        const header = value.cell
+          ? `拼图 cell ${value.cell} 放大 → ${value.path}（${Math.round(value.bytes / 1024)} KiB）`
+          : `Captured "${value.window}" → ${value.path} (${value.width}x${value.height}, ${Math.round(value.bytes / 1024)} KiB)`
+        const lines = [`${header}. Call read_image on that path to see it.`]
+        if (value.cell) {
+          lines.push('这是已保存那一格的放大：台词看得清，但别据此复述剧情，只用来确认细节。')
+          if (value.readable === false) lines.push('⚠ 放大后仍然偏小（' + value.height + 'px 高），画面大可以先估，文字别硬猜。')
+        }
         if (value.text) lines.push(`屏幕文字：${value.text}`)
-        if (value.sheetFrames) lines.push(`这是一张 ${value.sheetFrames} 帧拼图，按时间从旧到新排。`)
+        if (value.sheetFrames) {
+          const width = value.cellWidth || (value.cols ? Math.round(1500 / value.cols) : 500)
+          lines.push(`这是一张 ${value.sheetFrames} 帧拼图，按时间从旧到新排（${value.cols || 3} 列，每格约 ${width}px 宽）。`)
+          if (value.readable === false) {
+            lines.push(`⚠ 每格台词只剩约 ${value.glyphPx ?? '?'}px 高，多半读不清：要文字就用 game_look cell:"NN" 放大那一格，不要照着糊图猜。`)
+          } else if (typeof value.glyphPx === 'number' && value.glyphPx > 0) {
+            lines.push(`台词在格子里约 ${value.glyphPx}px 高，能看清。`)
+          }
+          for (const line of value.manifest || []) lines.push('  ' + line)
+          lines.push('要看某一格：game_look cell:"03"（默认放大台词区；full:true 看整帧）。')
+        }
         const recent = value.recent || {}
         if (Array.isArray(recent.ocr) && recent.ocr.length > 0) {
           lines.push(`最近 ${recent.seconds} 秒的屏幕文字：`)
@@ -2461,12 +2876,33 @@ export function apply(ctx, rawConfig) {
           lines.push(`最近 ${recent.seconds} 秒的语音：`)
           for (const item of recent.speech.slice(-8)) lines.push(`  [${item.clock}] ${item.text}`)
         }
-        if (recent.motionCount) lines.push(`期间画面变化 ${recent.motionCount} 次。`)
+        const motionBits = []
+        if (recent.cuts) motionBits.push(`换镜 ${recent.cuts} 次`)
+        if (recent.motionCount) motionBits.push(`画面变化 ${recent.motionCount} 次`)
+        if (recent.overlayCount) motionBits.push(`文字变化 ${recent.overlayCount} 次`)
+        if (motionBits.length > 0) lines.push(`期间${motionBits.join('、')}。`)
         return [{ type: 'text', text: lines.join('\n') }]
       },
     },
     async execute(args, exec) {
       rememberAgent(exec)
+
+      // Re-sending one cell of an existing sheet is not a capture: the PNG is
+      // already on disk, so this also works while 盯屏 is off.
+      if (typeof args.cell === 'string' && args.cell.trim() !== '') {
+        const zoom = await zoomCell(args.cell, args.full === true)
+        return {
+          path: zoom.path,
+          window: '拼图 cell ' + zoom.cell,
+          width: zoom.width,
+          height: zoom.height,
+          bytes: zoom.bytes,
+          cell: zoom.cell,
+          readable: zoom.readable,
+          recent: recentSummary(10),
+        }
+      }
+
       if (!watcher.running) throw new Error('盯屏未开启：请先在左侧栏打开「盯屏」开关，陪玩功能才会启动。')
 
       // A contact sheet answers "what just happened" with one picture and one
@@ -2480,6 +2916,14 @@ export function apply(ctx, rawConfig) {
           height: 0,
           bytes: sheet.bytes,
           sheetFrames: sheet.count,
+          cols: sheet.cols,
+          cellWidth: sheet.cellWidth,
+          cellHeight: sheet.cellHeight,
+          sheetWidth: sheet.sheetWidth,
+          bandPx: sheet.bandPx,
+          glyphPx: sheet.glyphPx,
+          readable: sheet.readable,
+          manifest: sheet.manifest,
           recent: recentSummary(args.lastSec === undefined ? 15 : args.lastSec),
         }
       }
@@ -2531,7 +2975,7 @@ export function apply(ctx, rawConfig) {
                 : ocr.lines
               recordOcrLines(forRecord, at, 'look')
               text = ocr.lines
-                .filter((line) => !HOST_UI_RE.test(line.text) && !isNoiseLine(line.text))
+                .filter((line) => !isHostUi(line.text) && !isNoiseLine(line.text))
                 .map((line) => line.text)
                 .slice(0, 24)
                 .join(' / ')
@@ -2598,6 +3042,9 @@ export function apply(ctx, rawConfig) {
       processName: target.processName || '',
       samples: watcher.samples,
       changes: watcher.changes,
+      /** Scene cuts since the switch was turned on, plus what the last change was. */
+      cuts: watcher.cuts,
+      lastKind: watcher.lastKind,
       engine: watcher.engine,
       audioRunning: watcher.audioRunning,
       notifies: watcher.notifyCount,
@@ -2616,6 +3063,133 @@ export function apply(ctx, rawConfig) {
       ...(lastChangeAge === null ? {} : { lastChangeAgeSeconds: Math.round(lastChangeAge / 1000) }),
       ...(watcher.error ? { error: watcher.error } : {}),
     }
+  }
+
+  /**
+   * One pass over the live pipeline: sampler → saved frames → OCR → audio → ASR.
+   *
+   * None of this is visible from the browser, so the verdicts are computed here
+   * and the configuration page only prints them. Every step is wrapped: a broken
+   * link must show up as that row's failure, not as an exception for the page.
+   */
+  async function collectSelfCheck() {
+    const now = Date.now()
+    const checks = []
+    const push = (id, title, status, detail) => checks.push({ id, title, status, detail })
+    const ago = (at) => (typeof at === 'number' && at > 0 ? Math.max(0, Math.round((now - at) / 1000)) + ' 秒前' : '—')
+
+    // 1. Sampler: the switch everything else rides on.
+    if (!watcher.running) {
+      push('watch', '盯屏', 'fail', '左侧栏「盯屏」没开，采样、OCR、音频都不会启动。')
+    } else {
+      const interval = Math.round(numberOption(readOption(config, 'intervalMs', 1500), 500, 60000, 1500))
+      const tickAge = watcher.lastTickAt > 0 ? now - watcher.lastTickAt : null
+      const stalled = tickAge !== null && tickAge > Math.max(8000, interval * 4)
+      push('watch', '盯屏', stalled ? 'warn' : 'ok',
+        `${watcher.samples} 次采样 · ${watcher.changes} 次变化 · 最近一次 ${ago(watcher.lastTickAt)}`)
+    }
+
+    // 2. Frames: sampling can run without ever saving one (a still screen).
+    if (!watcher.running) {
+      push('frames', '画面帧', 'off', '盯屏关闭，没有截图。')
+    } else if (watcher.lastPath === '') {
+      push('frames', '画面帧', 'warn', '还在采样，但一帧都还没保存：画面一直没动，或变化阈值太高。')
+    } else {
+      let age = null
+      try {
+        const info = await stat(watcher.lastPath)
+        age = now - info.mtimeMs
+      } catch { /* file rotated away; the path is still evidence it once worked */ }
+      push('frames', '画面帧', age !== null && age > 120000 ? 'warn' : 'ok',
+        age === null ? '最近一帧存在（读不到时间戳）' : `最近一帧 ${Math.round(age / 1000)} 秒前保存`)
+    }
+
+    // 3. OCR: engine configured, and did text actually come out?
+    const engine = ocrEngine()
+    if (engine === 'off') {
+      push('ocr', '画面文字（OCR）', 'off', '没有启用：屏幕上的字不会进时间线。')
+    } else if (!watcher.running) {
+      push('ocr', '画面文字（OCR）', 'off', `引擎 ${engine}，盯屏关闭时不做识别。`)
+    } else {
+      const last = watcher.textEvents.length > 0 ? watcher.textEvents[watcher.textEvents.length - 1] : null
+      const textAge = last && typeof last.at === 'number' ? now - last.at : null
+      if (watcher.ocrError) {
+        push('ocr', '画面文字（OCR）', 'fail', `引擎 ${engine} 报错：${watcher.ocrError}`)
+      } else if (textAge === null) {
+        push('ocr', '画面文字（OCR）', 'warn', `引擎 ${engine} 已就绪，但还没读到过文字（画面里可能确实没有字）。`)
+      } else {
+        push('ocr', '画面文字（OCR）', textAge > 180000 ? 'warn' : 'ok',
+          `引擎 ${engine} · 累计 ${watcher.textEvents.length} 条 · 最近一条 ${Math.round(textAge / 1000)} 秒前：`
+          + (watcher.lastText ? watcher.lastText.slice(0, 24) : '（空）'))
+      }
+    }
+
+    // 4. Audio capture: the sidecar is the only witness of the device.
+    const source = audioSource()
+    if (source === '') {
+      push('audio', '系统声音', 'off', '音频输入关闭：听不到游戏的音乐和配音。')
+    } else if (!watcher.running) {
+      push('audio', '系统声音', 'off', '盯屏关闭时音频通道不起。')
+    } else {
+      let health = null
+      let healthError = ''
+      try {
+        await ensureAudioService()
+        const response = await fetch(`${audioUrl()}/health`, { signal: AbortSignal.timeout(4000) })
+        health = await response.json()
+      } catch (error) {
+        healthError = error instanceof Error ? error.message : String(error)
+      }
+      if (health === null) {
+        push('audio', '系统声音', 'fail', `音频服务没起来：${healthError}`)
+      } else if (!health.running) {
+        push('audio', '系统声音', 'fail', `选了音源 ${source}，但服务没有在采集。${health.error ? '（' + health.error + '）' : ''}`)
+      } else {
+        const device = health.device && health.device.name ? health.device.name : '未知设备'
+        push('audio', '系统声音', 'ok', `采集中 · ${device}`)
+      }
+    }
+
+    // 5. ASR: running, loaded, and did a single line come out?
+    const asr = asrEngine()
+    if (asr !== 'faster-whisper' && asr !== 'http-api') {
+      push('asr', '语音转写（ASR）', 'off', '没有启用转写：只有响度和声音事件，没有台词。')
+    } else if (!watcher.running) {
+      push('asr', '语音转写（ASR）', 'off', `引擎 ${asr}，盯屏关闭时不做转写。`)
+    } else {
+      let status = null
+      let statusError = ''
+      try {
+        await ensureAudioService()
+        const response = await fetch(`${audioUrl()}/asr/status`, { signal: AbortSignal.timeout(5000) })
+        status = await response.json()
+      } catch (error) {
+        statusError = error instanceof Error ? error.message : String(error)
+      }
+      if (status === null) {
+        push('asr', '语音转写（ASR）', 'fail', `转写服务没起来：${statusError}`)
+      } else if (status.error) {
+        push('asr', '语音转写（ASR）', 'fail', `报错：${status.error}`)
+      } else if (!status.running) {
+        push('asr', '语音转写（ASR）', 'fail', `引擎 ${asr} 没有在运行。`)
+      } else if (status.loading) {
+        push('asr', '语音转写（ASR）', 'warn', `模型加载中（${status.engine} · ${status.device}），加载完才有结果。`)
+      } else if (!(status.transcribed > 0)) {
+        push('asr', '语音转写（ASR）', 'warn',
+          `${status.engine} 就绪（${status.device} · ${status.vad}），但还没转出过一句：可能一直没人说话。`)
+      } else {
+        push('asr', '语音转写（ASR）', 'ok',
+          `${status.engine} · ${status.device} · ${status.vad} · 已转 ${status.transcribed} 句`
+          + (status.lastMs ? ` · 最近一句 ${status.lastMs}ms` : ''))
+      }
+    }
+
+    const bad = checks.filter((check) => check.status === 'fail').length
+    const warn = checks.filter((check) => check.status === 'warn').length
+    const summary = bad > 0
+      ? `${bad} 项不通${warn > 0 ? `，${warn} 项要注意` : ''}`
+      : warn > 0 ? `都通了，${warn} 项要注意` : '整条链路正常'
+    return { at: new Date().toISOString(), running: watcher.running, summary, checks }
   }
 
   /**
@@ -2650,8 +3224,14 @@ export function apply(ctx, rawConfig) {
     watcher.lastChangeAt = 0
     watcher.lastFrameAt = 0
     watcher.lastCells = null
+    watcher.cells2 = null
     watcher.lastPath = ''
     watcher.lastRatio = 0
+    watcher.lastKind = ''
+    watcher.cuts = 0
+    watcher.lastEventAt = 0
+    watcher.lastMotion = null
+    watcher.lastSheet = null
     watcher.frames = []
     watcher.error = ''
     watcher.lastTickAt = 0
@@ -2755,6 +3335,7 @@ export function apply(ctx, rawConfig) {
           : `；最近一次采样 ${describeAge(value.lastTickAgeSeconds * 1000)}`
         const failure = value.error ? `；截图失败：${value.error}` : ''
         const where = value.mode === 'window' ? '窗口' : '全屏'
+        const cutNote = value.cuts ? `（其中换镜 ${value.cuts} 次${value.lastKind ? '，最近是' + kindLabel(value.lastKind) : ''}）` : ''
         const engineLabel = value.engine === 'native' ? `原生 ${value.fps ?? '?'}fps` : value.engine === 'powershell' ? 'PowerShell 慢速' : ''
         const textLabel = (value.textEvents ? `、文字事件 ${value.textEvents} 条` : '')
           + (value.notifies ? `、主动提醒 ${value.notifies} 条` : '')
@@ -2782,8 +3363,8 @@ export function apply(ctx, rawConfig) {
         return [{
           type: 'text',
           text: (value.running
-            ? `正在盯屏（${where}${engineLabel ? ' · ' + engineLabel : ''}）：采样 ${value.samples} 次、场景变化 ${value.changes} 次${textLabel}，最近一次变化 ${lastChange}${lastTick}。${latest}${failure}`
-            : `未在盯屏（${where}，累计采样 ${value.samples} 次、变化 ${value.changes} 次${textLabel}）。${latest}${failure}`)
+            ? `正在盯屏（${where}${engineLabel ? ' · ' + engineLabel : ''}）：采样 ${value.samples} 次、场景变化 ${value.changes} 次${cutNote}${textLabel}，最近一次变化 ${lastChange}${lastTick}。${latest}${failure}`
+            : `未在盯屏（${where}，累计采样 ${value.samples} 次、变化 ${value.changes} 次${cutNote}${textLabel}）。${latest}${failure}`)
             + ` · build ${value.build}` + backlog + imageNote + petNote + banterNote + memoryNote + cropNote + recentText,
         }]
       },
@@ -2803,6 +3384,8 @@ export function apply(ctx, rawConfig) {
         mode: watcher.settings === null ? resolveTarget(config).mode : watcher.settings.mode,
         samples: watcher.samples,
         changes: watcher.changes,
+        cuts: watcher.cuts,
+        lastKind: watcher.lastKind,
         latestPath: watcher.lastPath,
         engine: watcher.engine,
         textEvents: watcher.textEvents.length,
@@ -2931,15 +3514,22 @@ export function apply(ctx, rawConfig) {
     description:
       'Read the timeline the sampler has been building: picture changes, recognized on-screen text, and speech, all with timestamps '
       + 'and a shared id. Use lastSec for "what was said just now" (e.g. 10), or sinceId to continue where the last read stopped. '
+      + 'outline:true folds the recent past into equal windows (cuts, text volume, speech, a strength bar, the windows worth opening) '
+      + 'without reading any picture — use it first when the session is long. '
       + 'It returns immediately by default — do not call it in a loop to "keep watching"; that costs a turn per call.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         sinceId: { type: 'number', description: 'The nextId from the previous read; omit for a first read.' },
-        lastSec: { type: 'number', description: 'Only events from the last N seconds (overrides sinceId).' },
+        lastSec: { type: 'number', description: 'Only events from the last N seconds (overrides sinceId). With outline:true, the width of the map instead.' },
         wait: { type: 'number', description: 'Long-poll up to this many seconds (0–30). Defaults to 0: return at once.' },
         limit: { type: 'number', description: 'Maximum events to return; defaults to 60.' },
+        outline: {
+          type: 'boolean',
+          description: 'Return a text-only map instead of raw events: one line per equal window with cuts, on-screen text volume, speech count, a strength bar and the windows worth opening. Costs no image tokens — use it first on a long session.',
+        },
+        windows: { type: 'number', description: 'With outline:true, how many windows (2–24, default 12).' },
       },
     },
     output: {
@@ -2954,10 +3544,20 @@ export function apply(ctx, rawConfig) {
           pending: { type: 'number' },
           timedOut: { type: 'boolean' },
           counts: { type: 'object', additionalProperties: true },
+          outline: { type: 'array', items: { type: 'string' } },
+          spanSeconds: { type: 'number' },
         },
         required: ['events', 'nextId'],
       },
       render: (_args, value) => {
+        if (Array.isArray(value.outline) && value.outline.length > 0) {
+          const head = `最近 ${Math.round(value.spanSeconds || 0)} 秒的文本地图（每行一个等长窗口；条越长越热闹；0 图片 token）：`
+          return [{
+            type: 'text',
+            text: [head, ...value.outline.map((line) => '  ' + line),
+              '要精读某段：game_events lastSec=<推荐行里的秒数>；要看那段画面：game_look frames:6（拼图从最近的变化帧里取）。'].join('\n'),
+          }]
+        }
         if (value.events.length === 0) {
           return [{
             type: 'text',
@@ -2966,10 +3566,14 @@ export function apply(ctx, rawConfig) {
               : `没有新事件（此刻很安静）${value.pending ? `，还有 ${value.pending} 条待读` : ''}。`,
           }]
         }
-        const label = { motion: '画面', ocr: '字幕', speech: '声音' }
+        const label = { motion: '画面', ocr: '字幕', speech: '声音', sound: '响声' }
         const lines = value.events.map((event) => {
           const clock = new Date(event.at).toTimeString().slice(0, 8)
-          return `[${clock}] ${label[event.kind] || event.kind}：${event.text || ''}`
+          const change = typeof event.change === 'string' && event.change !== '' ? '·' + kindLabel(event.change) : ''
+          // Delivery and emotion ride on the speech line itself; a line the
+          // acoustic model heard as fearful reads differently from a flat one.
+          const delivery = event.kind === 'speech' ? deliveryTag(event) : ''
+          return `[${clock}] ${(label[event.kind] || event.kind) + change}：${event.text || ''}${delivery}`
         })
         return [{ type: 'text', text: lines.join('\n') + `\n（nextId = ${value.nextId}）` }]
       },
@@ -2982,6 +3586,29 @@ export function apply(ctx, rawConfig) {
       const limit = Math.max(1, Math.min(200, Math.round(Number(args.limit) || 60)))
       const sinceId = Number.isFinite(args.sinceId) ? args.sinceId : null
       const waitSec = Number.isFinite(args.wait) ? Math.max(0, Math.min(30, args.wait)) : 0
+
+      // The text map: equal windows over the recent past, ranked. No picture is
+      // read, so this is the cheap first look on a long session.
+      if (args.outline === true) {
+        const seconds = Number.isFinite(args.lastSec) ? Math.max(10, Math.min(3600, args.lastSec)) : 600
+        const read = watcher.queue.read({ lastSec: seconds, limit: 500 })
+        const outline = buildOutline(read.events, {
+          windows: Number.isFinite(args.windows) ? args.windows : 12,
+          to: Date.now(),
+        })
+        return {
+          events: [],
+          nextId: read.nextId,
+          staleSince: Boolean(read.staleSince),
+          quiet: Boolean(outline.empty),
+          pending: 0,
+          timedOut: false,
+          counts: {},
+          outline: outline.lines,
+          spanSeconds: Math.round((outline.span.to - outline.span.from) / 1000),
+        }
+      }
+
       const read = waitSec > 0
         ? await watcher.queue.wait({ sinceId, waitMs: waitSec * 1000, limit })
         : watcher.queue.read({
@@ -3032,9 +3659,18 @@ export function apply(ctx, rawConfig) {
         const lines = [
           `音频：${value.running ? '采集中' : '未采集'}（来源：${value.source || '未配置'}${value.device ? '，设备：' + value.device : ''}）`,
         ]
+        if (value.sound) {
+          lines.push('声音事件：' + (value.sound.ready ? '就绪' : '不可用')
+            + (Array.isArray(value.sound.labels) && value.sound.labels.length ? ' · 最近听到 ' + value.sound.labels.join('/') : '')
+            + (value.sound.error ? ' · ' + value.sound.error : ''))
+        }
         for (const event of value.events || []) {
           const when = new Date(event.t).toLocaleTimeString('zh-CN', { hour12: false })
           const tags = Array.isArray(event.tags) ? event.tags.join('/') : ''
+          if (event.kind === 'sound') {
+            lines.push(`  ${when} 响声：${tags}`)
+            continue
+          }
           lines.push(`  ${when} 响度 ${event.db}dB · 低频 ${event.bass} · ${event.bpm ? event.bpm + 'BPM · ' : ''}${tags}`)
         }
         if (value.error) lines.push(`错误：${value.error}`)
@@ -3071,6 +3707,10 @@ export function apply(ctx, rawConfig) {
           watcher.audioDevice = health.device ? String(health.device.name) : ''
           watcher.audioEvents = Array.isArray(payload.events) ? payload.events.slice(-6) : []
           watcher.audioError = health.error || payload.error || ''
+          if (health.sound) {
+            watcher.soundReady = Boolean(health.sound.ready)
+            watcher.soundError = health.sound.error ? String(health.sound.error) : ''
+          }
         } catch (failure) {
           watcher.audioError = failure instanceof Error ? failure.message : String(failure)
           watcher.audioRunning = false
@@ -3080,6 +3720,9 @@ export function apply(ctx, rawConfig) {
         running: watcher.audioRunning,
         source: audioSource() || '',
         ...(watcher.audioDevice ? { device: watcher.audioDevice } : {}),
+        ...(watcher.soundReady || watcher.soundError
+          ? { sound: { engine: 'ced', ready: watcher.soundReady, ...(watcher.soundError ? { error: watcher.soundError } : {}) } }
+          : {}),
         events: watcher.audioEvents.slice(-6),
         ...(watcher.audioError || error ? { error: watcher.audioError || error } : {}),
       }
@@ -3109,14 +3752,34 @@ export function apply(ctx, rawConfig) {
       render: (_args, value) => {
         const lines = [
           '语音转写：' + (value.running ? (value.loading ? '模型加载中' : '运行中') : '未运行')
-            + '（引擎：' + (value.engine || '未配置') + '）',
+            + '（引擎：' + (value.engine || '未配置') + '）'
+            + (value.vad ? ' · 静音判定：' + (value.vad === 'silero' ? 'Silero VAD' : '能量阈值') : ''),
         ]
+        if (value.vadNote) lines.push('  ⚠ ' + value.vadNote)
+        const tags = value.tags || {}
+        if (tags.engine && tags.engine !== 'off') {
+          lines.push('情绪打标：' + (tags.ready ? '就绪' : '不可用')
+            + (tags.lastMs ? ' · 最近 ' + tags.lastMs + 'ms' : '')
+            + (tags.ready && tags.tagged ? ' · 已标 ' + tags.tagged + ' 句' : '')
+            + (tags.error ? ' · ' + tags.error : ''))
+        }
+        if (value.artifacts) {
+          lines.push('已丢掉 ' + value.artifacts + ' 条编造的转写' + (value.lastArtifact ? '（最后一条：' + String(value.lastArtifact).slice(0, 30) + '）' : ''))
+        }
+        const sound = value.sound || {}
+        if (sound.engine && sound.engine !== 'off') {
+          lines.push('声音事件：' + (sound.ready ? '就绪' : '不可用')
+            + (sound.lastMs ? ' · 最近 ' + sound.lastMs + 'ms' : '')
+            + (Array.isArray(sound.labels) && sound.labels.length ? ' · 听到 ' + sound.labels.join('/') : '')
+            + (sound.error ? ' · ' + sound.error : ''))
+        }
         for (const event of value.events || []) {
           const when = new Date(event.t).toLocaleTimeString('zh-CN', { hour12: false })
           const label = event.source === 'ocr' ? '字幕' : event.source === 'subtitle' ? '画面文字' : '语音'
           const timing = event.durSec ? ' [' + event.durSec + 's / ' + event.ms + 'ms]' : ''
+          const delivery = deliveryTag(event)
           const swapped = event.asrText && event.asrText !== event.text ? '（语音作「' + String(event.asrText).slice(0, 40) + '」）' : ''
-          lines.push('  ' + when + timing + ' ' + label + '：' + event.text + swapped)
+          lines.push('  ' + when + timing + ' ' + label + '：' + event.text + delivery + swapped)
         }
         if (value.error) lines.push('错误：' + value.error)
         return [{ type: 'text', text: lines.join('\n') }]
@@ -3166,6 +3829,14 @@ export function apply(ctx, rawConfig) {
         running: Boolean(status.running),
         loading: Boolean(status.loading),
         engine: status.engine || asrEngine(),
+        ...(status.vad ? { vad: String(status.vad) } : {}),
+        ...(status.vadNote ? { vadNote: String(status.vadNote) } : {}),
+        ...(status.tags ? { tags: status.tags } : {}),
+        ...(Number(status.artifacts) ? { artifacts: Number(status.artifacts) } : {}),
+        ...(status.lastArtifact ? { lastArtifact: String(status.lastArtifact) } : {}),
+        ...(watcher.soundReady || watcher.soundError
+          ? { sound: { engine: 'ced', ready: watcher.soundReady, ...(watcher.soundError ? { error: watcher.soundError } : {}) } }
+          : {}),
         events,
         ...(status.error ? { error: String(status.error) } : {}),
       }
@@ -3188,6 +3859,7 @@ export function apply(ctx, rawConfig) {
           `保留：磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条 · OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`,
           `唤醒：${value.values?.autoNotify ? '开' : '关'} · ${value.values?.useCustomWakePrompt ? '自定义提示词' : '默认提示词'}${value.values?.useCustomWakePrompt && value.values?.wakePrompt ? '（' + String(value.values.wakePrompt).slice(0, 24) + '…）' : ''} · 间隔 ${Math.round(notifyMinGapMs() / 1000)} 秒`,
           `语音进唤醒 ${value.values?.wakeSpeechSec ?? '?'} 秒 / ${value.values?.wakeSpeechLines ?? '?'} 句 · 播报上限 ${value.values?.wakeMaxChars ?? '?'} 字 · OCR band ${value.values?.ocrBandRect ? value.values.ocrBandRect : (value.values?.ocrBandTop ?? '?') + '~' + (value.values?.ocrBandBottom ?? '?')} · 遮罩 ${JSON.stringify(value.values?.maskWindows ?? '')} · 锁窗 ${value.values?.lockWindow ? '开' : '关'} · 热词 ${(value.values?.asrHotwords || '(空)').slice(0, 40)}`,
+          `听觉：情绪打标 ${value.values?.asrTags === false ? '关' : '开'} · 声音事件 ${value.values?.asrSounds === false ? '关' : '开'} · 静音判定 ${value.values?.asrVad ?? 'auto'} · 编造过滤 ${value.values?.asrArtifactFilter === false ? '关' : '开'}`,
         ]
         if (value.applied === true) lines.unshift('配置已保存并立即生效。')
         if (value.message) lines.push(value.message)
@@ -3237,6 +3909,12 @@ export function apply(ctx, rawConfig) {
         notifyUnlimited: notifyUnlimited(),
         notifyMaxPer10Min: notifyMaxPer10Min(),
         asrHotwords: asrHotwords(),
+        asrTags: readOption(config, 'asrTags', true) !== false,
+        asrArtifactFilter: readOption(config, 'asrArtifactFilter', true) !== false,
+        asrVad: String(readOption(config, 'asrVad', 'auto')).trim() || 'auto',
+        asrSounds: readOption(config, 'asrSounds', true) !== false,
+        asrTagModel: String(readOption(config, 'asrTagModel', '')).trim(),
+        asrSoundModel: String(readOption(config, 'asrSoundModel', '')).trim(),
         ocrBandTop: numberOption(readOption(config, 'ocrBandTop', 0.55), 0, 1, 0.55),
         ocrBandBottom: numberOption(readOption(config, 'ocrBandBottom', 0.9), 0, 1, 0.9),
         ocrBandRect: String(readOption(config, 'ocrBandRect', '')).trim(),
@@ -3318,6 +3996,12 @@ export function apply(ctx, rawConfig) {
       if (typeof args.notifyUnlimited === 'boolean') patch.notifyUnlimited = args.notifyUnlimited
       if (typeof args.notifyMaxPer10Min === 'number') patch.notifyMaxPer10Min = Math.round(numberOption(args.notifyMaxPer10Min, 0, 1000, 10))
       if (typeof args.asrHotwords === 'string') patch.asrHotwords = args.asrHotwords.trim().slice(0, 400)
+      if (typeof args.asrTags === 'boolean') patch.asrTags = args.asrTags
+      if (typeof args.asrArtifactFilter === 'boolean') patch.asrArtifactFilter = args.asrArtifactFilter
+      if (typeof args.asrVad === 'string') patch.asrVad = ['auto', 'silero', 'energy'].includes(args.asrVad.trim()) ? args.asrVad.trim() : 'auto'
+      if (typeof args.asrSounds === 'boolean') patch.asrSounds = args.asrSounds
+      if (typeof args.asrTagModel === 'string') patch.asrTagModel = args.asrTagModel.trim()
+      if (typeof args.asrSoundModel === 'string') patch.asrSoundModel = args.asrSoundModel.trim()
       if (typeof args.ocrBandTop === 'number') patch.ocrBandTop = numberOption(args.ocrBandTop, 0, 1, 0.55)
       if (typeof args.ocrBandBottom === 'number') patch.ocrBandBottom = numberOption(args.ocrBandBottom, 0, 1, 0.9)
       if (typeof args.ocrBandRect === 'string') patch.ocrBandRect = args.ocrBandRect.trim()
@@ -3329,7 +4013,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.wakeMaxChars === 'number') patch.wakeMaxChars = Math.round(numberOption(args.wakeMaxChars, 20, 120, 45))
       if (typeof args.memoryAutoCharacter === 'boolean') patch.memoryAutoCharacter = args.memoryAutoCharacter
       if (Object.keys(patch).length === 0) {
-        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, asrHotwords, ocrBandTop, ocrBandBottom, ocrBandRect, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars or memoryAutoCharacter')
+        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, asrHotwords, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars or memoryAutoCharacter')
       }
 
       const editor = ctx.get('configEditor')
@@ -3649,6 +4333,43 @@ export function apply(ctx, rawConfig) {
         })()
       },
     }))
+
+    // 环境自检：配置页点一下，把采样 → 帧 → OCR → 音频 → ASR 逐段探一遍。
+    // 只读：不启动盯屏，不写配置；盯屏关着时如实回答“关着”。
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: '/dsh-game-companion/selfcheck',
+      handler: (request, response) => {
+        const remote = String(request.socket === undefined ? '' : request.socket.remoteAddress ?? '')
+        const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
+        const sendJson = (status, body) => {
+          response.writeHead(status, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          response.end(JSON.stringify(body))
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          response.writeHead(405, { allow: 'GET' })
+          response.end()
+          return
+        }
+        if (!loopback) {
+          sendJson(403, { checks: [], error: 'this endpoint only answers loopback peers' })
+          return
+        }
+        void (async () => {
+          try {
+            sendJson(200, await collectSelfCheck())
+          } catch (error) {
+            sendJson(500, {
+              checks: [],
+              error: error instanceof Error ? error.message : String(error),
+            })
+          }
+        })()
+      },
+    }))
   })
 
   // 盯屏开关是陪玩功能唯一的入口：插件加载时**不**启动任何采集，即使配置里已经
@@ -3724,13 +4445,34 @@ export function apply(ctx, rawConfig) {
       watcher.samples += 1
       watcher.error = ''
       const previous = watcher.lastCells
+      const previous2 = watcher.cells2
+      watcher.cells2 = previous
       watcher.lastCells = probe.cells
       if (!previous) return
 
       const ratio = changedRatio(previous, probe.cells)
       watcher.lastRatio = ratio
       if (ratio < settings.changeThreshold) return
-      if (Date.now() - watcher.lastFrameAt < settings.minGapMs) return
+      const change = classifySample({
+        ratio,
+        rowCounts: rowCountsFromCells(previous, probe.cells, GRID_COLS, GRID_ROWS),
+        cols: GRID_COLS,
+        rows: GRID_ROWS,
+        back: previous2 === null ? null : changedRatio(previous2, probe.cells),
+      })
+      if (change.kind === 'flash') {
+        // Only a picture change can be undone: a subtitle blinking back out is
+        // simply not worth an event.
+        if (watcher.lastMotion !== null && watcher.lastMotion.change !== 'overlay') markFlash()
+        return
+      }
+      if (Date.now() - watcher.lastEventAt < settings.minGapMs) return
+      watcher.lastEventAt = Date.now()
+      if (change.kind === 'overlay') {
+        recordMotion(change, null)
+        kickOcr(Date.now())
+        return
+      }
 
       const frame = await captureFrame({
         mode: 'capture',
@@ -3741,16 +4483,21 @@ export function apply(ctx, rawConfig) {
         outDir: framesDir(),
       })
       watcher.changes += 1
-      watcher.lastChangeAt = Date.now()
-      watcher.lastFrameAt = watcher.lastChangeAt
+      watcher.lastFrameAt = Date.now()
       watcher.lastPath = frame.path
-      watcher.frames.push({
+      const record = {
         path: frame.path,
-        at: watcher.lastChangeAt,
-        ratio: Number(ratio.toFixed(3)),
-      })
+        at: watcher.lastFrameAt,
+        ratio: Number(change.ratio.toFixed(3)),
+        change: change.kind,
+      }
+      watcher.frames.push(record)
+      recordMotion(change, record)
       if (watcher.frames.length > frameHistory()) watcher.frames.splice(0, watcher.frames.length - frameHistory())
-      void maybeNotify({ ratio: frame.diff, text: watcher.lastText })
+      kickOcr(watcher.lastFrameAt)
+      // The timeline got the event either way; only a cut or a big move is worth
+      // interrupting the player for.
+      if (shouldWake(change)) void maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts })
       await pruneFrames(framesDir(), keepFrames())
     } catch (error) {
       if (generation !== watcher.generation) return

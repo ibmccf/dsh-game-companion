@@ -5,7 +5,9 @@ import { readFileSync } from 'node:fs'
 
 const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
 const startMarker = '/** Compare text ignoring punctuation, spaces, and symbols. */'
-const endMarker = '/** OCR the current frame with the configured engine. */'
+// Ends at the next section: everything between is the fusion helpers, and the
+// filter aliases after it reference imports this sandbox does not have.
+const endMarker = '// ---- picture text: line-level de-duplication'
 const start = source.indexOf(startMarker)
 const end = source.indexOf(endMarker)
 if (start < 0 || end < 0) throw new Error('fusion helpers not found in index.js')

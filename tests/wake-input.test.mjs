@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { clampLine, formatSpeechBlock, normalizeWakeReply } from '../lib/wake-input.js'
+import { clampLine, deliveryTag, formatSpeechBlock, normalizeWakeReply } from '../lib/wake-input.js'
 
 test('no speech means no block, so the caller can concatenate blindly', () => {
   assert.equal(formatSpeechBlock([]), '')
@@ -67,4 +67,26 @@ test('the clamp falls back to an ellipsis when there is no early boundary', () =
 test('the clamp strips markdown before measuring', () => {
   assert.equal(clampLine('**这哪是工作电话，这是心动来电。**', 45), '这哪是工作电话，这是心动来电。')
   assert.equal(clampLine('`code` 不是台词', 45), 'code 不是台词')
+})
+
+test('a line with no delivery information gets no tag', () => {
+  assert.equal(deliveryTag({}), '')
+  assert.equal(deliveryTag({ emotion: 'unknown', style: 'unknown' }), '')
+  assert.equal(deliveryTag({ emotion: 'neutral' }), '（平静）')
+  assert.equal(deliveryTag(null), '')
+})
+
+test('emotion and style share one bracket, at most two parts', () => {
+  assert.equal(deliveryTag({ emotion: 'fear', style: 'shout' }), '（害怕·喊）')
+  // The same idea twice must not be printed twice.
+  assert.equal(deliveryTag({ emotion: 'fear', style: 'quiet' }), '（害怕·低声）')
+  assert.equal(deliveryTag({ style: 'shout' }), '（喊）')
+})
+
+test('delivery rides inside the speech block, not as a separate line', () => {
+  const block = formatSpeechBlock([
+    { clock: '02:32:31', text: '等、等等……你听见没？', emotion: 'fear', style: 'quiet' },
+    { clock: '02:32:34', text: '门那边是不是有动静' },
+  ])
+  assert.equal(block, '最近语音：[02:32:31]等、等等……你听见没？（害怕·低声） / [02:32:34]门那边是不是有动静。')
 })

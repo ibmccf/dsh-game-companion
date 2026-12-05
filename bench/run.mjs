@@ -1,0 +1,291 @@
+#!/usr/bin/env node
+/**
+ * Replay the bench sessions through the plugin's *actual* decision functions.
+ *
+ * The point is not to test the capture code — it is to turn four vague worries
+ * into four numbers that a threshold change has to move in the right direction:
+ *
+ *   漏报率 (miss)      a moment that should have woken the companion did not
+ *   误报率 (false)     a wake on something that did not deserve one
+ *   OCR 污染率         chrome/UI text that survived the filters and became "字幕"
+ *   自听率 (echo)      the companion's own line read back as game dialogue
+ *
+ * Every decision below is imported from the plugin, not re-implemented, so the
+ * numbers cannot drift away from the shipped behaviour.
+ *
+ * Usage:
+ *   node bench/run.mjs              # table + gate against baseline.json
+ *   node bench/run.mjs --verbose    # also list the samples that went wrong
+ *   node bench/run.mjs --json       # machine-readable result
+ *
+ * @module dsh-game-companion/bench/run
+ */
+
+import { readdir, readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { classifyChange, kindLabel, shouldWake } from '../lib/change-classify.js'
+import { isSelfEcho } from '../lib/echo.js'
+import { isFormatNoise, isHostUi } from '../lib/text-filters.js'
+import { isNoiseLine as isChromeWord } from '../lib/banter-trigger.js'
+import { COLS, ROWS, buildScenarios } from './scenarios.mjs'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+
+/** Mirrors of the shipped configuration the decisions depend on. */
+export const DEFAULTS = {
+  changeThreshold: 0.03,
+  bandTop: 0.55,
+  bandBottom: 0.9,
+}
+
+const percent = (part, total) => (total === 0 ? null : part / total)
+
+const fmtRate = (rate, part, total) => {
+  if (rate === null) return '—'
+  return `${(rate * 100).toFixed(0)}% (${part}/${total})`
+}
+
+/** Would this OCR/speech line survive the plugin's filters? */
+function keepsLine(text, said = []) {
+  if (String(text).length < 2) return false
+  if (isFormatNoise(text)) return false
+  if (isChromeWord(text)) return false
+  if (isHostUi(text)) return false
+  if (isSelfEcho(text, said)) return false
+  return true
+}
+
+/**
+ * Score one session.
+ *
+ * @param {object} scenario {name, note, samples, ocr, speech}
+ * @returns {object} counters plus the individual misses for --verbose
+ */
+export function scoreScenario(scenario) {
+  const result = {
+    name: scenario.name || 'unnamed',
+    note: scenario.note || '',
+    wake: { expected: 0, hit: 0, miss: 0, false: 0, kinds: {} },
+    ocr: { story: 0, storyDropped: 0, chrome: 0, chromeKept: 0, echo: 0, echoKept: 0 },
+    speech: { echo: 0, echoKept: 0, story: 0, storyDropped: 0 },
+    known: { story: 0, dropped: 0 },
+    problems: [],
+  }
+
+  for (const sample of scenario.samples || []) {
+    const change = classifyChange({
+      ratio: sample.diff,
+      rowCounts: sample.rows,
+      cols: COLS,
+      rows: ROWS,
+      bandTop: DEFAULTS.bandTop,
+      bandBottom: DEFAULTS.bandBottom,
+      back: typeof sample.back === 'number' ? sample.back : null,
+    })
+    const kind = sample.diff >= DEFAULTS.changeThreshold ? change.kind : 'none'
+    result.wake.kinds[kind] = (result.wake.kinds[kind] || 0) + 1
+    const predicted = sample.diff >= DEFAULTS.changeThreshold ? shouldWake(change) : false
+    if (sample.expectWake) result.wake.expected += 1
+    if (predicted && sample.expectWake) result.wake.hit += 1
+    else if (predicted && !sample.expectWake) {
+      result.wake.false += 1
+      result.problems.push(`误报 t+${Math.round((sample.t - (scenario.samples[0] || sample).t) / 1000)}s ${kindLabel(kind)} ${(sample.diff * 100).toFixed(1)}% ${sample.note || ''}`.trim())
+    } else if (!predicted && sample.expectWake) {
+      result.wake.miss += 1
+      result.problems.push(`漏报 t+${Math.round((sample.t - (scenario.samples[0] || sample).t) / 1000)}s 分类成 ${kindLabel(kind)} ${(sample.diff * 100).toFixed(1)}% ${sample.note || ''}`.trim())
+    }
+  }
+
+  for (const line of scenario.ocr || []) {
+    const kept = keepsLine(line.text, line.said || [])
+    const want = line.expect
+    if (want === 'story') {
+      result.ocr.story += 1
+      if (!kept) {
+        result.ocr.storyDropped += 1
+        result.problems.push(`OCR 误杀：${line.text}`)
+      }
+    } else if (want === 'chrome') {
+      result.ocr.chrome += 1
+      if (kept) {
+        result.ocr.chromeKept += 1
+        result.problems.push(`OCR 污染：${line.text}`)
+      }
+    } else if (want === 'echo') {
+      result.ocr.echo += 1
+      if (kept) {
+        result.ocr.echoKept += 1
+        result.problems.push(`OCR 自听：${line.text}`)
+      }
+    }
+  }
+
+  for (const line of scenario.speech || []) {
+    const kept = keepsLine(line.text, line.said || [])
+    if (line.expect === 'echo') {
+      result.speech.echo += 1
+      if (kept) {
+        result.speech.echoKept += 1
+        result.problems.push(`语音自听：${line.text}`)
+      }
+    } else if (line.known) {
+      // A documented tradeoff (e.g. a one-character line): counted and listed,
+      // but kept out of the gate so it cannot hide a real regression.
+      result.known.story += 1
+      if (!kept) {
+        result.known.dropped += 1
+        result.problems.push(`已知误杀（不计入基线）：${line.text}`)
+      }
+    } else {
+      result.speech.story += 1
+      if (!kept) {
+        result.speech.storyDropped += 1
+        result.problems.push(`语音误杀：${line.text}`)
+      }
+    }
+  }
+
+  return result
+}
+
+/** Fold per-session counters into the four headline rates. */
+export function summarise(results) {
+  const total = {
+    wakeExpected: 0, wakeHit: 0, wakeMiss: 0, wakeFalse: 0,
+    ocrStory: 0, ocrStoryDropped: 0, ocrChrome: 0, ocrChromeKept: 0,
+    echo: 0, echoKept: 0,
+    knownStory: 0, knownDropped: 0,
+    kinds: {},
+  }
+  for (const item of results) {
+    total.wakeExpected += item.wake.expected
+    total.wakeHit += item.wake.hit
+    total.wakeMiss += item.wake.miss
+    total.wakeFalse += item.wake.false
+    total.ocrStory += item.ocr.story
+    total.ocrStoryDropped += item.ocr.storyDropped + item.speech.storyDropped
+    total.ocrChrome += item.ocr.chrome
+    total.ocrChromeKept += item.ocr.chromeKept
+    total.echo += item.ocr.echo + item.speech.echo
+    total.echoKept += item.ocr.echoKept + item.speech.echoKept
+    total.knownStory += item.known.story
+    total.knownDropped += item.known.dropped
+    for (const [kind, count] of Object.entries(item.wake.kinds)) {
+      total.kinds[kind] = (total.kinds[kind] || 0) + count
+    }
+  }
+  const pr = (kept) => (total.wakeExpected === 0 ? null : kept / total.wakeExpected)
+  return {
+    ...total,
+    missRate: pr(total.wakeMiss),
+    falseRate: pr(total.wakeFalse),
+    recall: pr(total.wakeHit),
+    // Known tradeoffs are excluded from the gate but still reported.
+    ocrMissRate: percent(total.ocrStoryDropped, total.ocrStory),
+    ocrPollutionRate: percent(total.ocrChromeKept, total.ocrChrome),
+    echoRate: percent(total.echoKept, total.echo),
+  }
+}
+
+/** Recordings dropped into bench/fixtures/ are scored exactly like the built-ins. */
+export async function loadRecordings(dir = join(HERE, 'fixtures')) {
+  let names = []
+  try {
+    names = (await readdir(dir)).filter((name) => name.endsWith('.json')).sort()
+  } catch {
+    return []
+  }
+  const out = []
+  for (const name of names) {
+    const parsed = JSON.parse(await readFile(join(dir, name), 'utf8'))
+    const list = Array.isArray(parsed) ? parsed : [parsed]
+    for (const item of list) out.push({ ...item, name: item.name || name.replace(/\.json$/, ''), note: item.note || `录屏 ${name}` })
+  }
+  return out
+}
+
+/** Compare the run against the committed baseline; returns the failed gates. */
+export function gate(summary, baseline) {
+  const checks = [
+    ['wakeMissRate', '漏报率', summary.missRate],
+    ['wakeFalseRate', '误报率', summary.falseRate],
+    ['ocrMissRate', 'OCR 误杀率', summary.ocrMissRate],
+    ['ocrPollutionRate', 'OCR 污染率', summary.ocrPollutionRate],
+    ['echoRate', '自听残留率', summary.echoRate],
+  ]
+  const failed = []
+  for (const [key, label, value] of checks) {
+    const limit = baseline[key]
+    if (typeof limit !== 'number' || value === null) continue
+    if (value > limit + 1e-9) failed.push(`${label} ${(value * 100).toFixed(0)}% > 基线 ${(limit * 100).toFixed(0)}%`)
+  }
+  return failed
+}
+
+function printTable(results, summary) {
+  const head = ['场景', '唤醒', '漏/误', 'OCR 污染', '自听'].join('  ')
+  console.log(head)
+  console.log('-'.repeat(78))
+  for (const item of results) {
+    const wake = `${item.wake.hit}/${item.wake.expected}`
+    const wrong = `${item.wake.miss}/${item.wake.false}`
+    const pollute = item.ocr.chrome === 0 ? '—' : `${item.ocr.chromeKept}/${item.ocr.chrome}`
+    const echo = item.ocr.echo + item.speech.echo === 0 ? '—' : `${item.ocr.echoKept + item.speech.echoKept}/${item.ocr.echo + item.speech.echo}`
+    console.log(`${item.name.padEnd(26)}  ${wake.padEnd(8)} ${wrong.padEnd(7)} ${pollute.padEnd(11)} ${echo}`)
+  }
+  console.log('-'.repeat(78))
+  const kinds = Object.entries(summary.kinds).map(([kind, count]) => `${kindLabel(kind)}×${count}`).join(' ')
+  console.log(`合计 ${results.length} 段 · 分类 ${kinds}`)
+  console.log(`漏报率 ${fmtRate(summary.missRate, summary.wakeMiss, summary.wakeExpected)}`
+    + ` · 误报率 ${fmtRate(summary.falseRate, summary.wakeFalse, summary.wakeExpected)}`
+    + ` · OCR 污染率 ${fmtRate(summary.ocrPollutionRate, summary.ocrChromeKept, summary.ocrChrome)}`
+    + ` · OCR 误杀 ${fmtRate(summary.ocrMissRate, summary.ocrStoryDropped, summary.ocrStory)}`
+    + ` · 自听残留 ${fmtRate(summary.echoRate, summary.echoKept, summary.echo)}`)
+  if (summary.knownStory > 0) {
+    console.log(`已知取舍（不计入基线）${summary.knownDropped}/${summary.knownStory} 行`)
+  }
+}
+
+async function main() {
+  const verbose = process.argv.includes('--verbose')
+  const asJson = process.argv.includes('--json')
+
+  const scenarios = [...buildScenarios(), ...await loadRecordings()]
+  const results = scenarios.map(scoreScenario)
+  const summary = summarise(results)
+
+  if (asJson) {
+    console.log(JSON.stringify({ results, summary }, null, 2))
+    return 0
+  }
+
+  printTable(results, summary)
+  if (verbose) {
+    for (const item of results) {
+      for (const problem of item.problems) console.log(`  [${item.name}] ${problem}`)
+    }
+  }
+
+  let baseline = {}
+  try {
+    baseline = JSON.parse(await readFile(join(HERE, 'baseline.json'), 'utf8'))
+  } catch {
+    console.log('\n（没有 baseline.json，只报告不判定）')
+  }
+  const failed = gate(summary, baseline)
+  if (failed.length > 0) {
+    console.log('\n✖ 未通过基线：' + failed.join('；'))
+    return 1
+  }
+  console.log('\n✓ 全部指标在基线内')
+  return 0
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  main().then((code) => { process.exitCode = code }).catch((error) => {
+    console.error('bench failed:', error)
+    process.exitCode = 1
+  })
+}

@@ -1,0 +1,173 @@
+/**
+ * Synthetic sessions for `bench/run.mjs`.
+ *
+ * Each scenario is a series of sampler samples (a change ratio plus its row
+ * profile, exactly what the capture agent sends), the OCR lines that appeared,
+ * and the speech lines that were transcribed — each with what *should* happen.
+ *
+ * These are authored cases, not recordings: they exist to pin the decisions the
+ * plugin makes (wake or not, keep or drop a line) and to make a threshold change
+ * show up as a number. Real footage should be appended as JSON recordings; see
+ * bench/README.md for the shape.
+ *
+ * @module dsh-game-companion/bench/scenarios
+ */
+
+/** Grid the sampler reports; kept in sync with lib/capture.js. */
+export const COLS = 24
+export const ROWS = 14
+
+/** Dialogue band rows for the shipped 0.55–0.90 config. */
+const BAND_FROM = 7
+const BAND_TO = 12
+
+/** Fixed clock so two runs print identical window labels. */
+export const T0 = Date.UTC(2026, 11, 5, 1, 44, 0)
+
+const zeros = () => new Array(ROWS).fill(0)
+const full = () => new Array(ROWS).fill(COLS)
+const inBand = (perRow = 18) => new Array(ROWS).fill(0).map((_, row) => (row >= BAND_FROM && row <= BAND_TO ? perRow : 0))
+const atRows = (rows, perRow) => new Array(ROWS).fill(0).map((_, row) => (rows.includes(row) ? perRow : 0))
+
+/** One sampler sample. `t` is seconds after T0. */
+function sample(t, diff, rows, { back = null, wake = false, note = '' } = {}) {
+  return { t: T0 + Math.round(t * 1000), diff, rows, back, expectWake: wake, note }
+}
+
+/** One OCR line read off the dialogue band. */
+function ocr(t, text, expect, said = []) {
+  return { t: T0 + Math.round(t * 1000), text, expect, said }
+}
+
+/** One transcribed utterance. `said` is what the companion had said by then. */
+function speech(t, text, expect, said = [], known = false) {
+  return { t: T0 + Math.round(t * 1000), text, expect, said, known }
+}
+
+/**
+ * Six sessions covering the failure modes the parameters were tuned against.
+ * @returns {object[]}
+ */
+export function buildScenarios() {
+  return [
+    {
+      name: 'title-menu',
+      note: '标题页和菜单：几乎不动，一个唤醒都不该有',
+      samples: [
+        sample(0, 0.001, zeros()),
+        sample(2, 0.002, zeros()),
+        sample(4, 0.018, atRows([2], 6), { note: 'logo 呼吸动画' }),
+        sample(6, 0.004, zeros()),
+        sample(8, 0.021, atRows([2], 7)),
+        sample(10, 0.002, zeros()),
+        sample(12, 0.015, atRows([1], 5)),
+        sample(16, 0.003, zeros()),
+        sample(20, 0.019, atRows([2], 6)),
+        sample(24, 0.002, zeros()),
+        sample(30, 0.004, zeros()),
+      ],
+      ocr: [
+        // Menu labels: the chrome list holds exactly these strings on purpose.
+        ocr(2, '开始游戏', 'chrome'),
+        ocr(10, '继续游戏', 'chrome'),
+        ocr(18, '设置', 'chrome'),
+      ],
+      speech: [],
+    },
+    {
+      name: 'dialogue-dense',
+      note: '对话密集：字幕一直在变，但那不是「画面变了」',
+      samples: [
+        sample(0, 0.06, inBand(), { note: '字幕出现' }),
+        sample(2.2, 0.05, inBand()),
+        sample(4.4, 0.07, inBand()),
+        sample(20, 0.82, full(), { wake: true, note: '换场，等一下该说话' }),
+        sample(22, 0.05, inBand()),
+        sample(24.2, 0.06, inBand()),
+        sample(45, 0.74, full(), { wake: true, note: '再次换场' }),
+        sample(47, 0.04, inBand()),
+      ],
+      ocr: [
+        ocr(1, '我懂了，你害羞？没关系～我很好相处', 'story'),
+        ocr(3, '发送', 'chrome'),
+        ocr(5, '卡兹米尔', 'story'),
+        ocr(7, '2轮 16 步·227 tok/s', 'chrome'),
+        ocr(23, '先洗把脸冷静一下吧', 'story'),
+        ocr(25, '1080P', 'chrome'),
+      ],
+      speech: [
+        speech(2, '我懂了，你害羞？没关系', 'story'),
+        speech(6, '卡兹米尔，你怎么了', 'story'),
+      ],
+    },
+    {
+      name: 'settings-page',
+      note: '设置页和界面：勾选框、滑块、小图标在动，但不值得打断玩家',
+      samples: [
+        sample(0, 0.05, atRows([2], 10), { note: '打开设置' }),
+        sample(2, 0.08, atRows([2, 3], 8), { note: '列表滚动' }),
+        sample(4, 0.04, atRows([3], 6), { note: '勾选框' }),
+        sample(6, 0.06, atRows([2], 9)),
+        sample(9, 0.03, atRows([4], 5)),
+        sample(30, 0.86, full(), { wake: true, note: '退出设置，画面回到游戏' }),
+        sample(33, 0.05, atRows([9], 8), { note: '角色表情变化' }),
+      ],
+      ocr: [
+        ocr(1, '显示设置', 'story'),
+        ocr(3, '存档 / 读档 / 设置', 'chrome'),
+        ocr(5, 'BGM 音量', 'story'),
+        ocr(7, '自动播放', 'chrome'),
+        ocr(31, '你终于回来了', 'story'),
+      ],
+      speech: [],
+    },
+    {
+      name: 'horror-transition',
+      note: '恐怖转场：白闪不能记成换镜，真正的转场要唤醒',
+      samples: [
+        sample(0, 0.003, zeros()),
+        sample(10, 0.88, full(), { wake: true, note: '换镜：走廊' }),
+        sample(12, 0.91, full(), { back: 0.004, note: '一帧白闪，随后回到走廊' }),
+        sample(14, 0.62, full(), { wake: true, note: '换镜：开门' }),
+        sample(16, 0.004, zeros()),
+      ],
+      ocr: [
+        ocr(10.5, '这里的空气…', 'story'),
+        ocr(13, 'DSH 侧边栏', 'chrome'),
+        ocr(15, '门后面有声音', 'story'),
+      ],
+      speech: [speech(15.5, '门后面有声音', 'story')],
+    },
+    {
+      name: 'self-echo',
+      note: '自听回声：宠物气泡被 OCR/ASR 读回来，不能当成台词',
+      samples: [sample(0, 0.003, zeros())],
+      ocr: [
+        ocr(2, '这哪是工作电话，这是心动来电', 'echo', ['这哪是工作电话，这是心动来电。']),
+        ocr(18, '我有件事想请你帮忙', 'story', ['这哪是工作电话，这是心动来电。']),
+      ],
+      speech: [
+        speech(2, '这哪是工作电话，这是心动来电。', 'echo', ['这哪是工作电话，这是心动来电。']),
+        speech(20, '我有件事想请你帮忙', 'story', ['这哪是工作电话，这是心动来电。']),
+      ],
+    },
+    {
+      name: 'fast-cut-then-long-take',
+      note: '快剪之后接一个长镜头：换镜都要唤醒，长镜头里的小动作不要',
+      samples: [
+        sample(5, 0.72, full(), { wake: true }),
+        sample(7, 0.68, full(), { wake: true }),
+        sample(9, 0.75, full(), { wake: true }),
+        sample(30, 0.07, atRows([5, 6], 6), { note: '角色眨眼' }),
+        sample(40, 0.06, atRows([5], 5)),
+        sample(50, 0.08, atRows([6, 7], 7)),
+        sample(65, 0.18, atRows([4, 5, 6, 7, 8, 9], 10), { wake: true, note: '有人推门进来' }),
+      ],
+      ocr: [],
+      // 「谁？」 is one character plus punctuation, and the filter drops lines with
+      // fewer than two letters/digits on purpose (labels and counters look the
+      // same). Marked `known` so it is reported but does not move the gate.
+      speech: [speech(66, '谁？', 'story', [], true)],
+    },
+  ]
+}

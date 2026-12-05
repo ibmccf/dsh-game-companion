@@ -30,12 +30,12 @@
 
 | 工具 | 做什么 |
 |---|---|
-| `game_look` | 立刻截一张当前画面，返回 PNG 路径让模型 `read_image`；`frames:2–9` 拿最近几帧拼图，`hd` 保留高分辨率 |
+| `game_look` | 立刻截一张当前画面，返回 PNG 路径让模型 `read_image`；`frames:2–9` 拿最近几帧拼图（每格带编号+时刻，并列出 `cell` 清单），`cell:"03"` 把那一格按台词区放大重发，`hd` 保留高分辨率 |
 | `game_watch` | 看采样器状态：目标窗口、多久没动、最新帧、排队唤醒、画面裁剪是否失效 |
-| `game_events` | 读时间线：画面变化、屏幕文字、语音，全部带时间戳；支持 `lastSec` 和 `sinceId` |
+| `game_events` | 读时间线：画面变化（带换镜/局部/字幕/白闪分类）、屏幕文字、语音，全部带时间戳；支持 `lastSec` 和 `sinceId`；`outline:true` 给 0 图片 token 的分段文本地图 |
 | `game_memory` | 读/写剧情记忆：人物、事件、伏笔、前情摘要 |
-| `game_audio` | 音频通道状态：响度、低频占比、节奏、沉默——只看气氛，不做识别 |
-| `game_speech` | 语音转写通道：开关、最近转写、每句延迟 |
+| `game_audio` | 音频通道状态：响度、低频占比、节奏、沉默——只看气氛，不做识别；装了声音模型时还会报「响声」（敲门/脚步/警报） |
+| `game_speech` | 语音转写通道：开关、最近转写、每句延迟；还报告静音判定引擎（Silero/能量）、情绪打标是否就绪、丢掉了多少条编造转写 |
 | `game_config` | 读/改插件配置，效果等同配置页保存，但不依赖配置页是否可用 |
 
 除了 `game_watch` / `game_events` / `game_memory` 这几个只读或状态类工具，其余采集类工具在盯屏关闭时一律拒绝执行。
@@ -201,6 +201,7 @@ audio/                    音频/ASR 侧车（Python）
 docs/                     详细说明、安装、参考分析
 tools/                    复盘工具（debrief.mjs + contact_sheet.py）
 tests/                    单元测试（node --test）
+bench/                    语料回放基准（漏报/误报/污染/自听），见 bench/README.md
 ```
 
 ---
@@ -273,19 +274,30 @@ tests/                    单元测试（node --test）
 ## 八、开发与测试
 
 ```bash
-node --test                      # 全部单元测试（当前 99 条），一次跑完
+node --test                      # 全部单元测试，一次跑完
+node bench/run.mjs               # 语料回放：漏报率 / 误报率 / OCR 污染率 / 自听残留率
+node bench/run.mjs --verbose     # 同上，并列出每条错判（调阈值时看）
 node tools/debrief.mjs --help    # 复盘工具用法
 ```
 
 - 代码约定：ESM、无构建步骤、无 TypeScript；所有 Host 相关的 import 都可失败降级
   （没有配置页也能用工具）。
-- 侧车协议：OCR 走 `POST /ocr`、`POST /ocr-batch`；音频走 `/start`、`/events`、`/asr/*`，
+- 侧车协议：OCR 走 `POST /ocr`、`POST /ocr-batch`、`POST /sheet`、`POST /zoom`；音频走 `/start`、`/events`、`/asr/*`，
   全部只绑 `127.0.0.1`。
+- **改阈值先跑基准**：`changeThreshold`、`shouldWake` 的门限、过滤器词表都直接决定体验，
+  `bench/run.mjs` 把四个比率对着 `bench/baseline.json` 卡一遍，超过就退出非 0。
 
 ---
 
 ## 九、版本
 
+- **build 27**：听觉层补齐。Silero VAD 判定人声（音乐不再被 Whisper 编成假台词）、编造转写过滤、
+  SenseVoice 的每句情绪与声学事件（「（害怕·喊）」进时间线和唤醒）、CED 的声音事件（敲门/脚步/警报）。
+  三个模型都可选，缺了只少能力、不减转写。
+- **build 26**：`game_events outline:true` 给出 0 图片 token 的分段文本地图（带八格活跃度条和「推荐」窗口）；
+  拼图/放大自己报告清晰度（台词在格子里约多少像素，不够就直接说该放大）；新增 `bench/` 回放基准，
+  出漏报率/误报率/OCR 污染率/自听残留率并卡基线。
+- **build 25**：画面变化分类（换镜/局部/字幕/白闪）+ 拼图可寻址（角标、`cell` 清单、`cell:"03"` 放大）。
 - **build 24**：唤醒输入重做——语音进提示词（15 秒/4 句，OCR 字幕融合校正）、一句话契约
   （15–45 字 + few-shot + 硬裁）、OCR 对话带可配、`captureRect` 带失效保护、窗口句柄锁定、
   ASR 热词、人物首次出现自动建档、语音事件落盘、复盘工具 `tools/debrief.mjs`。

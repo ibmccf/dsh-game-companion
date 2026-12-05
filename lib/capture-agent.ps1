@@ -146,6 +146,30 @@ public static class Grabber
         return cells == 0 ? 0.0 : (double)changed / cells;
     }
 
+    /**
+     * Changed cells per grid row: the vertical shape of a change.
+     *
+     * The plugin uses this to tell a subtitle (change confined to the dialogue
+     * band) from a scene cut (change spread over the whole height). Same
+     * tolerance rule as Diff, so the profile always describes the same cells.
+     */
+    public static int[] RowCounts(byte[] a, byte[] b, int gw, int gh, int tolerance) {
+        int[] rows = new int[gh];
+        if (b == null || a.Length != b.Length || a.Length != gw * gh * 4) return rows;
+        for (int gy = 0; gy < gh; gy++) {
+            int changed = 0;
+            for (int gx = 0; gx < gw; gx++) {
+                int i = (gy * gw + gx) * 4;
+                int dr = Math.Abs(a[i] - b[i]);
+                int dg = Math.Abs(a[i + 1] - b[i + 1]);
+                int db = Math.Abs(a[i + 2] - b[i + 2]);
+                if (dr > tolerance || dg > tolerance || db > tolerance) changed++;
+            }
+            rows[gy] = changed;
+        }
+        return rows;
+    }
+
     public static double NonBlackShare() {
         byte[] grid = GrabGrid(32, 18);
         int dark = 0, total = grid.Length / 4;
@@ -689,6 +713,7 @@ $state = @{
     frames = 0
     startedAt = 0.0
     previous = $null
+    previous2 = $null
     lastDiff = 0.0
     raised = $false
     previousForeground = [IntPtr]::Zero
@@ -836,6 +861,8 @@ while ($true) {
                     } else {
                         $state.previous = [Grabber]::GrabGrid($state.gridW, $state.gridH)
                     }
+                    # No "two samples back" yet: the first frame cannot be a flash return.
+                    $state.previous2 = $null
                     $state.frames = 0
                     $state.startedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
                     $content = [math]::Round([Grabber]::NonBlackShare(), 3)
@@ -962,11 +989,20 @@ while ($true) {
                     $grid = [Grabber]::GrabGrid($state.gridW, $state.gridH)
                 }
                 $state.lastDiff = [Grabber]::Diff($state.previous, $grid, $state.tolerance)
+                # Two extra numbers per frame, both nearly free while the grid is
+                # already in hand: the vertical shape of the change (so the host
+                # can tell a subtitle from a cut) and the distance to the sample
+                # two steps back (so a one-frame flash can be named as such).
+                $rows = [Grabber]::RowCounts($state.previous, $grid, $state.gridW, $state.gridH, $state.tolerance)
+                $back = if ($null -eq $state.previous2) { 1.0 } else { [Grabber]::Diff($state.previous2, $grid, $state.tolerance) }
+                $state.previous2 = $state.previous
                 $state.previous = $grid
                 $state.frames += 1
                 Emit @{
                     ev = 'frame'; i = $state.frames
                     diff = [math]::Round($state.lastDiff, 4)
+                    rows = @($rows); cols = $state.gridW
+                    back = [math]::Round($back, 4)
                     ms = [int]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $startedAt)
                 }
             } else {

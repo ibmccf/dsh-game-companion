@@ -6,16 +6,24 @@ microphone, computes cheap acoustic features locally, and exposes a compact
 event stream over HTTP. No ML model is involved at this step: the model reasons
 about atmosphere from numbers like loudness, bass share, tempo and silence.
 
+Optionally it also names discrete sound events (knock, footsteps, alarm, glass
+break …) with an AudioSet tagger, one inference per second over a rolling window.
+That is a model, so it is opt-in: `/start {"soundTags": true}` and the weights are
+present, otherwise the channel is pure arithmetic as before.
+
   GET  /health                       -> {"ok", "running", "device", ...}
   GET  /devices                      -> {"loopback": [...], "input": [...], "defaults": {...}}
-  POST /start {"device": "loopback"|"default"|<index>} -> {"ok", "device": {...}}
+  POST /start {"device": "loopback"|"default"|<index>, "soundTags": bool, "soundModel": "..."}
   POST /stop                         -> {"ok": true}
   GET  /events?since=<id>            -> {"events": [...], "running", "nextId"}
   POST /shutdown                     -> {"ok": true}
 
-Every event is a compact dict:
+Every feature event is a compact dict:
   {"id": 7, "t": 1733..., "db": -22.4, "bass": 0.61, "centroid": 1840,
    "bpm": 126, "state": "loud", "tags": ["低频压迫", "快节奏"], "silenceSec": 0}
+
+and a sound event is the same shape with `"state": "sound"` and
+  "labels": [{"name": "Knock", "prob": 0.91}], "tags": ["Knock"].
 """
 
 import argparse
@@ -31,6 +39,7 @@ os.environ.setdefault("PYTHONUTF8", "1")
 import numpy as np  # noqa: E402  (kept after env setup for UTF-8)
 
 from asr_runtime import AsrRuntime  # noqa: E402  (same directory)
+from tags import CedTagger  # noqa: E402  (same directory)
 
 SAMPLE_RATE = 16000
 CHUNK_MS = 50
@@ -56,6 +65,27 @@ MAX_EVENTS = 500
 
 # Speech-to-text channel; independent from the acoustic feature channel.
 ASR = AsrRuntime()
+
+# Optional AudioSet tagger for discrete sound events. Loaded on /start when the
+# plugin asks for it, because it is the only part of this sidecar that needs
+# weights.
+SOUND = {"tagger": None, "error": "", "last": "", "lastAt": 0.0}
+
+
+def configure_sound(enabled, model_dir):
+    """Load or drop the sound tagger. Failure is reported, never raised."""
+    if not enabled:
+        SOUND.update({"tagger": None, "error": "", "last": "", "lastAt": 0.0})
+        return {"enabled": False}
+    if SOUND["tagger"] is not None:
+        return {"enabled": True, "model": SOUND["tagger"].model_dir}
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    directory = str(model_dir or "").strip() or os.path.join(
+        root, "asr", "models", "sherpa-onnx-ced-mini-audio-tagging-2024-04-19"
+    )
+    tagger = CedTagger(directory)
+    SOUND.update({"tagger": tagger, "error": tagger.error, "last": "", "lastAt": 0.0})
+    return {"enabled": tagger.available(), "error": tagger.error, "model": directory}
 
 
 def list_devices():
@@ -217,6 +247,10 @@ def capture_loop(stop_event, device_selector):
         last_event = 0.0
         previous_state = None
         previous_tags = None
+        # Rolling audio for the sound tagger: 3 x 500 ms blocks = 1.5 s, enough
+        # context for a knock or a footstep without a long reaction lag.
+        sound_buffer = []
+        sound_tick = 0
 
         while not stop_event.is_set():
             raw = stream.read(frames_per_chunk, exception_on_overflow=False)
@@ -270,6 +304,46 @@ def capture_loop(stop_event, device_selector):
                     "tags": tags,
                     "sounds": sounds,
                 }
+
+            # ---- discrete sound events (opt-in model) -------------------
+            # One inference per second on the last ~1.5 s. The cost measured on
+            # this machine is ~0.02 s per window, so it runs inline; the gate
+            # below keeps it from dominating the feature loop.
+            tagger = SOUND["tagger"]
+            if tagger is not None and tagger.available():
+                sound_buffer.append(block)
+                while len(sound_buffer) > 4:
+                    sound_buffer.pop(0)
+                sound_tick += 1
+                if sound_tick % 3 == 0 and len(sound_buffer) >= 3:
+                    now_sound = time.time()
+                    try:
+                        labels = tagger.tag(np.concatenate(sound_buffer[-3:]))
+                    except Exception as exc:  # noqa: BLE001 - one bad window must not stop capture
+                        SOUND["error"] = str(exc)
+                        labels = []
+                    top = labels[0]["name"] if labels else ""
+                    # A knock that repeats is one event, not one per second.
+                    if top and (top != SOUND["last"] or (now_sound - SOUND["lastAt"]) >= 8.0):
+                        SOUND["last"] = top
+                        SOUND["lastAt"] = now_sound
+                        sound_event = {
+                            "id": 0,
+                            "t": int(now_sound * 1000),
+                            "kind": "sound",
+                            "db": round(db, 1),
+                            "state": "sound",
+                            "tags": [item["name"] for item in labels],
+                            "labels": labels,
+                            "silenceSec": 0.0,
+                        }
+                        with STATE_LOCK:
+                            sound_event["id"] = STATE["next_id"]
+                            STATE["next_id"] += 1
+                            STATE["events"].append(sound_event)
+                            if len(STATE["events"]) > MAX_EVENTS:
+                                STATE["events"] = STATE["events"][-MAX_EVENTS:]
+
             now = time.time()
             changed = state != previous_state or tags != previous_tags
             if changed or (now - last_event) >= 5.0:
@@ -340,6 +414,7 @@ def stop_capture():
         STATE["running"] = False
     if stop_event is not None:
         stop_event.set()
+    SOUND.update({"last": "", "lastAt": 0.0})
     return {"ok": True}
 
 
@@ -371,7 +446,7 @@ class Handler(BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         if path == "/health":
             with STATE_LOCK:
-                self._json(200, {
+                payload = {
                     "ok": True,
                     "running": STATE["running"],
                     "device": STATE["device"],
@@ -379,7 +454,11 @@ class Handler(BaseHTTPRequestHandler):
                     "events": len(STATE["events"]),
                     "frames": STATE["frames"],
                     "asr": ASR.status(),
-                })
+                }
+            tagger = SOUND["tagger"]
+            payload["sound"] = tagger.status() if tagger is not None else {"engine": "off", "ready": False}
+            payload["sound"]["error"] = payload["sound"].get("error") or SOUND["error"]
+            self._json(200, payload)
             return
         if path == "/devices":
             try:
@@ -438,7 +517,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/start":
             body = self._body()
             selector = body.get("device", "loopback")
-            self._json(200, start_capture(selector))
+            # The sound tagger is configured before capture starts: loading a
+            # model mid-stream would drop the first second of audio.
+            sound = configure_sound(bool(body.get("soundTags")), body.get("soundModel"))
+            result = start_capture(selector)
+            result["sound"] = sound
+            self._json(200, result)
             return
         if path == "/stop":
             self._json(200, stop_capture())

@@ -9,7 +9,14 @@ HTTP protocol:
 
   GET  /health                     -> {"ok": true, "engine": "rapidocr", ...}
   POST /ocr   (raw PNG/JPEG body)  -> {"lines": [{"text", "y", "score"}], "ms", "w", "h"}
+  POST /ocr-batch (JSON)           -> {"lines": [{"text", "y", "score", "i"}], "ms", "n"}
+  POST /sheet (JSON)               -> PNG: labelled contact sheet of several moments
+  POST /zoom  (JSON)               -> PNG: one moment, cropped and enlarged
   POST /shutdown                   -> {"ok": true}
+
+`/sheet` takes {images, cols, labels, maxEdge}; `/zoom` takes {image, rect, maxEdge}.
+Both are pure image work — no OCR model is involved, so they answer even when the
+engine is slow to warm up.
 
 Only 127.0.0.1 is bound. Models ship inside the rapidocr wheel, so no network is
 needed at runtime.
@@ -127,8 +134,20 @@ def stack_bands(images, gap=24):
     return canvas, offsets
 
 
-def compose_grid(images, cols=None):
-    """Even grid contact sheet: nearest-neighbour cells, near-square layout."""
+def compose_grid(images, cols=None, labels=None, max_edge=1500):
+    """
+    Contact sheet: labelled cells in a near-square grid.
+
+    Two decisions differ from a plain tiling:
+
+    * Each cell is resized to a width derived from `max_edge`, not to the
+      smallest source width. A 3-column sheet of 1280-wide frames used to come
+      out 3840 px wide, which every image consumer then shrinks right back down
+      — the labels were burned in before that shrink and the text was lost. So
+      the target cell size is chosen first and the label is drawn at that size.
+    * Shrinking uses INTER_AREA and growing uses INTER_CUBIC. NEAREST is what
+      made small CJK glyphs dissolve into blocks.
+    """
     import cv2
     import numpy as np
     count = len(images)
@@ -138,14 +157,76 @@ def compose_grid(images, cols=None):
         cols = 2 if count <= 4 else 3
     cols = max(1, min(int(cols), count))
     rows = (count + cols - 1) // cols
-    cell_w = min(image.shape[1] for image in images)
-    cell_h = min(image.shape[0] for image in images)
-    canvas = np.zeros((rows * cell_h, cols * cell_w, 3), dtype=images[0].dtype)
-    for index, image in enumerate(images):
-        cell = cv2.resize(image, (cell_w, cell_h), interpolation=cv2.INTER_NEAREST)
-        row, col = divmod(index, cols)
-        canvas[row * cell_h:(row + 1) * cell_h, col * cell_w:(col + 1) * cell_w, :] = cell
+    widest = max(image.shape[1] for image in images)
+    if max_edge and max_edge > 0:
+        cell_w = max(1, int(round(min(widest, max_edge / cols))))
+    else:
+        cell_w = widest
+
+    cells = []
+    for image in images:
+        height, width = image.shape[0], image.shape[1]
+        scale = cell_w / float(width) if width else 1.0
+        target_h = max(1, int(round(height * scale)))
+        interp = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
+        cells.append(cv2.resize(image, (cell_w, target_h), interpolation=interp))
+
+    # Rows may differ in height when the sources do; a row uses the tallest cell.
+    row_heights = [max(cells[index].shape[0] for index in range(row * cols, min(count, (row + 1) * cols)))
+                   for row in range(rows)]
+    canvas_h = sum(row_heights)
+    canvas = np.zeros((canvas_h, cols * cell_w, 3), dtype=np.uint8)
+
+    # Label strip is a fixed share of the smallest cell, so a short capture does
+    # not end up with a label taller than the cell it describes.
+    strip = max(14, int(round(min(cell_w, min(row_heights) if row_heights else 1) * 0.07)))
+    y = 0
+    for row in range(rows):
+        for col in range(cols):
+            index = row * cols + col
+            if index >= count:
+                continue
+            cell = cells[index]
+            top = y + row_heights[row] - cell.shape[0]
+            left = col * cell_w
+            canvas[top:top + cell.shape[0], left:left + cell.shape[1], :] = cell
+            # A thin light seam so two similar frames do not read as one wide cell.
+            if col > 0:
+                canvas[top:top + cell.shape[0], left:left + 1, :] = 200
+            if row > 0:
+                canvas[top:top + 1, left:left + cell.shape[1], :] = 200
+            text = labels[index] if labels is not None and index < len(labels) else ''
+            if text:
+                band = min(strip, cell.shape[0])
+                y0 = top
+                cv2.rectangle(canvas, (left, y0), (left + cell.shape[1], y0 + band), (32, 32, 32), -1)
+                scale = max(0.38, min(0.9, band / 26.0))
+                cv2.putText(canvas, str(text), (left + 6, y0 + band - max(3, int(band * 0.22))),
+                            cv2.FONT_HERSHEY_SIMPLEX, scale, (245, 245, 245), 1, cv2.LINE_AA)
+        y += row_heights[row]
     return canvas
+
+
+def crop_and_scale(image, rect, max_edge=1400):
+    """Crop `rect` (fractions of width/height) out of `image` and scale it up."""
+    import cv2
+    height, width = image.shape[0], image.shape[1]
+    x, y, w, h = (float(value) for value in rect)
+    if w <= 0 or h <= 0:
+        raise ValueError("the zoom rectangle is empty")
+    left = max(0, min(width - 1, int(round(x * width))))
+    top = max(0, min(height - 1, int(round(y * height))))
+    right = min(width, left + max(2, int(round(w * width))))
+    bottom = min(height, top + max(2, int(round(h * height))))
+    crop = image[top:bottom, left:right]
+    if crop.size == 0:
+        raise ValueError("the zoom rectangle is outside the image")
+    longest = max(crop.shape[0], crop.shape[1])
+    if max_edge and longest > 0 and longest < max_edge:
+        scale = max_edge / float(longest)
+        crop = cv2.resize(crop, (max(1, int(round(crop.shape[1] * scale))), max(1, int(round(crop.shape[0] * scale)))),
+                          interpolation=cv2.INTER_CUBIC)
+    return crop
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -213,6 +294,22 @@ class Handler(BaseHTTPRequestHandler):
             import threading
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
+        if path == "/zoom":
+            try:
+                import base64
+                payload = self._json_body()
+                raw = str(payload.get("image") or "")
+                if raw == "":
+                    raise ValueError("image must be one base64 PNG/JPEG string")
+                image = decode_image(base64.b64decode(raw))
+                rect = payload.get("rect") or [0, 0, 1, 1]
+                if not isinstance(rect, list) or len(rect) != 4:
+                    raise ValueError("rect must be [x, y, w, h] as fractions of the image")
+                edge = payload.get("maxEdge")
+                self._png(crop_and_scale(image, rect, int(edge) if isinstance(edge, (int, float)) else 1400))
+            except Exception as exc:  # noqa: BLE001 - report, never crash the server
+                self._json(400, {"error": str(exc)})
+            return
         if path != "/ocr":
             if path in ("/ocr-batch", "/sheet"):
                 try:
@@ -225,7 +322,15 @@ class Handler(BaseHTTPRequestHandler):
                     started = time.time()
                     if path == "/sheet":
                         cols = payload.get("cols")
-                        sheet = compose_grid(images, int(cols) if isinstance(cols, (int, float)) else None)
+                        labels = payload.get("labels")
+                        edge = payload.get("maxEdge")
+                        sheet = compose_grid(
+                            images,
+                            int(cols) if isinstance(cols, (int, float)) else None,
+                            [str(item) if item is not None else "" for item in labels]
+                            if isinstance(labels, list) else None,
+                            int(edge) if isinstance(edge, (int, float)) else 1500,
+                        )
                         self._png(sheet)
                         return
                     gap = payload.get("gap")

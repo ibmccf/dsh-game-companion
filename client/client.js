@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'autoNotify', 'wakeWithImage', 'useCustomWakePrompt', 'wakePrompt', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memorySpace', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min']
+    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min']
 
     const text = {
       primary: 'var(--dsw-alias-text-primary, #1f2328)',
@@ -349,6 +349,177 @@ window.__ModuleLoader__.load({
       }, props.children)
     }
 
+    /** Section boundary marker: carries only a title, removed by groupSections(). */
+    function SectionMark() {
+      return null
+    }
+
+    /** Everything after this marker stays outside the section boxes. */
+    function SectionBreak() {
+      return null
+    }
+
+    /** One titled box: the group's rows live inside a single border. */
+    function SectionBox(props) {
+      return h('section', {
+        style: {
+          padding: '14px 16px 2px',
+          border: surface.border,
+          borderRadius: surface.radius,
+          background: surface.inputBg,
+        },
+      },
+        h('div', {
+          style: {
+            display: 'flex', alignItems: 'baseline', gap: '8px',
+            margin: '0 0 14px', paddingBottom: '8px',
+            borderBottom: surface.border,
+          },
+        },
+          h('span', { style: { fontSize: '13px', fontWeight: 700, color: text.primary, letterSpacing: '0.02em' } }, props.title),
+          props.hint ? h('span', { style: { fontSize: '11px', color: text.secondary } }, props.hint) : null),
+        props.children)
+    }
+
+    /**
+     * Rebuild the flat field list into section boxes.
+     *
+     * The form grew one row at a time, so the layout is a single flat child list
+     * with header rows in it. Splitting on marker components keeps the field code
+     * untouched: moving a row between groups is moving it across a marker.
+     *
+     * Vnodes are read through the helpers below instead of `element.type` so the
+     * same code runs under React and under the test harness's mini renderer.
+     */
+    function vnodeTag(node) {
+      if (node === null || typeof node !== 'object') return null
+      if (node.type !== undefined) return node.type
+      return Array.isArray(node.args) ? node.args[0] : null
+    }
+
+    function vnodeProps(node) {
+      if (node.type !== undefined) return node.props || {}
+      return (Array.isArray(node.args) && node.args[1]) || {}
+    }
+
+    function vnodeChildren(node) {
+      if (node.type !== undefined) {
+        const children = node.props === null || node.props === undefined ? undefined : node.props.children
+        return children === undefined ? [] : children
+      }
+      return Array.isArray(node.args) ? node.args.slice(2) : []
+    }
+
+    function groupSections(page) {
+      const flat = []
+      const walk = (node) => {
+        if (Array.isArray(node)) {
+          node.forEach(walk)
+          return
+        }
+        if (node === null || node === undefined || node === false) return
+        flat.push(node)
+      }
+      walk(vnodeChildren(page))
+      const groups = []
+      const loose = []
+      let target = loose
+      for (const child of flat) {
+        const tag = vnodeTag(child)
+        if (tag === SectionMark) {
+          const props = vnodeProps(child)
+          const group = { title: props.title, hint: props.hint || '', rows: [] }
+          groups.push(group)
+          target = group.rows
+          continue
+        }
+        if (tag === SectionBreak) {
+          target = loose
+          continue
+        }
+        target.push(child)
+      }
+      return h('div', { style: vnodeProps(page).style },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
+          groups.map((group, index) => h(SectionBox, {
+            key: group.title + '#' + index,
+            title: group.title,
+            hint: group.hint,
+          }, group.rows))),
+        loose)
+    }
+
+    /**
+     * One-click environment check: sampling, frames, OCR, audio, ASR.
+     *
+     * The Host does the probing (a browser cannot read a device list or a
+     * sidecar's state); this only triggers it and prints the verdicts.
+     */
+    function SelfCheck() {
+      const IDLE = { phase: 'idle', checks: [], summary: '', error: '' }
+      const [stored, setState] = React.useState(IDLE)
+      // The headless test harness hands out hook slots per tree depth, so this
+      // slot can hold another component's state; fall back to the idle shape.
+      const state = stored !== null && typeof stored === 'object' && Array.isArray(stored.checks) ? stored : IDLE
+      const colors = { ok: text.success, warn: '#b54708', fail: text.danger, off: text.secondary }
+      const icons = { ok: '✓', warn: '!', fail: '✕', off: '–' }
+      const run = () => {
+        setState({ phase: 'running', checks: [], summary: '', error: '' })
+        fetch('/dsh-game-companion/selfcheck', { credentials: 'same-origin' })
+          .then(async (response) => {
+            const data = await response.json().catch(() => ({}))
+            if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
+            return data
+          })
+          .then((data) => setState({
+            phase: 'done',
+            checks: Array.isArray(data.checks) ? data.checks : [],
+            summary: String(data.summary || ''),
+            error: '',
+          }))
+          .catch((error) => setState({
+            phase: 'error',
+            checks: [],
+            summary: '',
+            error: error && error.message ? error.message : String(error),
+          }))
+      }
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px', maxWidth: '520px' } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+          h('button', {
+            type: 'button',
+            onClick: run,
+            disabled: state.phase === 'running',
+            style: {
+              padding: '6px 14px',
+              fontSize: '12px',
+              fontWeight: 600,
+              color: text.primary,
+              background: surface.buttonBg,
+              border: surface.border,
+              borderRadius: surface.radius,
+              cursor: state.phase === 'running' ? 'wait' : 'pointer',
+            },
+          }, state.phase === 'running' ? '检测中…' : '开始检测'),
+          state.summary !== ''
+            ? h('span', { style: { fontSize: '12px', color: text.secondary } }, state.summary)
+            : null),
+        state.error !== ''
+          ? h('span', { style: { fontSize: '12px', color: text.danger } }, '检测失败：' + state.error)
+          : null,
+        state.checks.length > 0
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+            state.checks.map((check) => h('div', {
+              key: check.id,
+              style: { display: 'flex', alignItems: 'baseline', gap: '8px', fontSize: '12px', lineHeight: '1.6' },
+            },
+              h('span', { style: { width: '14px', color: colors[check.status] || text.secondary, fontWeight: 700 } },
+                icons[check.status] || '·'),
+              h('span', { style: { width: '88px', flex: 'none', color: text.primary } }, check.title),
+              h('span', { style: { color: text.secondary } }, check.detail))))
+          : null)
+    }
+
     /** A labelled on/off switch that drives one string field ('off'/'' = disabled). */
     function Toggle(props) {
       return h('label', {
@@ -563,14 +734,8 @@ window.__ModuleLoader__.load({
 
       const statusColor = state.phase === 'error' ? text.danger : state.phase === 'saved' ? text.success : text.secondary
 
-      return h('div', { style: { maxWidth: '560px', padding: '4px 0' } },
-        h('div', {
-          style: {
-            display: 'flex', alignItems: 'center', gap: '10px',
-            marginTop: '10px', paddingBottom: '6px',
-            borderBottom: surface.border,
-          },
-        }, h('span', { style: { fontSize: '13px', fontWeight: 600, color: text.primary, letterSpacing: '0.02em' } }, '画面')),
+      return groupSections(h('div', { style: { maxWidth: '620px', padding: '4px 0' } },
+        h(SectionMark, { title: '画面与采样', hint: '抓什么、抓多勤、重不重' }),
 
         h(Row, { label: '采集范围', hint: '全屏抓所有显示器拼成的桌面；指定窗口只抓一个窗口，其他窗口和通知不会进截图。' },
           h(ModeSwitch, { value: mode, disabled, onChange: (value) => update('captureMode', value) })),
@@ -653,6 +818,8 @@ window.__ModuleLoader__.load({
             '裁掉纯黑边条',
           )),
 
+        h(SectionMark, { title: '画面文字（OCR）', hint: '屏幕上的字进不进时间线' }),
+
         h(Row, { label: '文字识别（OCR）', hint: '打开后才会读屏幕上的字（字幕、对话、告示）。RapidOCR 准确率高；Windows OCR 零安装、更快，但只有系统已装的语言包。' },
           h(Toggle, {
             label: '读取画面文字',
@@ -723,6 +890,8 @@ window.__ModuleLoader__.load({
               })))
           : null,
 
+        h(SectionMark, { title: '唤醒与提醒', hint: '什么时候叫醒我、带上多少上下文' }),
+
         h(Row, {
           label: '变化时主动提醒',
           hint: '盯屏检测到画面变化时，主动在对话里发一条消息把我唤醒，让我看一眼并给你一句提示。注意：每条提醒都会触发一轮回答，会消耗 token。条数上限可在下面关掉，关掉即实时模式。',
@@ -762,6 +931,31 @@ window.__ModuleLoader__.load({
               '唤醒消息里直接带图',
             ))
           : null,
+
+        h(Row, { label: '带上多少语音', hint: '唤醒和吐槽时，把最近多少秒、多少句转写出来的台词一起附上。语音通道没开时这两项不起作用。' },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', maxWidth: '460px' } },
+            h('input', {
+              type: 'number',
+              min: 5,
+              max: 120,
+              step: 5,
+              value: String(draft.values.wakeSpeechSec ?? 15),
+              disabled,
+              onChange: (event) => update('wakeSpeechSec', Number(event.target.value)),
+              style: inputStyle(disabled),
+            }),
+            h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '秒内，最多'),
+            h('input', {
+              type: 'number',
+              min: 1,
+              max: 10,
+              step: 1,
+              value: String(draft.values.wakeSpeechLines ?? 4),
+              disabled,
+              onChange: (event) => update('wakeSpeechLines', Number(event.target.value)),
+              style: inputStyle(disabled),
+            }),
+            h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '句'))),
 
         draft.values.autoNotify === true
           ? h(Row, {
@@ -865,13 +1059,7 @@ window.__ModuleLoader__.load({
             }))
           : null,
 
-        h('div', {
-          style: {
-            display: 'flex', alignItems: 'center', gap: '10px',
-            marginTop: '10px', paddingBottom: '6px',
-            borderBottom: surface.border,
-          },
-        }, h('span', { style: { fontSize: '13px', fontWeight: 600, color: text.primary, letterSpacing: '0.02em' } }, '音频')),
+        h(SectionMark, { title: '声音与语音', hint: '听不听得见，听不听得懂' }),
 
         h(Row, { label: '音频输入', hint: '系统声音用 WASAPI loopback 采游戏音频；选麦克风则采你说话。换设备后点刷新。' },
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: '460px' } },
@@ -1007,13 +1195,71 @@ window.__ModuleLoader__.load({
               })))
           : null,
 
-        h('div', {
-          style: {
-            display: 'flex', alignItems: 'center', gap: '10px',
-            marginTop: '10px', paddingBottom: '6px',
-            borderBottom: surface.border,
-          },
-        }, h('span', { style: { fontSize: '13px', fontWeight: 600, color: text.primary, letterSpacing: '0.02em' } }, '剧情记忆')),
+        (draft.values.asrEngine === 'faster-whisper' || draft.values.asrEngine === 'http-api')
+          ? h(Card, null,
+            h(Row, { label: '热词', hint: '角色名和专有名词，逗号分隔。填了会被当成转写的初始提示，人名最不容易听错；也是自动记人物的线索。最多 20 个，每个至少 2 个字。' },
+              h('input', {
+                type: 'text',
+                value: String(draft.values.asrHotwords || ''),
+                placeholder: '例如：松崎小百合，唐天香',
+                disabled,
+                onChange: (event) => update('asrHotwords', event.target.value),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '静音判定', hint: 'auto 在装了 Silero 时用它（按人声切句，抗音乐和噪声）；energy 是旧的响度阈值。' },
+              h('select', {
+                value: ['silero', 'energy'].includes(draft.values.asrVad) ? draft.values.asrVad : 'auto',
+                disabled,
+                onChange: (event) => update('asrVad', event.target.value),
+                style: inputStyle(disabled),
+              }, [
+                { value: 'auto', label: 'auto（有 Silero 就用）' },
+                { value: 'silero', label: 'Silero VAD' },
+                { value: 'energy', label: '响度阈值' },
+              ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+
+            draft.values.asrVad === 'energy'
+              ? h(Row, { label: '响度阈值（dB）', hint: '只对响度阈值生效：低于这个分贝的声音当成静音。默认 -42，调高更安静但容易漏台词。' },
+                h('input', {
+                  type: 'number',
+                  min: -80,
+                  max: 0,
+                  step: 1,
+                  value: String(Number.isFinite(draft.values.asrVadThreshold) ? draft.values.asrVadThreshold : -42),
+                  disabled,
+                  onChange: (event) => update('asrVadThreshold', Number(event.target.value)),
+                  style: inputStyle(disabled),
+                }))
+              : null,
+
+            h(Row, { label: '情绪打标', hint: '给每句台词标上情绪（开心/害怕/生气…）。需要 SenseVoice 权重；没有权重只是没有情绪，不影响转写。' },
+              h(Toggle, {
+                label: '标出这句话的情绪',
+                checked: draft.values.asrTags !== false,
+                disabled,
+                onChange: (on) => update('asrTags', on),
+              })),
+
+            h(Row, { label: '声音事件', hint: '识别敲门、脚步、警报这类声音并单独记一条，剧情游戏里它们常常比台词更早给线索。' },
+              h(Toggle, {
+                label: '识别具体的音效',
+                checked: draft.values.asrSounds !== false,
+                disabled,
+                onChange: (on) => update('asrSounds', on),
+              })),
+
+            h(Row, { label: '编造过滤', hint: 'Whisper 遇到音乐和噪声会凭空写出句子（水印、循环音节）。打开后这类转写会被丢掉，不会伪装成台词。' },
+              h(Toggle, {
+                label: '丢掉像是编出来的转写',
+                checked: draft.values.asrArtifactFilter !== false,
+                disabled,
+                onChange: (on) => update('asrArtifactFilter', on),
+              })))
+
+          : null,
+
+        h(SectionMark, { title: '剧情记忆', hint: '一个游戏一个空间' }),
 
         h(Row, { label: '记住剧情', hint: '一个游戏一个空间：谁是谁、发生了什么、还有什么没解开。每条唤醒前都会带上这段摘要，所以它不用每次从一张截图重新认人。记住的内容会写成本地文件。' },
           h(Toggle, {
@@ -1025,6 +1271,14 @@ window.__ModuleLoader__.load({
 
         draft.values.memoryEnabled !== false
           ? [
+            h(Row, { label: '自动记人物', hint: '第一次在名字旁看到某个名字时自动记一条人物。关掉后只记模型主动写的人物；OCR 读到的是文档、热词表而不是剧情时，这一项关掉最干净。' },
+              h(Toggle, {
+                label: '看到新名字就记一条',
+                checked: draft.values.memoryAutoCharacter !== false,
+                disabled,
+                onChange: (on) => update('memoryAutoCharacter', on),
+              })),
+
             h(Row, { label: '记忆空间', hint: '一个游戏一个文件夹。留空就从进程名/窗口标题自动取，例如 YourGame。换游戏时改这里，记忆不会串。' },
               h('input', {
                 type: 'text',
@@ -1084,13 +1338,7 @@ window.__ModuleLoader__.load({
             onChange: (on) => update('decisionLog', on),
           })),
 
-        h('div', {
-          style: {
-            display: 'flex', alignItems: 'center', gap: '10px',
-            marginTop: '10px', paddingBottom: '6px',
-            borderBottom: surface.border,
-          },
-        }, h('span', { style: { fontSize: '13px', fontWeight: 600, color: text.primary, letterSpacing: '0.02em' } }, '记忆参数')),
+        h(SectionMark, { title: '记忆参数', hint: '平时不用动' }),
 
         h(Row, { label: '记忆参数调整', hint: '磁盘保留、事件队列和文字历史属于调参项，平时不用管；打开后才显示具体数值。' },
           h('label', {
@@ -1160,13 +1408,7 @@ window.__ModuleLoader__.load({
           ]
           : null,
 
-        h('div', {
-          style: {
-            display: 'flex', alignItems: 'center', gap: '10px',
-            marginTop: '10px', paddingBottom: '6px',
-            borderBottom: surface.border,
-          },
-        }, h('span', { style: { fontSize: '13px', fontWeight: 600, color: text.primary, letterSpacing: '0.02em' } }, '宠物')),
+        h(SectionMark, { title: '桌宠与吐槽', hint: '谁来说、说到什么程度' }),
 
         h(Row, { label: '显示在哪', hint: '把陪看的一句话交给外部窗口显示：dsh-pet 是现成的桌面宠物；Webhook 留给自建 Live2D，按 JSON 收。' },
           h('select', {
@@ -1347,6 +1589,16 @@ window.__ModuleLoader__.load({
               })))
           : null,
 
+        h(SectionMark, { title: '环境自检', hint: '盯屏开着时，逐段确认链路通不通' }),
+
+        h(Row, {
+          label: '检查当前环境',
+          hint: '一次性检查：盯屏在不在采样、有没有存下帧、OCR 读没读到字、系统声音在不在采、ASR 有没有转出句子。只读，不改配置，也不替你开盯屏。',
+        },
+          h(SelfCheck, null)),
+
+        h(SectionBreak, null),
+
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
           h('button', {
             type: 'button',
@@ -1386,7 +1638,7 @@ window.__ModuleLoader__.load({
           ? h('p', { style: { fontSize: '12px', color: text.secondary, marginTop: '10px' } },
             '当前 profile 只读，配置无法在这里保存。')
           : null,
-      )
+      ))
     }
 
     /** Subscribe to a Host form without requiring a particular React version. */
@@ -1451,6 +1703,14 @@ window.__ModuleLoader__.load({
       if (next.asrComputeType === undefined) next.asrComputeType = 'int8_float16'
       if (next.asrLanguage === undefined) next.asrLanguage = 'zh'
       if (next.asrApiUrl === undefined) next.asrApiUrl = ''
+      if (next.asrHotwords === undefined) next.asrHotwords = ''
+      if (!['silero', 'energy'].includes(next.asrVad)) next.asrVad = 'auto'
+      if (!Number.isFinite(next.asrVadThreshold)) next.asrVadThreshold = -42
+      if (next.asrTags === undefined) next.asrTags = true
+      if (next.asrSounds === undefined) next.asrSounds = true
+      if (next.asrArtifactFilter === undefined) next.asrArtifactFilter = true
+      if (!Number.isFinite(next.wakeSpeechSec)) next.wakeSpeechSec = 15
+      if (!Number.isFinite(next.wakeSpeechLines)) next.wakeSpeechLines = 4
       if (next.autoNotify === undefined) next.autoNotify = false
       if (next.notifyMinGapMs === undefined) next.notifyMinGapMs = 45000
       if (next.notifyUnlimited === undefined) next.notifyUnlimited = false
@@ -1484,6 +1744,7 @@ window.__ModuleLoader__.load({
       if (next.useCustomBanterPrompt === undefined) next.useCustomBanterPrompt = false
       if (next.banterPrompt === undefined) next.banterPrompt = ''
       if (next.memoryEnabled === undefined) next.memoryEnabled = true
+      if (next.memoryAutoCharacter === undefined) next.memoryAutoCharacter = true
       if (next.memorySpace === undefined) next.memorySpace = ''
       if (!Number.isFinite(next.memoryWritesPer10Min)) next.memoryWritesPer10Min = 3
       return { values: next, dirty: false }
@@ -1518,6 +1779,14 @@ window.__ModuleLoader__.load({
         if (key === 'asrModel' || key === 'asrLanguage' || key === 'asrApiUrl') value = String(value ?? '')
         if (key === 'asrDevice') value = value === 'cpu' ? 'cpu' : 'cuda'
         if (key === 'asrComputeType') value = String(value ?? 'int8_float16')
+        if (key === 'asrHotwords') value = String(value ?? '').trim().slice(0, 400)
+        if (key === 'asrVad') value = ['silero', 'energy'].includes(value) ? value : 'auto'
+        if (key === 'asrVadThreshold') value = clamp(Number(value), -80, 0, -42)
+        if (key === 'asrTags') value = value !== false
+        if (key === 'asrSounds') value = value !== false
+        if (key === 'asrArtifactFilter') value = value !== false
+        if (key === 'wakeSpeechSec') value = clamp(Number(value), 5, 120, 15)
+        if (key === 'wakeSpeechLines') value = clamp(Number(value), 1, 10, 4)
         if (key === 'autoNotify') value = value === true
         if (key === 'keepFrames') value = clamp(Number(value), 1, 200, 60)
         if (key === 'frameHistory') value = clamp(Number(value), 2, 200, 60)
@@ -1548,6 +1817,7 @@ window.__ModuleLoader__.load({
         if (key === 'useCustomBanterPrompt') value = value === true
         if (key === 'banterPrompt') value = String(value ?? '').slice(0, 300)
         if (key === 'memoryEnabled') value = value !== false
+        if (key === 'memoryAutoCharacter') value = value !== false
         if (key === 'memorySpace') value = String(value ?? '').trim().slice(0, 40)
         if (key === 'memoryWritesPer10Min') value = clamp(Number(value), 1, 20, 3)
         if (key === 'notifyMinGapMs') value = Math.max(0, Math.min(3600000, Number(value) || 0))

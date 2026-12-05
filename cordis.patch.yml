@@ -36,6 +36,16 @@
         asrApiUrl: ''
         asrApiKeyEnv: ''
         asrVadThreshold: -42
+        # Hearing tags: emotion + acoustic event per utterance (SenseVoice ONNX),
+        # discrete sound events (AudioSet tagger), and the gate that decides what
+        # reaches the transcriber. All of them degrade to "off" when the weights
+        # in asr/models are missing — never to "no transcription".
+        asrTags: true
+        asrSounds: true
+        asrVad: auto
+        asrArtifactFilter: true
+        asrTagModel: ''
+        asrSoundModel: ''
         # Names the transcriber should get right (ASR prompt + auto-memory hints).
         asrHotwords: ''
         # OCR band inside the captured window (fractions), or an explicit pixel

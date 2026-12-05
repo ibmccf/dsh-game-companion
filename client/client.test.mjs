@@ -231,10 +231,13 @@ accepted = { ...accepted, showMemorySettings: true }
 for (const listener of listeners) listener()
 const memoryTree = render(() => tab.component(), false)
 const visibleWhenOn = collectText(memoryTree).includes('磁盘保留帧数')
-const sections = ['画面', '音频', '记忆参数'].map(label => collectText(memoryTree).includes(label))
-console.log('memory hidden by default:', hiddenByDefault, '| visible when on:', visibleWhenOn, '| sections:', sections.join(','))
+const sectionTitles = ['画面与采样', '画面文字（OCR）', '唤醒与提醒', '声音与语音', '剧情记忆', '记忆参数', '桌宠与吐槽', '环境自检']
+const sections = sectionTitles.map(label => collectText(memoryTree).includes(label))
+const boxes = findAll(memoryTree, 'section').length
+console.log('memory hidden by default:', hiddenByDefault, '| visible when on:', visibleWhenOn, '| sections:', sections.join(','), '| boxes:', boxes)
 if (!hiddenByDefault || !visibleWhenOn) throw new Error('memory settings gate failed')
 if (sections.some(present => !present)) throw new Error('section headers missing')
+if (boxes !== sectionTitles.length) throw new Error(`expected ${sectionTitles.length} section boxes, got ${boxes}`)
 
 // 自定义唤醒提示词：先开唤醒，再开自定义，textarea 才出现。
 accepted = { ...accepted, autoNotify: true }
