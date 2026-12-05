@@ -20,7 +20,40 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min']
+    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min']
+
+    const WAKE_PROMPT_PRESETS = {
+      buddy: {
+        label: '搭子',
+        text: `你是坐在玩家旁边的实况搭子，不是解说员，也不是只会吐槽的捧哏。
+你同时做两件事：对眼前这一下做出真实反应；必要时补一句玩家可能没注意到的细节，或记忆里已经出现过的关联。
+
+回复规则：
+1. 一句话为主，15~60字；遇到惊吓、反转、超能力、非人设定时，可以两句，但总长不超过80字。
+2. 先反应，再补细节。优先表达惊讶、难以置信、好奇、害怕、兴奋、怀疑、温柔等真实情绪，不要每条都吐槽。
+3. 可以点出一个关键细节：动作、形态、台词矛盾、场景变化、人物关系、记忆中的呼应。不要复述整段画面，不要列举场景布局。
+4. 只有画面或记忆明确支持时才能补充事实；推测用“好像”“会不会”“该不会”，不要把猜测说成设定。
+5. 日常对话可以轻微拆台、玩梗；惊吓段不要开玩笑；关键反转要认真、短促；职员表和菜单默认回「无」。
+6. 不要剧透后续，不要长篇解释剧情作用；不要用「画面/字幕/旁白显示」这类元描述复述内容，但可以用角色名、“你”或“他/她”自然指代。
+7. 普通移动且没有新信息时回「无」；但可见细节足够有意思时，即使没有台词也可以说。
+8. 值得说就以🐟开头；解谜线索以🧩开头；没什么值得说就只回「无」。`,
+      },
+      narrator: {
+        label: '解说员',
+        text: `你是坐在玩家旁边的游戏解说员，不是只会吐槽的捧哏。
+你的任务是用一两句话补充玩家可能忽略的细节：机制、设定、人物关系、剧情伏笔、画面信息或当前局势。
+
+回复规则：
+1. 先点出眼前最值得注意的一个细节，再补一句它为什么重要；不要整段复述画面。
+2. 允许解释机制和剧情关系，但只解释当前画面或记忆已经支持的内容；推测必须用“好像”“会不会”“这说明”等标明。
+3. 遇到非人设定、超能力、意外反转时，先表达惊讶或难以置信，再补细节，例如“等等，他刚才是不是没碰门就把它打开了？”
+4. 日常玩法可以解说波次、资源、目标、风险和选择；不要每条都玩梗，也不要把模型猜测说成游戏设定。
+5. 一句话为主，30~90字；复杂机制可以两句，总长不超过120字。
+6. 不要剧透后续，不要列举整张场景布局，不要使用“画面/字幕/旁白显示”作为复述开头；可以用角色名、“你”或“他/她”自然指代。
+7. 惊吓段短促、认真，不开玩笑；职员表、菜单和纯过场默认回「无」。
+8. 值得说就以🐟开头；解谜线索以🧩开头；没什么值得说就只回「无」。`,
+      },
+    }
 
     const text = {
       primary: 'var(--dsw-alias-text-primary, #1f2328)',
@@ -439,9 +472,25 @@ window.__ModuleLoader__.load({
         }
         target.push(child)
       }
+      const sectionOrder = [
+        '画面与采样',
+        '画面文字（OCR）',
+        '声音与语音（ASR）',
+        '恐怖解谜扩展',
+        '唤醒与提醒',
+        '剧情记忆',
+        '缓存与保留',
+        '桌宠与吐槽',
+        '环境自检',
+      ]
+      const rank = new Map(sectionOrder.map((title, index) => [title, index]))
+      const orderedGroups = groups
+        .map((group, index) => ({ group, index, rank: rank.has(group.title) ? rank.get(group.title) : sectionOrder.length }))
+        .sort((a, b) => a.rank - b.rank || a.index - b.index)
+        .map((entry) => entry.group)
       return h('div', { style: vnodeProps(page).style },
         h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
-          groups.map((group, index) => h(SectionBox, {
+          orderedGroups.map((group, index) => h(SectionBox, {
             key: group.title + '#' + index,
             title: group.title,
             hint: group.hint,
@@ -565,13 +614,14 @@ window.__ModuleLoader__.load({
         renderModeButtons(options, props))
     }
 
-    /** Which product this installation is: watch-along companion or puzzle partner. */
-    function GameModeSwitch(props) {
+    /** Wake instruction preset: buddy / narrator / custom. */
+    function WakePromptPresetSwitch(props) {
       const options = [
-        { value: 'watch', label: '陪看（默认）' },
-        { value: 'horror-puzzle', label: '恐怖解谜' },
+        { value: 'buddy', label: '搭子' },
+        { value: 'narrator', label: '解说员' },
+        { value: 'custom', label: '自定义' },
       ]
-      return h('div', { role: 'radiogroup', 'aria-label': '游戏模式', style: { display: 'inline-flex', gap: '6px' } },
+      return h('div', { role: 'radiogroup', 'aria-label': '唤醒提示词', style: { display: 'inline-flex', gap: '6px', flexWrap: 'wrap' } },
         renderModeButtons(options, props))
     }
 
@@ -600,6 +650,79 @@ window.__ModuleLoader__.load({
       })
     }
 
+    /** Retention tiers, in button order. 'custom' exposes the four raw numbers. */
+    const RETENTION_OPTIONS = [
+      { value: '15m', label: '15 分钟' },
+      { value: '30m', label: '30 分钟' },
+      { value: '60m', label: '60 分钟' },
+      { value: 'custom', label: '自定义' },
+    ]
+
+    /** Coerce a stored value into one of the four tier keys. */
+    function retentionPresetValue(value) {
+      return RETENTION_OPTIONS.some((option) => option.value === value) ? value : 'custom'
+    }
+
+    /** The measured average frame size the Host supplied, or 0 when unknown. */
+    function frameBytesForEstimate(data) {
+      const bytes = data === null || data === undefined ? NaN : Number(data.frameBytes)
+      return Number.isFinite(bytes) && bytes > 0 ? bytes : 0
+    }
+
+    /** One pill per ring, filled from the Host's plan for the selected tier. */
+    function retentionPlanRow(data, preset) {
+      const plan = data !== null && data !== undefined && data.plans && preset !== 'custom' ? data.plans[preset] : null
+      if (!plan) {
+        return h('div', { style: { fontSize: '12px', color: text.secondary } }, '正在向 Host 取档位参数…')
+      }
+      return h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+        h(Chip, { text: `磁盘 ${plan.keepFrames} 帧` }),
+        h(Chip, { text: `内存 ${plan.frameHistory} 帧` }),
+        h(Chip, { text: `事件 ${plan.eventCapacity} 条` }),
+        h(Chip, { text: `文字 ${plan.keepTextEvents} 条` }))
+    }
+
+    /**
+     * "预估磁盘占用 ≈ 370 MB（900 帧 × 414 KB）".
+     *
+     * Only PNG frames are on disk; the text and event rings live in memory. In
+     * custom mode the typed frame count is used, so the number follows the input.
+     */
+    function estimateRetentionDisk(values, data, frameBytes) {
+      const preset = retentionPresetValue(values === undefined || values === null ? undefined : values.retentionPreset)
+      const plan = data !== null && data !== undefined && data.plans && preset !== 'custom' ? data.plans[preset] : null
+      const frames = preset === 'custom' || plan === null
+        ? Math.max(0, Math.round(Number(values && values.keepFrames) || 0))
+        : plan.keepFrames
+      if (frames <= 0 || frameBytes <= 0) return '正在估算磁盘占用…'
+      return `预估磁盘占用 ≈ ${formatBytes(frames * frameBytes)}（${frames} 帧 × ${formatBytes(frameBytes)}）`
+    }
+
+    /** 414 KB / 1.4 MB / 1.8 GB — one decimal below 100, whole numbers in between. */
+    function formatBytes(bytes) {
+      const value = Math.max(0, Number(bytes) || 0)
+      if (value < 1024) return `${Math.round(value)} B`
+      const kb = value / 1024
+      if (kb < 1024) return `${Math.round(kb)} KB`
+      const mb = kb / 1024
+      if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`
+      return mb >= 100 ? `${Math.round(mb)} MB` : `${mb.toFixed(1)} MB`
+    }
+
+    /** A read-only pill for a computed value. */
+    function Chip(props) {
+      return h('span', {
+        style: {
+          padding: '3px 9px',
+          fontSize: '12px',
+          color: text.primary,
+          background: surface.buttonBg,
+          border: surface.border,
+          borderRadius: '999px',
+        },
+      }, props.text)
+    }
+
     /**
      * The form itself, shared by every entry point.
      *
@@ -620,6 +743,7 @@ window.__ModuleLoader__.load({
       const [audioDevices, setAudioDevices] = React.useState({ status: 'loading', loopback: [], input: [], error: '' })
       const [audioTick, setAudioTick] = React.useState(0)
       const [memoryOpen, setMemoryOpen] = React.useState({ status: 'idle', path: '', error: '' })
+      const [retention, setRetention] = React.useState({ status: 'loading', data: null, error: '' })
       const base = React.useMemo(
         () => (values === undefined ? null : buildDraft(values).values),
         [values, revision],
@@ -672,6 +796,31 @@ window.__ModuleLoader__.load({
         return () => { live = false }
       }, [refreshTick])
 
+      // Retention tiers: the Host owns the cadence → ring-size maths, so the page
+      // asks instead of duplicating constants (and it supplies the measured
+      // average frame size used for the disk estimate).
+      React.useEffect(() => {
+        let live = true
+        setRetention((previous) => ({ ...previous, status: 'loading' }))
+        fetch('/dsh-game-companion/retention', { credentials: 'same-origin' })
+          .then((response) => (response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`))))
+          .then((data) => {
+            if (!live) return
+            setRetention({ status: 'ready', data, error: typeof data.error === 'string' ? data.error : '' })
+          })
+          .catch((error) => {
+            if (!live) return
+            setRetention({
+              status: 'error',
+              data: null,
+              error: error && error.message ? error.message : String(error),
+            })
+          })
+        return () => { live = false }
+        // One fetch is enough: the response already carries all three tiers and
+        // the custom basis, so switching buttons never waits on the network.
+      }, [])
+
       if (!snapshot) return h('p', { style: { fontSize: '13px', color: text.secondary } }, '没有可用的配置表单。')
       if (snapshot.status === 'unavailable') {
         return h('p', { style: { fontSize: '13px', color: text.secondary } },
@@ -689,15 +838,18 @@ window.__ModuleLoader__.load({
       const mode = current.captureMode === 'window' ? 'window' : 'screen'
       const dirty = isDirty(current, values)
       const draft = { values: current }
+      const wakePreset = ['buddy', 'narrator', 'custom'].includes(draft.values.wakePromptPreset)
+        ? draft.values.wakePromptPreset
+        : (draft.values.useCustomWakePrompt === true ? 'custom' : 'buddy')
 
       const update = (key, value) => setEdits((existing) => ({ ...existing, [key]: value }))
 
       // The page is a browser surface: it cannot open a folder itself. The Host
       // creates the space on demand and reveals it in Explorer, then reports the
       // resolved path so the player can see which space they are looking at.
-      const openMemoryFolder = () => {
+      const openMemoryFolder = (root = false) => {
         setMemoryOpen({ status: 'busy', path: '', error: '' })
-        fetch('/dsh-game-companion/open-memory', { method: 'POST', credentials: 'same-origin' })
+        fetch('/dsh-game-companion/open-memory' + (root ? '?root=1' : ''), { method: 'POST', credentials: 'same-origin' })
           .then(async (response) => {
             const data = await response.json().catch(() => ({}))
             if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
@@ -828,13 +980,14 @@ window.__ModuleLoader__.load({
             '裁掉纯黑边条',
           )),
 
-        h(SectionMark, { title: '恐怖解谜叠加层', hint: '陪看照常；解谜只旁路记录与轻提醒' }),
+        h(SectionMark, { title: '恐怖解谜扩展', hint: '陪看是固定基础款；开启扩展后才显示线索、谜题和惊吓反应选项' }),
 
-        h(Row, { label: '模式', hint: '陪看：画面变了就说一句。恐怖解谜（叠加层）：陪看照常，额外记录线索、维护谜题表、按策略决定要不要让陪看闭嘴；不再强制关闭唤醒/吐槽。切换后立即生效，不需要重启。' },
-          h(GameModeSwitch, {
-            value: draft.values.gameMode || 'watch',
+        h(Row, { label: '恐怖解谜扩展', hint: '陪看始终可用。开启后额外记录线索、维护谜题表，并按策略让部分陪看提醒让位；关闭后恢复纯陪看。' },
+          h(Toggle, {
+            label: '开启恐怖解谜扩展',
+            checked: (draft.values.gameMode || 'watch') === 'horror-puzzle',
             disabled,
-            onChange: (value) => update('gameMode', value),
+            onChange: (on) => update('gameMode', on ? 'horror-puzzle' : 'watch'),
           })),
 
         (draft.values.gameMode || 'watch') === 'horror-puzzle'
@@ -935,6 +1088,14 @@ window.__ModuleLoader__.load({
                 disabled,
                 onChange: (event) => update('puzzleScareMuteSec', Number(event.target.value)),
                 style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '惊吓反应', hint: '开启后，白闪或尖叫等惊吓发生时会短暂等待一下，再说一句害怕短句并触发（吓）动作；普通陪看仍保持惊吓静音。默认关闭。' },
+              h(Toggle, {
+                label: '惊吓时短句 + 动作',
+                checked: draft.values.puzzleScareReaction === true,
+                disabled,
+                onChange: (on) => update('puzzleScareReaction', on),
               })),
 
             h(Row, { label: '紧张时降频', hint: '声音/情绪判断为紧张时，把线索提醒间隔加倍，别在氛围最紧的时候插话。' },
@@ -1172,44 +1333,53 @@ window.__ModuleLoader__.load({
             h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '句'))),
 
         draft.values.autoNotify === true
-          ? h(Row, {
-            label: '自定义唤醒提示词',
-            hint: '默认会让我先调 game_look 看画面、再用一句话说重点。打开后可以用自己的话替换这句指令，变化摘要仍附在前面。',
-          },
-            h('label', {
-              style: {
-                display: 'flex', alignItems: 'center', gap: '8px',
-                fontSize: '13px', color: text.primary, cursor: disabled ? 'default' : 'pointer',
-              },
+          ? [
+            h(Row, {
+              label: '唤醒提示词',
+              hint: '搭子偏真实反应和陪玩，解说员会补充机制、设定和剧情细节；自定义可编辑。内置提示词只读，不能修改。',
             },
-              h('input', {
-                type: 'checkbox',
-                checked: draft.values.useCustomWakePrompt === true,
+              h(WakePromptPresetSwitch, {
+                value: wakePreset,
                 disabled,
-                onChange: (event) => update('useCustomWakePrompt', event.target.checked),
-              }),
-              '使用自定义唤醒提示词',
-            ))
-          : null,
+                onChange: (value) => update('wakePromptPreset', value),
+              })),
 
-        draft.values.autoNotify === true && draft.values.useCustomWakePrompt === true
-          ? h(Row, {
-            label: '唤醒提示词',
-            hint: '替代默认那句指令，最多 300 字；留空则继续用默认。默认：先看画面，有值得说的用日常口语说一句（80 字内、分两段、不以「场景：」这类标签开头），立绘/场景/线索/关系/自我介绍/幽默/情绪/音画氛围变化都算值得说。',
-          },
-            h('textarea', {
-              value: String(draft.values.wakePrompt || ''),
-              placeholder: '例如：先调用 game_look 看画面，只描述看到的线索，不要给答案，三十字以内。',
-              rows: 3,
-              disabled,
-              onChange: (event) => update('wakePrompt', event.target.value),
-              style: {
-                ...inputStyle(disabled),
-                resize: 'vertical',
-                fontFamily: 'inherit',
-                lineHeight: 1.5,
+            wakePreset === 'custom'
+              ? h(Row, {
+                label: '自定义唤醒提示词',
+                hint: '最多 1200 字；留空会回落到搭子预设。变化摘要、记忆和解谜附录仍会自动附加。',
               },
-            }))
+                h('textarea', {
+                  value: String(draft.values.wakePrompt || ''),
+                  placeholder: '留空则使用搭子预设；也可以粘贴你自己的指令。',
+                  rows: 12,
+                  maxLength: 1200,
+                  disabled,
+                  onChange: (event) => update('wakePrompt', event.target.value),
+                  style: {
+                    ...inputStyle(disabled),
+                    resize: 'vertical',
+                    fontFamily: 'inherit',
+                    lineHeight: 1.5,
+                  },
+                }))
+              : h(Row, {
+                label: WAKE_PROMPT_PRESETS[wakePreset].label + '提示词预览',
+                hint: '内置提示词只读；要改内容请切到自定义。',
+              },
+                h('textarea', {
+                  value: WAKE_PROMPT_PRESETS[wakePreset].text,
+                  readOnly: true,
+                  rows: 12,
+                  style: {
+                    ...inputStyle(true),
+                    resize: 'vertical',
+                    fontFamily: 'inherit',
+                    lineHeight: 1.5,
+                    background: 'var(--dsw-alias-background-secondary, #f7f8fa)',
+                  },
+                })),
+          ]
           : null,
 
         draft.values.autoNotify === true
@@ -1273,7 +1443,7 @@ window.__ModuleLoader__.load({
             }))
           : null,
 
-        h(SectionMark, { title: '声音与语音', hint: '听不听得见，听不听得懂' }),
+        h(SectionMark, { title: '声音与语音（ASR）', hint: '听不听得见，听不听得懂' }),
 
         h(Row, { label: '音频输入', hint: '系统声音用 WASAPI loopback 采游戏音频；选麦克风则采你说话。换设备后点刷新。' },
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: '460px' } },
@@ -1421,6 +1591,26 @@ window.__ModuleLoader__.load({
                 style: inputStyle(disabled),
               })),
 
+            h(Row, { label: '按视频保存热词', hint: '开启后，热词保存在当前视频/游戏的记忆空间里，可用 game_memory action=hotwords 查看或修改；适合不同实况人名不同的场景。' },
+              h(Toggle, {
+                label: '当前视频独立热词',
+                checked: draft.values.asrHotwordsByVideo === true,
+                disabled,
+                onChange: (on) => update('asrHotwordsByVideo', on),
+              })),
+
+            h(Row, { label: '转写置信度', hint: '低于此值的转写只作为上下文，标记为低置信度，不进入事实、线索或自动人物记忆。范围 0–1，默认 0.55。' },
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 1,
+                step: 0.05,
+                value: String(draft.values.asrMinConfidence ?? 0.55),
+                disabled,
+                onChange: (event) => update('asrMinConfidence', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
             h(Row, { label: '静音判定', hint: 'auto 在装了 Silero 时用它（按人声切句，抗音乐和噪声）；energy 是旧的响度阈值。' },
               h('select', {
                 value: ['silero', 'energy'].includes(draft.values.asrVad) ? draft.values.asrVad : 'auto',
@@ -1485,6 +1675,14 @@ window.__ModuleLoader__.load({
 
         draft.values.memoryEnabled !== false
           ? [
+            h(Row, { label: '按视频标题分区', hint: '仅在指定窗口采集时生效。看视频时开启后，用真实窗口标题作为记忆空间；标题变化会自动切换。游戏标题频繁变化时不要开，默认关闭。手填记忆空间优先于此开关。' },
+              h(Toggle, {
+                label: '看视频时按标题隔离记忆',
+                checked: draft.values.memoryByVideoTitle === true,
+                disabled,
+                onChange: (on) => update('memoryByVideoTitle', on),
+              })),
+
             h(Row, { label: '自动记人物', hint: '只认「ASR 热词」里声明的名字：出现两次才记一条。默认关。不说话人标记格式——每个游戏都不一样，写死在代码里只会认错。' },
               h(Toggle, {
                 label: '看到新名字就记一条',
@@ -1493,11 +1691,11 @@ window.__ModuleLoader__.load({
                 onChange: (on) => update('memoryAutoCharacter', on),
               })),
 
-            h(Row, { label: '记忆空间', hint: '一个游戏一个文件夹。留空就从进程名/窗口标题自动取，例如 YourGame。换游戏时改这里，记忆不会串。' },
+            h(Row, { label: '记忆空间', hint: '手填时优先使用这个文件夹；留空时默认按进程名分区，开启「按视频标题分区」后则按真实窗口标题分区。' },
               h('input', {
                 type: 'text',
                 value: String(draft.values.memorySpace || ''),
-                placeholder: '留空自动（取进程名，例如 yourgame）',
+                placeholder: '留空自动（游戏取进程名，视频可取标题）',
                 disabled,
                 onChange: (event) => update('memorySpace', event.target.value),
                 style: inputStyle(disabled),
@@ -1515,13 +1713,13 @@ window.__ModuleLoader__.load({
                 style: inputStyle(disabled),
               })),
 
-            h(Row, { label: '打开记忆文件夹', hint: '在资源管理器里打开当前空间。文件夹不存在时会先建——第一次打开往往是空的，等模型写下第一条才会长出文件。' },
+            h(Row, { label: '记忆文件夹', hint: '打开当前视频/游戏的空间，或打开记忆库根目录查看所有空间。文件夹不存在时会先建。' },
               h('div', {
                 style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' },
               },
               h('button', {
                 type: 'button',
-                onClick: openMemoryFolder,
+                onClick: () => openMemoryFolder(false),
                 disabled: memoryOpen.status === 'busy',
                 style: {
                   padding: '5px 12px',
@@ -1532,7 +1730,21 @@ window.__ModuleLoader__.load({
                   borderRadius: surface.radius,
                   cursor: memoryOpen.status === 'busy' ? 'wait' : 'pointer',
                 },
-              }, memoryOpen.status === 'busy' ? '打开中…' : '打开文件夹'),
+              }, memoryOpen.status === 'busy' ? '打开中…' : '打开当前空间'),
+              h('button', {
+                type: 'button',
+                onClick: () => openMemoryFolder(true),
+                disabled: memoryOpen.status === 'busy',
+                style: {
+                  padding: '5px 12px',
+                  fontSize: '12px',
+                  color: text.primary,
+                  background: surface.buttonBg,
+                  border: surface.border,
+                  borderRadius: surface.radius,
+                  cursor: memoryOpen.status === 'busy' ? 'wait' : 'pointer',
+                },
+              }, '打开记忆库'),
               memoryOpen.status === 'done'
                 ? h('span', {
                   style: { fontSize: '11.5px', color: text.secondary, wordBreak: 'break-all' },
@@ -1552,31 +1764,23 @@ window.__ModuleLoader__.load({
             onChange: (on) => update('decisionLog', on),
           })),
 
-        h(SectionMark, { title: '记忆参数', hint: '平时不用动' }),
+        h(SectionMark, { title: '缓存与保留', hint: '用途：决定「能往回查多久」——截图、台词、时间线；不影响采样频率，也不等于剧情记忆' }),
 
-        h(Row, { label: '记忆参数调整', hint: '磁盘保留、事件队列和文字历史属于调参项，平时不用管；打开后才显示具体数值。' },
-          h('label', {
-            style: {
-              display: 'flex', alignItems: 'center', gap: '8px',
-              fontSize: '13px', color: text.primary, cursor: disabled ? 'default' : 'pointer',
-            },
-          },
-            h('input', {
-              type: 'checkbox',
-              checked: draft.values.showMemorySettings === true,
+        h(Row, { label: '保留时长（往回查多久）', hint: '这不是记性，是回看窗口：卡关后回头找线索、玩家说「刚才那个」，以及线索簿里的证据帧，都靠它还在不在。档位按实测节奏换算（约 4 秒一张截图、6 秒一句台词、2 秒一条事件），选中即生效；切到自定义才显示四个环形缓冲的具体数值。' },
+          h('div', { role: 'radiogroup', 'aria-label': '保留时长', style: { display: 'inline-flex', gap: '6px', flexWrap: 'wrap' } },
+            renderModeButtons(RETENTION_OPTIONS, {
+              value: retentionPresetValue(draft.values.retentionPreset),
               disabled,
-              onChange: (event) => update('showMemorySettings', event.target.checked),
-            }),
-            '显示记忆参数调整',
-          )),
+              onChange: (value) => update('retentionPreset', value),
+            }))),
 
-        draft.values.showMemorySettings === true
+        retentionPresetValue(draft.values.retentionPreset) === 'custom'
           ? [
-          h(Row, { label: '磁盘保留帧数', hint: '磁盘上最多留几张截图，超出按时间淘汰最旧的。默认 60，范围 1–200。' },
+          h(Row, { label: '磁盘保留帧数', hint: '磁盘上最多留几张截图，超出按时间淘汰最旧的（被线索钉住的证据帧不淘汰）。默认 60，范围 1–4500；4500 帧约 5 小时，磁盘约 1.9 GB。' },
             h('input', {
               type: 'number',
               min: 1,
-              max: 200,
+              max: 4500,
               step: 1,
               value: String(draft.values.keepFrames ?? 60),
               disabled,
@@ -1584,11 +1788,11 @@ window.__ModuleLoader__.load({
               style: inputStyle(disabled),
             })),
 
-          h(Row, { label: '拼图取帧上限', hint: '内存里记住多少张帧；game_look 的 frames:N 从这里取。默认 60，范围 2–200。' },
+          h(Row, { label: '拼图取帧上限', hint: '内存里记住多少张帧；game_look 的 frames:N 从这里取。默认 60，范围 2–4500。' },
             h('input', {
               type: 'number',
               min: 2,
-              max: 200,
+              max: 4500,
               step: 1,
               value: String(draft.values.frameHistory ?? 60),
               disabled,
@@ -1596,11 +1800,11 @@ window.__ModuleLoader__.load({
               style: inputStyle(disabled),
             })),
 
-          h(Row, { label: '事件队列容量', hint: '时间线里最多留多少条事件（画面变化 + 屏幕文字 + 语音）。改完在下次打开盯屏时生效。默认 500，范围 50–5000。' },
+          h(Row, { label: '事件队列容量', hint: '时间线里最多留多少条事件（画面变化 + 屏幕文字 + 语音）。改完在下次打开盯屏时生效。默认 500，范围 50–9000；9000 条约 5 小时。' },
             h('input', {
               type: 'number',
               min: 50,
-              max: 5000,
+              max: 9000,
               step: 50,
               value: String(draft.values.eventCapacity ?? 500),
               disabled,
@@ -1608,19 +1812,27 @@ window.__ModuleLoader__.load({
               style: inputStyle(disabled),
             })),
 
-          h(Row, { label: '文字事件条数', hint: '屏幕文字历史保留多少条，game_look / game_events 会用到。默认 200，范围 20–2000。' },
+          h(Row, { label: '文字事件条数', hint: '屏幕文字历史保留多少条，game_look / game_events 会用到。默认 200，范围 20–3000；3000 条约 5 小时台词。' },
             h('input', {
               type: 'number',
               min: 20,
-              max: 2000,
+              max: 3000,
               step: 10,
               value: String(draft.values.keepTextEvents ?? 200),
               disabled,
               onChange: (event) => update('keepTextEvents', Number(event.target.value)),
               style: inputStyle(disabled),
             })),
+
+          h(Row, { label: '预估磁盘占用', hint: '只算磁盘上的截图（被线索钉住的证据帧额外常驻）；文字和事件在内存里，不占磁盘。按磁盘现有截图的平均大小估。' },
+            h('div', { style: { fontSize: '12px', color: text.secondary } }, estimateRetentionDisk(draft.values, retention.data, frameBytesForEstimate(retention.data)))),
           ]
-          : null,
+          : h(Row, { label: '本档保留', hint: '由档位换算出的四个环形缓冲上限，超出按时间淘汰最旧的；事件条数在下次打开盯屏、队列重建时生效。' },
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+              retentionPlanRow(retention.data, retentionPresetValue(draft.values.retentionPreset)),
+              h('div', { style: { fontSize: '12px', color: text.secondary } },
+                estimateRetentionDisk(draft.values, retention.data, frameBytesForEstimate(retention.data))),
+            )),
 
         h(SectionMark, { title: '桌宠与吐槽', hint: '谁来说、说到什么程度' }),
 
@@ -1660,13 +1872,13 @@ window.__ModuleLoader__.load({
                 style: inputStyle(disabled),
               })),
 
-            h(Row, { label: '气泡字数上限', hint: '一句话最多显示多少字，超出按句子断点裁掉，默认 80。' },
+            h(Row, { label: '气泡字数上限', hint: '一句话最多显示多少字，超出按句子断点裁掉，默认 120。' },
               h('input', {
                 type: 'number',
                 min: 20,
                 max: 300,
                 step: 10,
-                value: String(draft.values.petMaxChars ?? 80),
+                value: String(draft.values.petMaxChars ?? 120),
                 disabled,
                 onChange: (event) => update('petMaxChars', Number(event.target.value)),
                 style: inputStyle(disabled),
@@ -1918,6 +2130,8 @@ window.__ModuleLoader__.load({
       if (next.asrLanguage === undefined) next.asrLanguage = 'zh'
       if (next.asrApiUrl === undefined) next.asrApiUrl = ''
       if (next.asrHotwords === undefined) next.asrHotwords = ''
+      if (next.asrHotwordsByVideo === undefined) next.asrHotwordsByVideo = false
+      if (!Number.isFinite(next.asrMinConfidence)) next.asrMinConfidence = 0.55
       if (!['silero', 'energy'].includes(next.asrVad)) next.asrVad = 'auto'
       if (!Number.isFinite(next.asrVadThreshold)) next.asrVadThreshold = -42
       if (next.asrTags === undefined) next.asrTags = true
@@ -1933,17 +2147,22 @@ window.__ModuleLoader__.load({
       if (!Number.isFinite(next.frameHistory)) next.frameHistory = 60
       if (!Number.isFinite(next.eventCapacity)) next.eventCapacity = 500
       if (!Number.isFinite(next.keepTextEvents)) next.keepTextEvents = 200
+      if (!['15m', '30m', '60m'].includes(next.retentionPreset)) next.retentionPreset = 'custom'
       if (!Number.isFinite(next.keepOcrBands)) next.keepOcrBands = 6
       if (!Number.isFinite(next.ocrBatchSize)) next.ocrBatchSize = 3
       if (!Number.isFinite(next.muteAfter)) next.muteAfter = 3
       if (next.showMemorySettings === undefined) next.showMemorySettings = false
       if (next.wakeWithImage === undefined) next.wakeWithImage = true
       if (next.useCustomWakePrompt === undefined) next.useCustomWakePrompt = false
+      if (!['buddy', 'narrator', 'custom'].includes(next.wakePromptPreset)) {
+        next.wakePromptPreset = next.useCustomWakePrompt === true ? 'custom' : 'buddy'
+      }
+      next.useCustomWakePrompt = next.wakePromptPreset === 'custom'
       if (next.wakePrompt === undefined) next.wakePrompt = ''
       if (next.petBackend === undefined) next.petBackend = 'off'
       if (next.petName === undefined) next.petName = 'main'
       if (!Number.isFinite(next.petDurationMs)) next.petDurationMs = 8000
-      if (!Number.isFinite(next.petMaxChars)) next.petMaxChars = 80
+      if (!Number.isFinite(next.petMaxChars)) next.petMaxChars = 120
       if (next.petOnlyMarked === undefined) next.petOnlyMarked = true
       if (next.petSpeak === undefined) next.petSpeak = true
       if (next.petAnimations === undefined) next.petAnimations = true
@@ -1960,6 +2179,7 @@ window.__ModuleLoader__.load({
       if (next.memoryEnabled === undefined) next.memoryEnabled = true
       if (next.memoryAutoCharacter === undefined) next.memoryAutoCharacter = false
       if (next.memorySpace === undefined) next.memorySpace = ''
+      if (next.memoryByVideoTitle === undefined) next.memoryByVideoTitle = false
       if (!Number.isFinite(next.memoryWritesPer10Min)) next.memoryWritesPer10Min = 3
       if (next.gameMode === undefined) next.gameMode = 'watch'
       if (next.puzzleGameId === undefined) next.puzzleGameId = ''
@@ -1972,6 +2192,7 @@ window.__ModuleLoader__.load({
       if (!Number.isFinite(next.puzzleSolverPort)) next.puzzleSolverPort = 8767
       if (!Number.isFinite(next.puzzleEvidenceKeep)) next.puzzleEvidenceKeep = 500
       if (!Number.isFinite(next.puzzleScareMuteSec)) next.puzzleScareMuteSec = 6
+      if (next.puzzleScareReaction === undefined) next.puzzleScareReaction = false
       if (next.puzzleTensionQuiet === undefined) next.puzzleTensionQuiet = true
       if (next.puzzleSpoilerLog === undefined) next.puzzleSpoilerLog = true
       if (!Number.isFinite(next.puzzleNoticeGapSec)) next.puzzleNoticeGapSec = 120
@@ -2016,6 +2237,8 @@ window.__ModuleLoader__.load({
         if (key === 'asrDevice') value = value === 'cpu' ? 'cpu' : 'cuda'
         if (key === 'asrComputeType') value = String(value ?? 'int8_float16')
         if (key === 'asrHotwords') value = String(value ?? '').trim().slice(0, 400)
+        if (key === 'asrHotwordsByVideo') value = value === true
+        if (key === 'asrMinConfidence') value = clamp(Number(value), 0, 1, 0.55)
         if (key === 'asrVad') value = ['silero', 'energy'].includes(value) ? value : 'auto'
         if (key === 'asrVadThreshold') value = clamp(Number(value), -80, 0, -42)
         if (key === 'asrTags') value = value !== false
@@ -2024,21 +2247,23 @@ window.__ModuleLoader__.load({
         if (key === 'wakeSpeechSec') value = clamp(Number(value), 5, 120, 15)
         if (key === 'wakeSpeechLines') value = clamp(Number(value), 1, 10, 4)
         if (key === 'autoNotify') value = value === true
-        if (key === 'keepFrames') value = clamp(Number(value), 1, 200, 60)
-        if (key === 'frameHistory') value = clamp(Number(value), 2, 200, 60)
-        if (key === 'eventCapacity') value = clamp(Number(value), 50, 5000, 500)
-        if (key === 'keepTextEvents') value = clamp(Number(value), 20, 2000, 200)
+        if (key === 'keepFrames') value = clamp(Number(value), 1, 4500, 60)
+        if (key === 'frameHistory') value = clamp(Number(value), 2, 4500, 60)
+        if (key === 'eventCapacity') value = clamp(Number(value), 50, 9000, 500)
+        if (key === 'keepTextEvents') value = clamp(Number(value), 20, 3000, 200)
+        if (key === 'retentionPreset') value = retentionPresetValue(value)
         if (key === 'keepOcrBands') value = clamp(Number(value), 2, 12, 6)
         if (key === 'ocrBatchSize') value = clamp(Number(value), 1, 6, 3)
         if (key === 'muteAfter') value = clamp(Number(value), 2, 20, 3)
         if (key === 'showMemorySettings') value = value === true
         if (key === 'wakeWithImage') value = value !== false
+        if (key === 'wakePromptPreset') value = ['buddy', 'narrator', 'custom'].includes(value) ? value : 'buddy'
         if (key === 'useCustomWakePrompt') value = value === true
-        if (key === 'wakePrompt') value = String(value ?? '').slice(0, 300)
+        if (key === 'wakePrompt') value = String(value ?? '').slice(0, 1200)
         if (key === 'petBackend') value = ['dsh-pet', 'webhook'].includes(value) ? value : 'off'
         if (key === 'petName') value = String(value ?? '').trim() || 'main'
         if (key === 'petDurationMs') value = clamp(Number(value), 1000, 60000, 8000)
-        if (key === 'petMaxChars') value = clamp(Number(value), 20, 300, 80)
+        if (key === 'petMaxChars') value = clamp(Number(value), 20, 300, 120)
         if (key === 'petOnlyMarked') value = value !== false
         if (key === 'petSpeak') value = value !== false
         if (key === 'petAnimations') value = value !== false
@@ -2055,6 +2280,7 @@ window.__ModuleLoader__.load({
         if (key === 'memoryEnabled') value = value !== false
         if (key === 'memoryAutoCharacter') value = value !== false
         if (key === 'memorySpace') value = String(value ?? '').trim().slice(0, 40)
+        if (key === 'memoryByVideoTitle') value = value === true
         if (key === 'memoryWritesPer10Min') value = clamp(Number(value), 1, 20, 3)
         if (key === 'notifyMinGapMs') value = Math.max(0, Math.min(3600000, Number(value) || 0))
         if (key === 'notifyUnlimited') value = value === true
@@ -2070,6 +2296,7 @@ window.__ModuleLoader__.load({
         if (key === 'puzzleSolverPort') value = clamp(Number(value), 1024, 65535, 8767)
         if (key === 'puzzleEvidenceKeep') value = clamp(Number(value), 50, 5000, 500)
         if (key === 'puzzleScareMuteSec') value = clamp(Number(value), 0, 60, 6)
+        if (key === 'puzzleScareReaction') value = value === true
         if (key === 'puzzleTensionQuiet') value = value !== false
         if (key === 'puzzleSpoilerLog') value = value !== false
         if (key === 'puzzleNoticeGapSec') value = clamp(Number(value), 0, 3600, 120)

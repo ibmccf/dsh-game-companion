@@ -41,7 +41,7 @@ import { CaptureAgent } from './lib/agent-client.js'
 import { composeBanterMessage } from './lib/banter.js'
 import { isNoiseLine as isChromeLine, scoreBeat } from './lib/banter-trigger.js'
 import { createPetQueue } from './lib/pet-queue.js'
-import { IDLE_ANIMATIONS, PET_MARKER, PUZZLE_MARKER, TAG_HINT, splitMarker, splitTag } from './lib/pet-tag.js'
+import { IDLE_ANIMATIONS, PET_MARKER, PUZZLE_MARKER, TAG_ANIMATIONS, TAG_HINT, splitMarker, splitTag } from './lib/pet-tag.js'
 import {
   appendEvent,
   formatDigest,
@@ -54,6 +54,7 @@ import {
   upsertThread,
 } from './lib/memory.js'
 import { isSelfEcho } from './lib/echo.js'
+import { cleanMemorySpace, memorySpaceFromVideoTitle } from './lib/memory-space.js'
 import { isClueLine, isFormatNoise, isHostUi } from './lib/text-filters.js'
 import { createCandidateTracker } from './lib/proper-noun.js'
 import { MODE_PUZZLE, resolveMode } from './lib/mode.js'
@@ -69,6 +70,8 @@ import {
   wakeAllowed,
 } from './lib/overlay.js'
 import { extractClues } from './lib/clue-extract.js'
+import { extractNarrativeClues } from './lib/narrative-clue.js'
+import { classifyScene, isCreditsText, isMenuText } from './lib/scene-style.js'
 import { createEvidenceStore } from './lib/evidence.js'
 import { isScanDue, scanIntervalMs } from './lib/scan.js'
 import { solve as solvePuzzleSpec, statusLabel as solverStatusLabel, validateSpec as validateSolverSpec, verify as verifyPuzzleSpec } from './lib/solver/index.mjs'
@@ -100,9 +103,19 @@ import {
   upsertClue,
   upsertPuzzle,
 } from './lib/puzzle-state.js'
-import { isScareMuted, isScareSound, noteScare, tensionFromAudio } from './lib/scare.js'
+import { isScareMuted, isScareSound, isScareVoice, noteScare, pickScareReactionLine, scareReactionAllowed, tensionFromAudio } from './lib/scare.js'
 import { clampLine, deliveryTag, formatSpeechBlock, normalizeWakeReply } from './lib/wake-input.js'
+import { WAKE_PROMPT_PRESETS, resolveWakePrompt, resolveWakePromptPreset } from './lib/wake-prompts.js'
 import { resolveCaptureRect } from './lib/capture-rect.js'
+import {
+  DEFAULT_FRAME_BYTES,
+  RETENTION_CUSTOM,
+  RETENTION_PRESETS,
+  estimateDiskBytes,
+  isRetentionPreset,
+  retentionMinutes,
+  retentionPlan,
+} from './lib/retention.js'
 import { createEventQueue } from './lib/event-queue.js'
 import {
   classifyChange,
@@ -129,7 +142,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 38
+export const BUILD = 44
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -198,10 +211,12 @@ export const Config = z === undefined
     frameHistory: z.number().default(60).volatile(),
     eventCapacity: z.number().default(500).volatile(),
     keepTextEvents: z.number().default(200).volatile(),
+    /** '15m' | '30m' | '60m' overrides the four numbers; 'custom' uses them as typed. */
+    retentionPreset: z.string().default('custom').volatile(),
     keepOcrBands: z.number().default(6).volatile(),
     ocrBatchSize: z.number().default(3).volatile(),
     muteAfter: z.number().default(3).volatile(),
-    /** UI gate: the 记忆参数 group stays collapsed until this is on. */
+    /** UI gate: the 缓存与保留 group stays collapsed until this is on. */
     showMemorySettings: z.boolean().default(false).volatile(),
     intervalMs: z.number().default(1500).volatile(),
     fps: z.number().default(8).volatile(),
@@ -233,6 +248,10 @@ export const Config = z === undefined
     /** Comma-separated names the transcriber should hear correctly (and that
      *  auto-character memory treats as cast on first sighting). */
     asrHotwords: z.string().default('').volatile(),
+    /** Store hotwords in the current game/video memory space. */
+    asrHotwordsByVideo: z.boolean().default(false).volatile(),
+    /** Transcripts below this confidence are context-only. */
+    asrMinConfidence: z.number().default(0.55).volatile(),
     /** OCR band: the dialogue box inside the captured window, as height fractions
      *  of the capture. The default keeps bilibili's player chrome out of the read. */
     ocrBandTop: z.number().default(0.55).volatile(),
@@ -252,7 +271,7 @@ export const Config = z === undefined
     /** How much recent speech rides in front of a wake, and its hard caps. */
     wakeSpeechSec: z.number().default(15).volatile(),
     wakeSpeechLines: z.number().default(4).volatile(),
-    wakeMaxChars: z.number().default(45).volatile(),
+    wakeMaxChars: z.number().default(120).volatile(),
     /**
      * Record a character when a declared ASR hotword is seen twice. Off by
      * default: OCR also reads the credits and the overlay text, and every one of
@@ -266,7 +285,7 @@ export const Config = z === undefined
     petEndpoint: z.string().default('').volatile(),
     petName: z.string().default('main').volatile(),
     petDurationMs: z.number().default(8000).volatile(),
-    petMaxChars: z.number().default(80).volatile(),
+    petMaxChars: z.number().default(120).volatile(),
     petOnlyMarked: z.boolean().default(true).volatile(),
     petSpeak: z.boolean().default(true).volatile(),
     /** Let the pet act: trailing （吓）/（困）/… tags become dsh-pet animations. */
@@ -287,7 +306,12 @@ export const Config = z === undefined
     /** Story memory: one space per game, written by the model, read on every wake. */
     memoryEnabled: z.boolean().default(true).volatile(),
     memorySpace: z.string().default('').volatile(),
+    /** Use the real capture-window title as the memory space; window mode only. */
+    memoryByVideoTitle: z.boolean().default(false).volatile(),
     memoryWritesPer10Min: z.number().default(3).volatile(),
+    /** Wake instruction preset: buddy | narrator | custom. Empty uses legacy flags. */
+    wakePromptPreset: z.string().default('').volatile(),
+    /** Legacy custom flag kept for old profiles. */
     useCustomWakePrompt: z.boolean().default(false).volatile(),
     wakePrompt: z.string().default('').volatile(),
     notifyMinGapMs: z.number().default(45000).volatile(),
@@ -319,6 +343,8 @@ export const Config = z === undefined
     puzzleEvidenceKeep: z.number().default(500).volatile(),
     /** Mute window after a jump scare, in seconds; 0 disables it. */
     puzzleScareMuteSec: z.number().default(6).volatile(),
+    /** Allow one short scared line and pet action after a jump scare. */
+    puzzleScareReaction: z.boolean().default(false).volatile(),
     /** Double the notice gap while the mix is tense. */
     puzzleTensionQuiet: z.boolean().default(true).volatile(),
     /** Log blocked spoilers and hint advances. */
@@ -444,6 +470,7 @@ const WATCH_OUTPUT = {
   properties: {
     running: { type: 'boolean' },
     mode: { type: 'string' },
+    actualWindowTitle: { type: 'string' },
     samples: { type: 'integer' },
     changes: { type: 'integer' },
     cuts: { type: 'integer' },
@@ -564,16 +591,18 @@ const CONFIG_PARAMETERS = {
     processName: { type: 'string', description: 'Process name to save (window mode).' },
     intervalMs: { type: 'number', description: 'Sampler interval in milliseconds (500–60000).' },
     changeThreshold: { type: 'number', description: 'Share of cells that must change before a frame is saved (0.001–1).' },
-    keepFrames: { type: 'number', description: 'How many PNG frames stay on disk (1–200).' },
-    frameHistory: { type: 'number', description: 'How many frame records stay in memory; the pool game_look frames:N draws from (2–200).' },
-    eventCapacity: { type: 'number', description: 'Event queue capacity (50–5000). Read when the queue is created: on plugin load and on each 盯屏 switch-on.' },
-    keepTextEvents: { type: 'number', description: 'How many OCR text events are kept (20–2000).' },
+    keepFrames: { type: 'number', description: 'How many PNG frames stay on disk (1–4500; 4500 frames ≈ 5 h at the measured 4 s cadence).' },
+    frameHistory: { type: 'number', description: 'How many frame records stay in memory; the pool game_look frames:N draws from (2–4500).' },
+    eventCapacity: { type: 'number', description: 'Event queue capacity (50–9000; 9000 ≈ 5 h). Read when the queue is created: on plugin load and on each 盯屏 switch-on.' },
+    keepTextEvents: { type: 'number', description: 'How many OCR text events are kept (20–3000; 3000 ≈ 5 h of dialogue).' },
+    retentionPreset: { type: 'string', enum: ['15m', '30m', '60m', 'custom'], description: 'Retention tier: 15m/30m/60m derive keepFrames, frameHistory, eventCapacity and keepTextEvents from the measured cadence; custom (default) uses the four numbers as typed.' },
     keepOcrBands: { type: 'number', description: 'Dialogue-band images buffered for the next batched OCR call (2–12).' },
     ocrBatchSize: { type: 'number', description: 'How many moments one OCR call reads at once (1–6). Larger covers more, but each call takes longer.' },
     muteAfter: { type: 'number', description: 'Repeat count after which a low-information line is silenced (2–20).' },
     autoNotify: { type: 'boolean', description: 'Wake the model when the scene changes (proactive reminders).' },
-    useCustomWakePrompt: { type: 'boolean', description: 'Replace the default wake instruction with wakePrompt.' },
-    wakePrompt: { type: 'string', description: 'Custom wake instruction, up to 300 characters. Empty falls back to the default.' },
+    wakePromptPreset: { type: 'string', enum: ['buddy', 'narrator', 'custom'], description: 'Wake instruction preset: buddy = reactive companion, narrator = detail/mechanic explainer, custom = your own wakePrompt.' },
+    useCustomWakePrompt: { type: 'boolean', description: 'Legacy custom flag. Prefer wakePromptPreset=custom for new configurations.' },
+    wakePrompt: { type: 'string', description: 'Custom wake instruction, up to 1200 characters. Empty falls back to the buddy preset.' },
     petBackend: { type: 'string', enum: ['off', 'dsh-pet', 'webhook'], description: 'Where the companion shows its one-liners: the dsh-pet desktop pet, a generic webhook (for a hand-written Live2D window), or off.' },
     petEndpoint: { type: 'string', description: 'Base URL for the pet backend. Empty means the local dsh-pet at http://127.0.0.1:<host port>.' },
     petName: { type: 'string', description: 'dsh-pet: which pet to address (default main).' },
@@ -591,12 +620,15 @@ const CONFIG_PARAMETERS = {
     useCustomBanterPrompt: { type: 'boolean', description: 'Replace the default banter instruction with banterPrompt. The 🐟 marker rule is appended either way.' },
     banterPrompt: { type: 'string', description: 'Custom banter instruction, up to 300 characters. Empty falls back to the default. Write only the instruction: the stamped dialogue and the "do not repeat" note are supplied by the plugin.' },
     memoryEnabled: { type: 'boolean', description: 'Keep story memory for this game: who is who, what happened, what is still unresolved. The digest rides in front of every wake.' },
-    memorySpace: { type: 'string', description: 'Folder name for this game\'s memory, up to 40 characters. Empty derives one from processName/windowTitle.' },
+    memorySpace: { type: 'string', description: 'Folder name for this game\'s memory, up to 40 characters. Empty derives one from processName/windowTitle, or from the real window title when memoryByVideoTitle is on.' },
+    memoryByVideoTitle: { type: 'boolean', description: 'Use the real capture-window title as the memory partition. Window mode only; intended for videos whose titles change less often than game titles. Default false.' },
     memoryWritesPer10Min: { type: 'number', description: 'How many NEW memory entries may be created per 10 minutes (1–20). Updates and thread closures are always allowed.' },
     notifyMinGapMs: { type: 'number', description: 'Minimum gap between two proactive reminders, in milliseconds (0–3600000). 0 means no minimum: every qualifying change may wake the model.' },
     notifyUnlimited: { type: 'boolean', description: 'Drop the per-window reminder cap entirely: real-time mode, one wake per change.' },
     notifyMaxPer10Min: { type: 'number', description: 'Reminder cap per ten-minute window while notifyUnlimited is off; 0 also means unlimited.' },
     asrHotwords: { type: 'string', description: 'Comma-separated names the transcriber should get right (also used as cast hints for auto-memory).' },
+    asrHotwordsByVideo: { type: 'boolean', description: 'Store and load hotwords in the current game/video memory space instead of using only the global list.' },
+    asrMinConfidence: { type: 'number', description: 'ASR confidence floor (0–1). Lower-confidence transcripts remain context-only and do not become facts or clues.' },
     asrTags: { type: 'boolean', description: 'Tag each utterance with emotion and acoustic event (SenseVoice weights required; missing weights only mean no emotion, never no text).' },
     asrArtifactFilter: { type: 'boolean', description: 'Drop transcripts the model invented out of music or noise (watermarks, loops, impossible speech rate).' },
     asrVad: { type: 'string', enum: ['auto', 'silero', 'energy'], description: 'Speech gate: auto uses Silero when its ONNX model is installed, energy is the old loudness threshold.' },
@@ -611,7 +643,7 @@ const CONFIG_PARAMETERS = {
     lockWindow: { type: 'boolean', description: 'Sample one window handle until it disappears instead of re-matching the window every frame.' },
     wakeSpeechSec: { type: 'number', description: 'How many seconds of recent speech ride in front of a wake (5–120).' },
     wakeSpeechLines: { type: 'number', description: 'How many recent speech lines ride in front of a wake (1–10).' },
-    wakeMaxChars: { type: 'number', description: 'Hard cap for one wake line, in characters (20–120). Default 45.' },
+    wakeMaxChars: { type: 'number', description: 'Hard cap for one wake line, in characters (20–120). Default 120; built-in prompts still ask for concise replies.' },
     memoryAutoCharacter: { type: 'boolean', description: 'Record a character automatically when a declared ASR hotword is seen twice. Speaker markup differs per game, so only the hotword list is trusted.' },
     gameMode: { type: 'string', enum: ['watch', 'horror-puzzle'], description: 'watch = the companion (the default). horror-puzzle = adds the puzzle overlay on top of the watch companion (clue channel, evidence ids, clue/puzzle tables, hint discipline); watch settings are not overridden, and the overlay only suppresses a wake/banter through its own policy fields.' },
     puzzleGameId: { type: 'string', description: 'Puzzle state key, up to 40 characters: clue and puzzle files live under memory/<space>/puzzle/<gameId>/<playthrough>/. Empty uses default.' },
@@ -624,6 +656,7 @@ const CONFIG_PARAMETERS = {
     puzzleSolverPort: { type: 'number', description: 'Optional Z3 solver sidecar port (1024–65535).' },
     puzzleEvidenceKeep: { type: 'number', description: 'In-memory evidence ring capacity (50–5000).' },
     puzzleScareMuteSec: { type: 'number', description: 'Mute window after a jump scare, in seconds (0–60). 0 disables it.' },
+    puzzleScareReaction: { type: 'boolean', description: 'Allow one short scared line and the （吓） pet action after a jump scare. Default false.' },
     puzzleTensionQuiet: { type: 'boolean', description: 'Double the clue-notice gap while the mix is tense.' },
     puzzleSpoilerLog: { type: 'boolean', description: 'Log blocked spoilers and hint advances.' },
     puzzleNoticeGapSec: { type: 'number', description: 'Minimum gap between two clue notices, in seconds (0–3600). 0 means every new clue may notify.' },
@@ -678,6 +711,8 @@ const watcher = {
   /** Frame pool of the newest contact sheet, so a cell number stays resolvable. */
   lastSheet: null,
   frames: [],
+  /** Evidence frames pinned against rolling pruning: path -> last pinned at. */
+  pinnedFrames: new Map(),
   error: '',
   settings: null,
   runningAgent: false,
@@ -729,6 +764,8 @@ const watcher = {
   activeBeatId: '',
   /** The last few lines the model actually said (banter or wake reply). */
   recentBanter: [],
+  /** Current scene policy for reply style and auto-silence. */
+  scene: { kind: 'dialogue', until: 0, reason: '' },
   /**
    * Horror-puzzle state. Only touched while `puzzleMode()` is on; a watch-mode
    * session leaves it empty, which is what keeps the two products separate.
@@ -743,6 +780,11 @@ const watcher = {
     /** Jump-scare mute window (lib/scare.js owns the rule). */
     scareUntil: 0,
     scareReason: '',
+    /** Optional one-shot scared line + action after a jump scare. */
+    lastScareReactionAt: 0,
+    scareReactionPending: false,
+    scareReactionSeq: 0,
+    lastNarrativeClueAt: 0,
     /** Coarse 0..1 tension, used to slow notices down instead of muting them. */
     tension: 0,
     /** Static scan bookkeeping: last pass, whether one is in flight, last error. */
@@ -793,6 +835,7 @@ const watcher = {
  * a reload or a missed clear can never leave a second sampler ticking.
  */
 const loopTimers = new Set()
+let titlePollTimer = null
 
 /**
  * Read one configuration value. Volatile fields arrive as accessors that must be
@@ -907,6 +950,11 @@ function describeAge(ms) {
 function stopWatcher() {
   for (const handle of loopTimers) clearTimeout(handle)
   loopTimers.clear()
+  if (titlePollTimer !== null) {
+    clearTimeout(titlePollTimer)
+    titlePollTimer = null
+  }
+  watcher.puzzle.scareReactionPending = false
   watcher.running = false
   // A probe already awaiting PowerShell must not touch the counters after stop.
   watcher.generation += 1
@@ -927,13 +975,78 @@ let lastAppliedSnapshot = null
 export function apply(ctx, rawConfig) {
   const config = rawConfig
   const framesDir = () => resolveFrameDir(String(readOption(config, 'outDir', '')))
-  const keepFrames = () => Math.round(numberOption(readOption(config, 'keepFrames', 60), 1, 200, 60))
+  /**
+   * Retention tier. 'custom' (or anything unknown) hands control to the four raw
+   * numbers below; a tier derives all four from the target minutes instead, so
+   * the page can offer "keep about 15 / 30 / 60 minutes" without asking the
+   * player to type ring sizes.
+   */
+  const retentionPreset = () => {
+    const raw = String(readOption(config, 'retentionPreset', RETENTION_CUSTOM)).trim()
+    return isRetentionPreset(raw) ? raw : RETENTION_CUSTOM
+  }
+  /** Derived ring sizes for the active tier, or null in custom mode. */
+  const retentionPlanNow = () => {
+    const minutes = retentionMinutes(retentionPreset())
+    return minutes === null ? null : retentionPlan(minutes)
+  }
+  /** The four numbers as typed, ignoring any tier (used by the page's estimate). */
+  const rawKeepFrames = () => Math.round(numberOption(readOption(config, 'keepFrames', 60), 1, 4500, 60))
+  const rawFrameHistory = () => Math.round(numberOption(readOption(config, 'frameHistory', 60), 2, 4500, 60))
+  const rawEventCapacity = () => Math.round(numberOption(readOption(config, 'eventCapacity', 500), 50, 9000, 500))
+  const rawKeepTextEvents = () => Math.round(numberOption(readOption(config, 'keepTextEvents', 200), 20, 3000, 200))
+  /** Frames kept on disk: the tier wins, otherwise the typed number. */
+  const keepFrames = () => {
+    const plan = retentionPlanNow()
+    return plan === null ? rawKeepFrames() : plan.keepFrames
+  }
   /** In-memory frame records; also the pool `game_look frames:N` draws from. */
-  const frameHistory = () => Math.round(numberOption(readOption(config, 'frameHistory', 60), 2, 200, 60))
+  const frameHistory = () => {
+    const plan = retentionPlanNow()
+    return plan === null ? rawFrameHistory() : plan.frameHistory
+  }
   /** Event queue capacity. Read when the queue is created, i.e. on load or 盯屏 on. */
-  const eventCapacity = () => Math.round(numberOption(readOption(config, 'eventCapacity', 500), 50, 5000, 500))
+  const eventCapacity = () => {
+    const plan = retentionPlanNow()
+    return plan === null ? rawEventCapacity() : plan.eventCapacity
+  }
   /** OCR text events kept for `game_look` / `game_events` / speech fusion. */
-  const keepTextEvents = () => Math.round(numberOption(readOption(config, 'keepTextEvents', 200), 20, 2000, 200))
+  const keepTextEvents = () => {
+    const plan = retentionPlanNow()
+    return plan === null ? rawKeepTextEvents() : plan.keepTextEvents
+  }
+
+  /**
+   * Average size of one saved PNG, sampled from the newest frames in the frame
+   * folder and cached for a minute. Only the configuration page's disk estimate
+   * uses it; the sampler never pays for this.
+   */
+  let frameByteSample = { at: 0, bytes: 0, count: 0 }
+  async function averageFrameBytes() {
+    const now = Date.now()
+    if (frameByteSample.count > 0 && now - frameByteSample.at < 60000) return frameByteSample.bytes
+    try {
+      const dir = framesDir()
+      const names = (await readdir(dir))
+        .filter((name) => /^frame-.*\.png$/.test(name))
+        .sort()
+        .slice(-300)
+      const sizes = await Promise.all(names.map(async (name) => {
+        try {
+          return (await stat(join(dir, name))).size
+        } catch {
+          return 0
+        }
+      }))
+      const usable = sizes.filter((size) => size > 0)
+      if (usable.length < 5) return frameByteSample.count > 0 ? frameByteSample.bytes : DEFAULT_FRAME_BYTES
+      const bytes = Math.round(usable.reduce((sum, size) => sum + size, 0) / usable.length)
+      frameByteSample = { at: now, bytes, count: usable.length }
+      return bytes
+    } catch {
+      return DEFAULT_FRAME_BYTES
+    }
+  }
   /** Dialogue-band images kept for the next batched OCR call. */
   const keepOcrBands = () => Math.round(numberOption(readOption(config, 'keepOcrBands', 6), 2, 12, 6))
   /** How many moments one OCR call reads (each extra frame costs inference time). */
@@ -974,7 +1087,7 @@ export function apply(ctx, rawConfig) {
   // A long-lived PowerShell agent does GDI BitBlt in-process, so one frame costs
   // milliseconds instead of the 0.6-1.5 s a fresh powershell.exe costs. It is
   // created on first use and reused for the life of the plugin instance.
-  const agentState = { agent: null, pending: null, broken: false, lastError: '', saving: false, dimension: null, offFrame: null }
+  const agentState = { agent: null, pending: null, broken: false, lastError: '', saving: false, dimension: null, offFrame: null, title: '' }
 
   /**
    * Get (or create) the capture agent. Concurrent callers share one creation
@@ -1125,8 +1238,10 @@ export function apply(ctx, rawConfig) {
         && start - usedAt.get(best.at) < reuseGuardMs
       if (best !== null && bestScore >= threshold && !reusedRecently) {
         usedAt.set(best.at, start)
+        const rest = { ...event }
+        delete rest.lowConfidence
         return {
-          ...event,
+          ...rest,
           text: best.text,
           source: 'ocr',
           similarity: Number(bestScore.toFixed(3)),
@@ -1216,14 +1331,18 @@ export function apply(ctx, rawConfig) {
         score: typeof raw.score === 'number' ? raw.score : 0,
         kind: 'line',
       })
-      if (lineEvidence !== '') event.evId = lineEvidence
+      if (lineEvidence !== '') {
+        event.evId = lineEvidence
+        maybeRecordNarrativeClue(text, lineEvidence, at, 'ocr')
+      }
       if (watcher.queue !== null) watcher.queue.add('ocr', event)
       watcher.textEvents.push({ at, text })
       if (watcher.textEvents.length > keepTextEvents()) watcher.textEvents.shift()
       accepted.push(text)
+      noteSceneText(text, at)
       noteDialogueLine(text)
       noteCandidateText(text, 'ocr')
-      void maybeAutoCharacters(text)
+      if (!isCreditsText(text) && !isMenuText(text)) void maybeAutoCharacters(text)
     }
     // Keep the de-dupe table bounded; long sessions would otherwise grow it.
     if (watcher.seenLines.size > 400) {
@@ -1247,11 +1366,96 @@ export function apply(ctx, rawConfig) {
   function noteScareNow(at, reason) {
     if (!puzzleMode()) return
     noteScare(watcher.puzzle, at, { sec: puzzleScareMuteSec(), reason })
+    scheduleScareReaction(at, reason)
   }
 
   /** Is the companion inside a scare window right now (puzzle mode only)? */
   function isScareMutedNow(at = Date.now()) {
     return puzzleMode() && isScareMuted(watcher.puzzle, at)
+  }
+
+  /** Schedule the one optional scared line + action after a jump scare. */
+  function scheduleScareReaction(at, reason) {
+    if (!puzzleScareReaction()) return
+    const decision = scareReactionAllowed({
+      enabled: true,
+      now: at,
+      lastAt: watcher.puzzle.lastScareReactionAt,
+      pending: watcher.puzzle.scareReactionPending,
+    })
+    if (!decision.allowed) {
+      if (decision.reason !== 'disabled') {
+        void appendDecision({ t: Date.now(), kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: decision.reason })
+      }
+      return
+    }
+    if (petBackendKind() === 'off') {
+      void appendDecision({ t: Date.now(), kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: 'pet-off' })
+      return
+    }
+    watcher.puzzle.lastScareReactionAt = at
+    watcher.puzzle.scareReactionPending = true
+    watcher.puzzle.scareReactionSeq += 1
+    const seq = watcher.puzzle.scareReactionSeq
+    const generation = watcher.generation
+    const handle = setTimeout(() => {
+      loopTimers.delete(handle)
+      watcher.puzzle.scareReactionPending = false
+      detach(deliverScareReaction(at, reason, seq, generation), 'scare-reaction')
+    }, decision.delayMs)
+    if (typeof handle.unref === 'function') handle.unref()
+    loopTimers.add(handle)
+  }
+
+  /** Deliver one immediate scare reaction; normal scare mute still owns every other outlet. */
+  async function deliverScareReaction(at, reason, seq, generation) {
+    const now = Date.now()
+    if (!watcher.running || generation !== watcher.generation) return
+    if (!puzzleMode()) {
+      void appendDecision({ t: now, kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: 'mode-off' })
+      return
+    }
+    if (!puzzleScareReaction()) {
+      void appendDecision({ t: now, kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: 'disabled' })
+      return
+    }
+    if (petBackendKind() === 'off') {
+      void appendDecision({ t: now, kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: 'pet-off' })
+      return
+    }
+    if (watcher.puzzle.lastPlayerAskAt > 0 && now - watcher.puzzle.lastPlayerAskAt < 5_000) {
+      void appendDecision({ t: now, kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: 'player-ask' })
+      return
+    }
+    const queue = petQueueFor().state(now)
+    if (queue.showing || queue.pending !== null) {
+      void appendDecision({ t: now, kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: 'pet-busy' })
+      return
+    }
+    const line = pickScareReactionLine(reason, seq, watcher.petLastText)
+    if (puzzleSpoilerGuard() && vault.size() > 0 && vault.leaks(line).leak) {
+      void appendDecision({ t: now, kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: 'spoiler' })
+      return
+    }
+    const anim = petAnimations() && petBackendKind() === 'dsh-pet' ? TAG_ANIMATIONS.吓 : null
+    const sent = await petSay(line)
+    if (!sent) {
+      void appendDecision({ t: now, kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: 'pet-send-failed' })
+      return
+    }
+    watcher.recentBanter.push(line)
+    while (watcher.recentBanter.length > 5) watcher.recentBanter.shift()
+    if (anim) detach(sendPetAnim(anim), 'scare-reaction-anim')
+    void appendDecision({
+      t: Date.now(),
+      kind: 'scare-reaction',
+      status: 'sent',
+      trigger: reason,
+      text: line,
+      marker: 'fish',
+      anim,
+      delayMs: Math.max(0, Date.now() - at),
+    })
   }
 
   /**
@@ -1297,6 +1501,7 @@ export function apply(ctx, rawConfig) {
       })
     }
     if (clues.length > 0) {
+      pinEvidenceFrame(evidenceEntry.evId, at)
       watcher.puzzle.clues.push(...clues)
       // Keep the session ring bounded; the digest only shows the newest anyway.
       if (watcher.puzzle.clues.length > 200) {
@@ -1370,6 +1575,42 @@ export function apply(ctx, rawConfig) {
    * @param {object[]} clues new clues
    * @param {string} text the source line
    */
+  const NARRATIVE_CLUE_GAP_MS = 20_000
+
+  /** Capture strong story facts as text clues without turning every line into one. */
+  function maybeRecordNarrativeClue(text, evId, at, source) {
+    if (!puzzleMode() || evId === '' || isHostUi(text) || isChromeLine(text) || isCreditsText(text) || isMenuText(text)) return
+    if (at - watcher.puzzle.lastNarrativeClueAt < NARRATIVE_CLUE_GAP_MS) return
+    const found = extractNarrativeClues(text)
+    if (found.length === 0) return
+    pinEvidenceFrame(evId, at)
+    const room = worldState.rooms.find((entry) => entry.roomId === worldState.here)
+    const created = []
+    for (const candidate of found) {
+      const merged = upsertClue(puzzleState.clues, {
+        kind: 'text',
+        value: candidate.value,
+        location: room ? room.name : '',
+        evidence: [evId],
+        layer: 'observation',
+      }, at)
+      puzzleState.clues = merged.clues
+      if (merged.created) created.push({ ...merged.clue, evId })
+    }
+    if (created.length === 0) return
+    watcher.puzzle.lastNarrativeClueAt = at
+    watcher.puzzle.lastPuzzleChangeAt = at
+    void savePuzzleState('narrative-clue')
+    void appendDecision({
+      t: Date.now(),
+      kind: 'narrative-clue',
+      source,
+      evId,
+      values: created.map((clue) => clue.value).join('/').slice(0, 160),
+    })
+    maybePuzzleNotify(created, text)
+  }
+
   /** Record one suppressed watch action; nothing is ever dropped silently. */
   function noteSuppress(kind, reason) {
     watcher.puzzle.suppressed += 1
@@ -1456,6 +1697,10 @@ export function apply(ctx, rawConfig) {
     const { winner, dropped } = chooseNotice(batch)
     for (const item of dropped) noteSuppress(item.kind, item.reason || 'priority')
     if (!winner) return
+    if (isScareMutedNow()) {
+      noteSuppress(winner.kind, 'scare')
+      return
+    }
     const sent = await sendNotice(winner.text, winner.options || {})
     if (!sent) {
       noteSuppress(winner.kind, 'send-failed')
@@ -1477,6 +1722,10 @@ export function apply(ctx, rawConfig) {
     const now = Date.now()
     if (isScareMutedNow(now)) {
       noteSuppress('puzzle-notice', 'scare')
+      return
+    }
+    if (currentScene(now) === 'credits' || currentScene(now) === 'menu') {
+      noteSuppress('puzzle-notice', 'scene:' + currentScene(now))
       return
     }
     if (inboxDepth().total >= 4) return
@@ -1534,6 +1783,14 @@ export function apply(ctx, rawConfig) {
   function notifyPuzzleSolvable(puzzle) {
     if (!puzzleMode() || !watcher.running || watcher.notifyAgent === null) return
     const now = Date.now()
+    if (isScareMutedNow(now)) {
+      noteSuppress('puzzle-notice', 'scare')
+      return
+    }
+    if (currentScene(now) === 'credits' || currentScene(now) === 'menu') {
+      noteSuppress('puzzle-notice', 'scene:' + currentScene(now))
+      return
+    }
     const gapMs = puzzleNoticeGapSec() * 1000
     if (gapMs > 0 && now - watcher.puzzle.lastNoticeAt < gapMs) return
     const textOut = '[谜题]\n' + (puzzleDigestCache || '')
@@ -1971,6 +2228,7 @@ export function apply(ctx, rawConfig) {
   const puzzleSolverPort = () => Math.round(numberOption(readOption(config, 'puzzleSolverPort', 8767), 1024, 65535, 8767))
   const puzzleEvidenceKeep = () => Math.round(numberOption(readOption(config, 'puzzleEvidenceKeep', 500), 50, 5000, 500))
   const puzzleScareMuteSec = () => Math.round(numberOption(readOption(config, 'puzzleScareMuteSec', 6), 0, 60, 6))
+  const puzzleScareReaction = () => readOption(config, 'puzzleScareReaction', false) === true
   const puzzleTensionQuiet = () => readOption(config, 'puzzleTensionQuiet', true) !== false
   const puzzleSpoilerLog = () => readOption(config, 'puzzleSpoilerLog', true) !== false
   /** Light clue notices: at most one per this many seconds (0 = every clue). */
@@ -2417,13 +2675,17 @@ export function apply(ctx, rawConfig) {
 
   // ---- wake input knobs ---------------------------------------------------
   /** Names the transcriber should hear right; also the first cast hints for memory. */
-  const asrHotwords = () => String(readOption(config, 'asrHotwords', '')).trim().slice(0, 400)
+  let activeVideoHotwords = ''
+  const asrHotwordsByVideo = () => readOption(config, 'asrHotwordsByVideo', false) === true
+  const asrMinConfidence = () => Math.min(1, Math.max(0, numberOption(readOption(config, 'asrMinConfidence', 0.55), 0, 1, 0.55)))
+  const globalAsrHotwords = () => String(readOption(config, 'asrHotwords', '')).trim().slice(0, 400)
+  const asrHotwords = () => asrHotwordsByVideo() && activeVideoHotwords !== '' ? activeVideoHotwords : globalAsrHotwords()
   const hotwordList = () => asrHotwords().split(/[,，;；、\s]+/).map((name) => name.trim()).filter((name) => name.length >= 2).slice(0, 20)
   /** How much recent speech rides in front of a wake; the dialogue lives there. */
   const wakeSpeechSec = () => Math.round(numberOption(readOption(config, 'wakeSpeechSec', 15), 5, 120, 15))
   const wakeSpeechLines = () => Math.round(numberOption(readOption(config, 'wakeSpeechLines', 4), 1, 10, 4))
   /** Hard cap for one wake line: a搭子 one-liner, not a report. */
-  const wakeMaxChars = () => Math.round(numberOption(readOption(config, 'wakeMaxChars', 45), 20, 120, 45))
+  const wakeMaxChars = () => Math.round(numberOption(readOption(config, 'wakeMaxChars', 120), 20, 120, 120))
   /** Windows painted black before OCR/capture. Empty by default (see Config note). */
   const maskWindows = () => String(readOption(config, 'maskWindows', '')).split(/[,，;；\s]+/).map((name) => name.trim()).filter((name) => name.length > 0)
   const lockWindow = () => readOption(config, 'lockWindow', true) !== false
@@ -2487,7 +2749,7 @@ export function apply(ctx, rawConfig) {
   const petName = () => String(readOption(config, 'petName', 'main')).trim() || 'main'
   const petDurationMs = () => Math.round(numberOption(readOption(config, 'petDurationMs', 8000), 1000, 60000, 8000))
     /** Bubble length cap; a pet bubble is one glance, not a paragraph. */
-  const petMaxChars = () => Math.round(numberOption(readOption(config, 'petMaxChars', 80), 20, 300, 80))
+  const petMaxChars = () => Math.round(numberOption(readOption(config, 'petMaxChars', 120), 20, 300, 120))
   /** Only lines the model explicitly marked as worth telling reach the pet. */
   const petOnlyMarked = () => readOption(config, 'petOnlyMarked', true) !== false
   /** Let the pet read the line aloud through its own TTS. */
@@ -2510,23 +2772,124 @@ export function apply(ctx, rawConfig) {
 
   // ---- story memory ---------------------------------------------------------
   const memoryEnabled = () => readOption(config, 'memoryEnabled', true) !== false
+  const memoryByVideoTitle = () => readOption(config, 'memoryByVideoTitle', false) === true
   const memoryWritesPer10Min = () => Math.round(numberOption(readOption(config, 'memoryWritesPer10Min', 3), 1, 20, 3))
-  /** One folder per game; the name has to be safe as a path segment. */
+  /** One folder per game or video; the name has to be safe as a path segment. */
   const memorySpace = () => {
-    // Watch derivation only: the puzzle layer stores under a subdirectory of this
-    // space (see puzzleDir) and never changes what the story memory resolves to.
+    // An explicit space always wins. Otherwise video mode can use the real window
+    // title; the puzzle layer nests under whatever story space is active here.
     const raw = String(readOption(config, 'memorySpace', '')).trim()
-    const source = raw !== ''
-      ? raw
-      : (String(readOption(config, 'processName', '')).trim() || String(readOption(config, 'windowTitle', '')).trim() || 'default')
-    const cleaned = source.toLowerCase().replace(/\.[a-z0-9]+$/, '').replace(/[^\p{L}\p{N}_-]+/gu, '_').replace(/^_+|_+$/g, '')
-    return cleaned.slice(0, 40) || 'default'
+    if (raw !== '') return cleanMemorySpace(raw)
+    if (memoryByVideoTitle() && watcher.settings !== null && watcher.settings.mode === 'window' && agentState.title !== '') {
+      const byTitle = memorySpaceFromVideoTitle(agentState.title)
+      if (byTitle !== '') return byTitle
+    }
+    const source = String(readOption(config, 'processName', '')).trim()
+      || String(readOption(config, 'windowTitle', '')).trim()
+      || 'default'
+    return cleanMemorySpace(source)
   }
-  /** Base directory: outDir when set, else <plugin>/memory. One subfolder per space. */
-  const memoryDir = () => {
+  /** Root directory for all story-memory spaces. */
+  const memoryRootDir = () => {
     const out = String(readOption(config, 'outDir', '')).trim()
-    const base = out !== '' ? out : join(dirname(fileURLToPath(import.meta.url)), 'memory')
-    return join(base, memorySpace())
+    return out !== '' ? out : join(dirname(fileURLToPath(import.meta.url)), 'memory')
+  }
+  /** Base directory: one subfolder per game or video. */
+  const memoryDir = () => join(memoryRootDir(), memorySpace())
+
+  let memorySwitchChain = Promise.resolve()
+
+  function stopTitlePoll() {
+    if (titlePollTimer !== null) {
+      const handle = titlePollTimer
+      titlePollTimer = null
+      clearTimeout(handle)
+      loopTimers.delete(handle)
+    }
+  }
+
+  function armTitlePoll(delayMs = 3000) {
+    stopTitlePoll()
+    if (!memoryByVideoTitle() || !watcher.running || !watcher.runningAgent) return
+    const generation = watcher.generation
+    const handle = setTimeout(() => {
+      titlePollTimer = null
+      loopTimers.delete(handle)
+      if (!watcher.running || !memoryByVideoTitle() || generation !== watcher.generation || !watcher.runningAgent) return
+      detach(refreshWindowTitle().finally(() => armTitlePoll()), 'title-poll')
+    }, Math.max(500, Math.round(Number(delayMs) || 3000)))
+    if (typeof handle.unref === 'function') handle.unref()
+    titlePollTimer = handle
+    loopTimers.add(handle)
+  }
+
+  async function refreshWindowTitle(force = false) {
+    const agent = agentState.agent
+    if (agent === null || !watcher.runningAgent) return
+    try {
+      const status = await agent.status()
+      if (status && typeof status.title === 'string') noteWindowTitle(status.title, 'poll', force)
+    } catch {
+      /* title polling is best-effort; capture itself keeps running */
+    }
+  }
+
+  function noteWindowTitle(title, source = 'poll', force = false) {
+    const next = String(title === undefined || title === null ? '' : title).trim()
+    if (next === '' || (!force && next === agentState.title)) return
+    const previous = agentState.title
+    agentState.title = next
+    if (!memoryByVideoTitle()) return
+    if (String(readOption(config, 'memorySpace', '')).trim() !== '') return
+    if (previous === '' && !force) {
+      void appendDecision({ t: Date.now(), kind: 'memory-title', source, title: next, space: memorySpace() })
+      if (puzzleLoaded) resetMemoryScopedState('', next, source)
+      return
+    }
+    if (!force && memorySpaceFromVideoTitle(previous) === memorySpaceFromVideoTitle(next)) return
+    resetMemoryScopedState(previous, next, source)
+  }
+
+  function resetMemoryScopedState(previousTitle, nextTitle, reason = 'title-change') {
+    const space = memorySpace()
+    void appendDecision({
+      t: Date.now(),
+      kind: 'memory-switch',
+      reason,
+      from: previousTitle,
+      to: nextTitle,
+      space,
+    })
+    nounTracker.reset()
+    watcher.scene = { kind: 'dialogue', until: 0, reason: '' }
+    autoCharacterSeen.clear()
+    autoCharacterHits.clear()
+    memoryWriteLog.length = 0
+    puzzleWriteLog.length = 0
+    stopNoticeQueue()
+    watcher.textEvents = []
+    watcher.lastText = ''
+    watcher.seenLines.clear()
+    watcher.mutedRepeats.clear()
+    watcher.repeatCounts.clear()
+    puzzleLoaded = false
+    puzzleState = { clues: [], puzzles: [] }
+    worldState = { rooms: [], here: '', items: [] }
+    contentTypes = []
+    puzzleDigestCache = ''
+    resetVaultForSession()
+    detach(reloadVideoHotwords(), 'video-hotwords')
+    if (watcher.puzzle) {
+      watcher.puzzle.clues = []
+      watcher.puzzle.clueSeq = 0
+      watcher.puzzle.seenClues = new Map()
+      watcher.puzzle.lastClueAt = 0
+      watcher.puzzle.lastPuzzleChangeAt = 0
+      watcher.puzzle.pendingNotice = null
+    }
+    memorySwitchChain = memorySwitchChain
+      .then(() => loadPuzzleState())
+      .catch((error) => { watcher.error = error instanceof Error ? error.message : String(error) })
   }
 
   async function readMemoryFile(dir, name) {
@@ -2553,6 +2916,51 @@ export function apply(ctx, rawConfig) {
       threads: await readMemoryFile(dir, 'threads.json'),
       events: await readMemoryFile(dir, 'events.json'),
       summary,
+    }
+  }
+
+  async function listMemorySpaces() {
+    const root = memoryRootDir()
+    let entries = []
+    try { entries = await readdir(root, { withFileTypes: true }) } catch { return [] }
+    const rows = []
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      const dir = join(root, entry.name)
+      let updatedAt = 0
+      try { updatedAt = (await stat(join(dir, 'summary.json'))).mtimeMs } catch {
+        try { updatedAt = (await stat(dir)).mtimeMs } catch { /* ignore */ }
+      }
+      rows.push({ space: entry.name, path: dir, current: entry.name === memorySpace(), updatedAt })
+    }
+    return rows.sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  async function loadVideoHotwords() {
+    activeVideoHotwords = ''
+    if (!asrHotwordsByVideo()) return
+    try {
+      activeVideoHotwords = (await readFile(join(memoryDir(), 'hotwords.txt'), 'utf8')).trim().slice(0, 400)
+    } catch {
+      activeVideoHotwords = ''
+    }
+  }
+
+  async function saveVideoHotwords(value) {
+    const text = String(value === undefined || value === null ? '' : value).trim().slice(0, 400)
+    const dir = memoryDir()
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'hotwords.txt'), text + '\n', 'utf8')
+    activeVideoHotwords = text
+  }
+
+  async function reloadVideoHotwords() {
+    const previous = activeVideoHotwords
+    await loadVideoHotwords()
+    if (previous === activeVideoHotwords) return
+    if (watcher.audioRunning && audioSource() !== '' && asrEngine() !== '') {
+      await stopAudioCapture()
+      await startAudioCapture()
     }
   }
 
@@ -2649,6 +3057,18 @@ export function apply(ctx, rawConfig) {
     return entry.evId
   }
 
+  /** Keep a frame that backs a clue until the session ends. */
+  function pinEvidenceFrame(evId, at = Date.now()) {
+    const entry = evidence.get(String(evId || ''))
+    if (!entry || !entry.frame) return
+    watcher.pinnedFrames.set(entry.frame, at)
+    while (watcher.pinnedFrames.size > 200) {
+      const oldest = [...watcher.pinnedFrames.entries()].sort((a, b) => a[1] - b[1])[0]
+      if (!oldest) break
+      watcher.pinnedFrames.delete(oldest[0])
+    }
+  }
+
   /**
    * Receipt for a clue-directed `game_look`.
    *
@@ -2677,6 +3097,7 @@ export function apply(ctx, rawConfig) {
       kind: 'frame',
       legibilityPx: glyphPx,
     })
+    if (evId !== '') pinEvidenceFrame(evId)
     return {
       ...(evId !== '' ? { evId } : {}),
       glyphPx,
@@ -2707,10 +3128,15 @@ export function apply(ctx, rawConfig) {
       audioSource: String(key('audioSource') || ''),
       asrEngine: String(key('asrEngine') || ''),
       asrHotwords: String(key('asrHotwords') || ''),
+      asrHotwordsByVideo: key('asrHotwordsByVideo') === true,
+      asrMinConfidence: key('asrMinConfidence'),
       asrSounds: key('asrSounds') !== false,
       memoryEnabled: key('memoryEnabled') !== false,
+      memoryByVideoTitle: key('memoryByVideoTitle') === true,
       memoryAutoCharacter: key('memoryAutoCharacter') !== false,
       autoNotify: key('autoNotify') === true || key('autoNotify') === 'on',
+      wakePromptPreset: wakePromptPreset(),
+      wakePrompt: customWakePrompt(),
       notifyMinGapMs: key('notifyMinGapMs'),
       notifyUnlimited: key('notifyUnlimited') === true,
       notifyMaxPer10Min: key('notifyMaxPer10Min'),
@@ -2735,6 +3161,7 @@ export function apply(ctx, rawConfig) {
       puzzleWritesPer10Min: key('puzzleWritesPer10Min'),
       puzzleEvidenceKeep: key('puzzleEvidenceKeep'),
       puzzleScareMuteSec: key('puzzleScareMuteSec'),
+      puzzleScareReaction: key('puzzleScareReaction') === true,
       puzzleNoticeGapSec: key('puzzleNoticeGapSec'),
       puzzleHintDefault: key('puzzleHintDefault'),
       // Overlay policies and their result counters: a debrief has to be able to
@@ -2841,9 +3268,11 @@ export function apply(ctx, rawConfig) {
    *
    * @returns {Promise<{ok: boolean, reason?: string, created?: boolean, suspected?: string, closed?: boolean}>}
    */
-  async function applyMemoryWrite(input) {
+  async function applyMemoryWrite(input, expectedSpace = '') {
     if (!memoryEnabled()) return { ok: false, reason: 'memory is off' }
+    if (expectedSpace !== '' && expectedSpace !== memorySpace()) return { ok: false, reason: 'memory space switched' }
     const state = await loadMemory()
+    if (expectedSpace !== '' && expectedSpace !== memorySpace()) return { ok: false, reason: 'memory space switched' }
     const now = Date.now()
     const kind = String((input && input.kind) || 'event')
     let created = false
@@ -2861,6 +3290,7 @@ export function apply(ctx, rawConfig) {
       const next = nextSummary(state.summary, { text: input.text !== undefined ? input.text : input.summary }, now, state.events.length)
       if (!next || next === state.summary) return { ok: false, reason: 'summary needs text' }
       state.summary = next
+      if (expectedSpace !== '' && expectedSpace !== memorySpace()) return { ok: false, reason: 'memory space switched' }
       await saveMemory(state)
       return { ok: true, created: false, summary: next }
     }
@@ -2889,7 +3319,10 @@ export function apply(ctx, rawConfig) {
       closed = result.closed
       if (!closed) return { ok: false, reason: 'no matching open thread' }
     } else {
-      const normalized = normalizeEvent(input)
+      const normalized = normalizeEvent({
+        ...input,
+        importance: classifyScene({ text: input.summary }).kind === 'revelation' ? 'key' : input.importance,
+      })
       if (!normalized) return { ok: false, reason: 'event needs a summary' }
       const result = appendEvent(state.events, normalized, now)
       state.events = result.events
@@ -2905,6 +3338,7 @@ export function apply(ctx, rawConfig) {
       memoryWriteLog.push(now)
     }
 
+    if (expectedSpace !== '' && expectedSpace !== memorySpace()) return { ok: false, reason: 'memory space switched' }
     await saveMemory(state)
     return { ok: true, created, suspected, closed }
   }
@@ -2953,6 +3387,7 @@ export function apply(ctx, rawConfig) {
   }
   async function autoCharacterPass(text) {
     if (memoryEnabled() === false || autoCharacter() === false) return
+    const space = memorySpace()
     const line = String(text || '')
     const names = hotwordList().filter((name) => line.includes(name))
     for (const raw of names) {
@@ -2964,7 +3399,7 @@ export function apply(ctx, rawConfig) {
         const state = await loadMemory()
         const known = state.characters.some((entry) => String(entry && entry.name ? entry.name : '') === name)
         if (known) continue
-        const result = await applyMemoryWrite({ kind: 'character', name, role: '（首次出现，待补）' })
+        const result = await applyMemoryWrite({ kind: 'character', name, role: '（首次出现，待补）' }, space)
         if (result.ok) {
           void appendDecision({ t: Date.now(), kind: 'auto-character', name })
         } else {
@@ -3069,6 +3504,7 @@ export function apply(ctx, rawConfig) {
         // the fused subtitle keeps the fields because fusion spreads the event.
         ...(item.emotion ? { emotion: item.emotion } : {}),
         ...(item.style ? { style: item.style } : {}),
+        ...(item.lowConfidence ? { lowConfidence: true } : {}),
       }))
   }
 
@@ -3087,6 +3523,7 @@ export function apply(ctx, rawConfig) {
       .map((event) => ({
         at: Number(event.at) || 0,
         text: String(event.text || '').trim(),
+        ...(event.lowConfidence ? { lowConfidence: true } : {}),
       }))
       .filter((line) => line.text !== '')
   }
@@ -3108,6 +3545,11 @@ export function apply(ctx, rawConfig) {
     // banter beat.
     if (isScareMutedNow()) {
       if (puzzleMode()) noteSuppress('banter', 'scare')
+      return
+    }
+    const sceneKind = currentScene()
+    if (sceneKind === 'scare' || sceneKind === 'credits' || sceneKind === 'menu' || sceneKind === 'revelation') {
+      if (puzzleMode()) noteSuppress('banter', 'scene:' + sceneKind)
       return
     }
     // Overlay policy: commentary may yield to a fresh puzzle event or the
@@ -3143,7 +3585,7 @@ export function apply(ctx, rawConfig) {
       return
     }
 
-    const lines = recentDialogue(banterWindowSec()).filter((line) => !isEchoOfSelf(line.text) && !isNoiseLine(line.text) && !isChromeLine(line.text))
+    const lines = recentDialogue(banterWindowSec()).filter((line) => !line.lowConfidence && !isEchoOfSelf(line.text) && !isNoiseLine(line.text) && !isChromeLine(line.text))
     if (lines.length === 0) return
 
     // Keep the stamps: the most useful joke is usually the contrast between two
@@ -3152,7 +3594,7 @@ export function apply(ctx, rawConfig) {
       .map((line) => (line.at > 0 ? '[' + clockOf(line.at) + '] ' : '') + line.text)
       .join(' / ')
     const earlier = watcher.recentBanter.slice(-5)
-    const instruction = useCustomBanterPrompt() ? banterPrompt() : ''
+    const instruction = (useCustomBanterPrompt() ? banterPrompt() : '') + ' ' + classifyScene({}).style
     let text = composeBanterMessage({
       windowSec: banterWindowSec(),
       material,
@@ -3212,6 +3654,26 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  function noteSceneText(text, at = Date.now()) {
+    const scene = classifyScene({
+      text,
+      audio: watcher.lastAudioTag,
+      scare: isScareMutedNow(at),
+      tension: watcher.puzzle.tension,
+    })
+    if (scene.kind === 'dialogue') return
+    if (scene.kind === 'scare' && !isScareMutedNow(at)) noteScareNow(at, 'scene')
+    const duration = scene.kind === 'credits' || scene.kind === 'menu'
+      ? 30_000
+      : scene.kind === 'revelation' ? 20_000 : 6_000
+    watcher.scene = { kind: scene.kind, until: at + duration, reason: String(text || '').slice(0, 80) }
+  }
+
+  function currentScene(at = Date.now()) {
+    if (isScareMutedNow(at)) return 'scare'
+    return watcher.scene.until > at ? watcher.scene.kind : 'dialogue'
+  }
+
   /**
    * One line arrived; count it as a beat and try to banter.
    *
@@ -3220,7 +3682,7 @@ export function apply(ctx, rawConfig) {
    * nothing — see lib/banter-trigger.js.
    */
   function noteDialogueLine(text) {
-    if (isNoiseLine(text) || isChromeLine(text)) return
+    if (isNoiseLine(text) || isChromeLine(text) || isCreditsText(text) || isMenuText(text)) return
     watcher.linesSinceBanter += 1
     if (watcher.linesSinceBanter >= 2) detach(maybeBanter(), 'banter')
   }
@@ -3236,7 +3698,7 @@ export function apply(ctx, rawConfig) {
    * @param {'ocr'|'asr'} source
    */
   function noteCandidateText(text, source) {
-    if (isNoiseLine(text) || isChromeLine(text)) return
+    if (isNoiseLine(text) || isChromeLine(text) || isCreditsText(text) || isMenuText(text)) return
     nounTracker.feed({ text, source, at: Date.now() })
   }
 
@@ -3267,9 +3729,10 @@ export function apply(ctx, rawConfig) {
     if (result.ok) {
       watcher.petSaid += 1
       watcher.petError = ''
-    } else if (result.error !== 'off') {
-      watcher.petError = result.error
+      return true
     }
+    if (result.error !== 'off') watcher.petError = result.error
+    return false
   }
 
   /** Arm the timer that releases the queued bubble once the current one is due. */
@@ -3332,17 +3795,21 @@ export function apply(ctx, rawConfig) {
 
   /** Show one short line on the configured pet backend, one bubble at a time. */
   async function petSay(text) {
-    if (petBackendKind() === 'off') return
+    if (petBackendKind() === 'off') return false
     const clean = petBubbleText(text)
-    if (clean === '' || clean === watcher.petLastText) return
+    if (clean === '' || clean === watcher.petLastText) return false
     watcher.petLastText = clean
     const outcome = petQueueFor().push(clean, Date.now())
-    if (outcome.send !== null) await deliverPetLine(outcome.send)
+    if (outcome.send !== null) return deliverPetLine(outcome.send)
     schedulePetFlush(outcome.nextAt)
+    return true
   }
-  /** Replace the default wake instruction with the player's own wording. */
-  const useCustomWakePrompt = () => readOption(config, 'useCustomWakePrompt', false) === true
-  const wakePrompt = () => String(readOption(config, 'wakePrompt', '')).trim().slice(0, 300)
+  /** Wake instruction preset, with the legacy custom flag as a fallback. */
+  const legacyUseCustomWakePrompt = () => readOption(config, 'useCustomWakePrompt', false) === true
+  const wakePromptPreset = () => resolveWakePromptPreset(readOption(config, 'wakePromptPreset', ''), legacyUseCustomWakePrompt())
+  const useCustomWakePrompt = () => wakePromptPreset() === 'custom'
+  const customWakePrompt = () => String(readOption(config, 'wakePrompt', '')).trim().slice(0, 1200)
+  const wakePrompt = () => resolveWakePrompt({ preset: wakePromptPreset(), custom: customWakePrompt(), useCustom: legacyUseCustomWakePrompt() })
   // 0 means "no minimum interval": clearing the box in the config page is not
   // silently turned back into 45 seconds.
   const notifyMinGapMs = () => Math.round(numberOption(readOption(config, 'notifyMinGapMs', 45000), 0, 3600000, 45000))
@@ -3498,6 +3965,11 @@ export function apply(ctx, rawConfig) {
       if (puzzleMode()) noteSuppress('wake', 'scare')
       return
     }
+    const sceneKind = currentScene()
+    if (sceneKind === 'scare' || sceneKind === 'credits' || sceneKind === 'menu') {
+      if (puzzleMode()) noteSuppress('wake', 'scene:' + sceneKind)
+      return
+    }
     const now = Date.now()
     // Overlay policy: the wake still exists in coexist mode; passive/quiet only
     // decide whether *this* wake goes out, and every refusal is logged.
@@ -3594,10 +4066,17 @@ export function apply(ctx, rawConfig) {
       + '禁止复述台词或画面内容、禁止解释人物心理和剧情作用、禁止列举外观和场景布局、禁止使用「画面/旁白/字幕/主播/主角」这类词；'
       + '台词后面括号里的「害怕·喊」是听出来的语气，用来决定你怎么说，不要把括号念出来；'
       + '优先吐槽、玩梗、短问句、轻微拆台；没把握就只回「无」。'
-    const fewShot = '示例——好：' + PET_MARKER + ' 这哪是工作电话，这是心动来电。 好：' + PET_MARKER + ' 电话还没拨，先把日语判死刑了。'
-      + ' 坏：' + PET_MARKER + ' 画面切回拨号那一拍了：工位旁冒出个气泡…（复述画面，不要学）'
-    const customInstruction = useCustomWakePrompt() ? wakePrompt() : ''
-    const instruction = customInstruction !== '' ? customInstruction : defaultInstruction
+    const fewShot = sceneKind === 'revelation'
+      ? '示例——好：' + PET_MARKER + ' 两条新闻不是重复，是两个世界各死了一个人。'
+      : '示例——好：' + PET_MARKER + ' 这哪是工作电话，这是心动来电。 好：' + PET_MARKER + ' 电话还没拨，先把日语判死刑了。'
+        + ' 坏：' + PET_MARKER + ' 画面切回拨号那一拍了：工位旁冒出个气泡…（复述画面，不要学）'
+    const selectedInstruction = wakePrompt()
+    const sceneStyle = classifyScene({
+      text: sceneKind === 'revelation' ? watcher.scene.reason : '',
+      audio: watcher.lastAudioTag,
+      tension: watcher.puzzle.tension,
+    }).style
+    const instruction = (selectedInstruction !== '' ? selectedInstruction : defaultInstruction) + ' ' + sceneStyle
     const prefix = '[肥鱼实况] ' + bits.join('；') + '。'
     // The dialogue itself, newest last. Timestamps let the model tie a line to
     // the picture it is looking at, and 48 chars per line keeps the prompt small.
@@ -3635,7 +4114,7 @@ export function apply(ctx, rawConfig) {
         + (puzzleDigestCache !== '' ? '[谜题]\n' + puzzleDigestCache + '\n' : '')
         + (worldDigestLine() !== '' ? '[世界]\n' + worldDigestLine() + '\n' : '')
         + (contentDigestLine() !== '' ? '[内容]\n' + contentDigestLine() + '\n' : '')
-        + '数字/符号/日期/颜色/方向是线索：记录用 game_clues（观察必须带 game_evidence 的 evId），登记机关用 game_puzzle。'
+        + '数字/符号/日期/颜色/方向是线索；死亡、身份、规则、地点关系等强叙事事实也会自动进入文本线索簿。记录用 game_clues（观察必须带 game_evidence 的 evId），查看本局线索簿用 action=book，登记机关用 game_puzzle。'
         + '房间/道具用 game_world，内容类型用 game_classify；改判必须写理由，插件会记 history。'
         + '三层要分开：观察=游戏明确给出，推断=由观察推出，假设=未验证且不进摘要。'
         + '同一时刻既值得吐槽又值得说线索时，先说线索、吐槽让位；一次只发一句。'
@@ -4032,6 +4511,10 @@ export function apply(ctx, rawConfig) {
                 if (typeof event.style === 'string' && event.style !== '' && event.style !== 'unknown') heard.style = event.style
                 if (typeof event.emotionEvent === 'string' && event.emotionEvent !== '' && event.emotionEvent !== 'unknown') heard.voiceEvent = event.emotionEvent
                 if (watcher.lastAudioTag !== '') heard.soundTags = watcher.lastAudioTag
+                const hasConfidence = Object.prototype.hasOwnProperty.call(event, 'confidence') && Number.isFinite(Number(event.confidence))
+                if (hasConfidence) heard.confidence = Math.max(0, Math.min(1, Number(event.confidence)))
+                if (hasConfidence && heard.confidence < asrMinConfidence()) heard.lowConfidence = true
+                if (puzzleMode() && isScareVoice(heard)) noteScareNow(at, 'speech')
                 const speechEvidence = noteEvidence({
                   t: at,
                   source: 'asr',
@@ -4041,7 +4524,10 @@ export function apply(ctx, rawConfig) {
                   score: 0,
                   kind: 'line',
                 })
-                if (speechEvidence !== '') heard.evId = speechEvidence
+                if (speechEvidence !== '') {
+                  heard.evId = speechEvidence
+                  if (!heard.lowConfidence) maybeRecordNarrativeClue(text, speechEvidence, at, 'asr')
+                }
                 watcher.queue.add('speech', { text, at, ...heard })
                 // Puzzle mode keeps a coarse tension estimate so a tense scene
                 // slows the clue notices down instead of muting them.
@@ -4052,9 +4538,12 @@ export function apply(ctx, rawConfig) {
                     soundTags: heard.soundTags || '',
                   })
                 }
-                noteDialogueLine(text)
-                noteCandidateText(text, 'asr')
-                void maybeAutoCharacters(text)
+                if (!heard.lowConfidence) {
+                  noteSceneText(text, at)
+                  noteDialogueLine(text)
+                  noteCandidateText(text, 'asr')
+                  if (!isCreditsText(text) && !isMenuText(text)) void maybeAutoCharacters(text)
+                }
                 void appendSpeech({ t: at, text, id: Number(event && event.id) || 0, ...heard })
               }
               watcher.asrNextId = Math.max(watcher.asrNextId, Number(event && event.id) || 0)
@@ -4409,7 +4898,7 @@ export function apply(ctx, rawConfig) {
       // The timeline got the event either way; only a cut or a big move is worth
       // interrupting the player for.
       if (shouldWake(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts }), 'wake')
-      await pruneFrames(framesDir(), keepFrames())
+      await pruneFrames(framesDir(), keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
     } catch (error) {
       watcher.error = error instanceof Error ? error.message : String(error)
     } finally {
@@ -4439,11 +4928,14 @@ export function apply(ctx, rawConfig) {
     watcher.engine = 'native'
     watcher.fps = settings.fps
     watcher.lastRatio = 0
+    noteWindowTitle(started.title, 'start')
+    armTitlePoll(1000)
     return started
   }
 
   /** Stop native sampling and detach the frame listener. */
   function stopNativeWatch() {
+    stopTitlePoll()
     if (agentState.offFrame !== null) {
       agentState.offFrame()
       agentState.offFrame = null
@@ -4481,8 +4973,8 @@ export function apply(ctx, rawConfig) {
         ? ' A puzzle overlay is active on top of the watch companion this session: the watch contract above still holds, and the overlay adds clue reading and hint discipline. '
           + 'Conflict resolution, in order: the player\'s own question first; then a clue worth recording; then a watch remark; then banter. One message = one sentence; '
           + 'open a watch sentence with ' + PET_MARKER + ' and a puzzle sentence with ' + PUZZLE_MARKER + ', never both. When the overlay policy suppresses a watch remark, do not try to smuggle it back into the puzzle line. '
-          + 'Numbers, symbols, dates, colours and directions that appear on screen are clues, not scenery; the clue channel reports them separately from dialogue. '
-          + 'Record what you find with game_clues (every observation needs an evId from game_evidence) and define what the clues belong to with game_puzzle. '
+          + 'Numbers, symbols, dates, colours and directions that appear on screen are clues, not scenery; strong story facts about death, identity, rules and places also enter the text clue notebook automatically. '
+          + 'Record what you find with game_clues (every observation needs an evId from game_evidence), use action=book to read the current clue notebook, and define what the clues belong to with game_puzzle. '
           + 'Track rooms and items with game_world; classify a room as story, bonus menu, easter egg, credits or debug with game_classify (a revision must carry a reason and is recorded). '
           + (puzzleDigestCache !== '' ? '\n[谜题]\n' + puzzleDigestCache + '\n' : '')
           + 'Keep three layers apart: observation (what the screen or the audio plainly shows), inference (a guess built on observations) and hypothesis (unverified). '
@@ -4635,7 +5127,7 @@ export function apply(ctx, rawConfig) {
         }
         try {
           const saved = await saveFromAgent(agent, target.maxWidth)
-          await pruneFrames(dir, keepFrames())
+          await pruneFrames(dir, keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
           watcher.lastPath = saved.path
           watcher.lastFrameAt = Date.now()
           let text = ''
@@ -4697,7 +5189,7 @@ export function apply(ctx, rawConfig) {
         maxWidth: target.maxWidth,
         outDir: dir,
       })
-      await pruneFrames(dir, keepFrames())
+      await pruneFrames(dir, keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
       watcher.lastPath = payload.path
       watcher.lastFrameAt = Date.now()
       return {
@@ -4722,6 +5214,7 @@ export function apply(ctx, rawConfig) {
         ocrPriority: puzzleOcrPriority(),
         shareQuota: puzzleShareQuota(),
         promptBudget: puzzlePromptBudget(),
+        scareReaction: puzzleScareReaction(),
         ocrOwner: watcher.ocrOwner,
         suppressed: watcher.puzzle.suppressed,
         pendingNotice: watcher.puzzle.pendingNotice !== null,
@@ -4737,6 +5230,7 @@ export function apply(ctx, rawConfig) {
       running: watcher.running,
       mode: target.mode,
       windowTitle: target.windowTitle || '',
+      actualWindowTitle: agentState.title || '',
       processName: target.processName || '',
       samples: watcher.samples,
       changes: watcher.changes,
@@ -4918,6 +5412,7 @@ export function apply(ctx, rawConfig) {
       minGapMs: Math.round(numberOption(readOption(config, 'minGapMs', 3000), 0, 600000, 3000)),
       maxWidth: target.maxWidth,
     }
+    agentState.title = ''
     watcher.samples = 0
     watcher.changes = 0
     watcher.lastChangeAt = 0
@@ -4932,6 +5427,7 @@ export function apply(ctx, rawConfig) {
     watcher.lastMotion = null
     watcher.lastSheet = null
     watcher.frames = []
+    watcher.pinnedFrames = new Map()
     watcher.error = ''
     watcher.lastTickAt = 0
     watcher.textEvents = []
@@ -4950,6 +5446,7 @@ export function apply(ctx, rawConfig) {
     watcher.lastBanterAt = 0
     watcher.banterCount = 0
     watcher.recentBanter.length = 0
+    watcher.scene = { kind: 'dialogue', until: 0, reason: '' }
     watcher.peakMotion = 0
     // A new session starts with no candidate nouns: the previous game's cast must
     // not leak into this one's list.
@@ -4963,6 +5460,10 @@ export function apply(ctx, rawConfig) {
       lastNoticeAt: 0,
       scareUntil: 0,
       scareReason: '',
+      lastScareReactionAt: 0,
+      scareReactionPending: false,
+      scareReactionSeq: 0,
+      lastNarrativeClueAt: 0,
       tension: 0,
       lastScanAt: 0,
       scanBusy: false,
@@ -5011,6 +5512,7 @@ export function apply(ctx, rawConfig) {
     // re-anchor captureRect here so a resize between sessions is re-measured
     // against the new size instead of being reported as stale forever.
     resetCaptureRectAnchor()
+    puzzleLoaded = false
     try {
       await startNativeWatch(watcher.settings)
     } catch (error) {
@@ -5020,6 +5522,7 @@ export function apply(ctx, rawConfig) {
       watcher.error = error instanceof Error ? error.message : String(error)
       armSamplerLoop()
     }
+    await loadVideoHotwords()
     if (audioSource() !== '') {
       try {
         await startAudioCapture()
@@ -5077,7 +5580,9 @@ export function apply(ctx, rawConfig) {
           ? ''
           : `；最近一次采样 ${describeAge(value.lastTickAgeSeconds * 1000)}`
         const failure = value.error ? `；截图失败：${value.error}` : ''
-        const where = value.mode === 'window' ? '窗口' : '全屏'
+        const where = value.mode === 'window'
+          ? `窗口${value.actualWindowTitle ? '「' + value.actualWindowTitle + '」' : ''}`
+          : '全屏'
         const cutNote = value.cuts ? `（其中换镜 ${value.cuts} 次${value.lastKind ? '，最近是' + kindLabel(value.lastKind) : ''}）` : ''
         const engineLabel = value.engine === 'native' ? `原生 ${value.fps ?? '?'}fps` : value.engine === 'powershell' ? 'PowerShell 慢速' : ''
         const textLabel = (value.textEvents ? `、文字事件 ${value.textEvents} 条` : '')
@@ -5095,7 +5600,7 @@ export function apply(ctx, rawConfig) {
           : ''
         const memoryNote = value.values?.memoryEnabled === false
           ? '\n记忆：关'
-          : `\n记忆：开 · 空间 ${value.values?.memorySpace || '（自动）'} · 每 10 分钟最多新增 ${value.values?.memoryWritesPer10Min ?? '?'} 条`
+          : `\n记忆：开 · 空间 ${value.values?.memorySpace || '（自动）'} · 标题分区 ${value.values?.memoryByVideoTitle ? '开' : '关'} · 每 10 分钟最多新增 ${value.values?.memoryWritesPer10Min ?? '?'} 条`
         const crop = value.captureRect || {}
         const cropNote = crop.note
           ? `\n画面裁剪：${crop.note}`
@@ -5104,6 +5609,7 @@ export function apply(ctx, rawConfig) {
         const overlayNote = overlay
           ? `\n解谜叠加：唤醒 ${overlay.wakePolicy} · 吐槽 ${overlay.banterPolicy} · OCR ${overlay.ocrPriority}`
             + ` · 配额${overlay.shareQuota ? '共用' : '独立'} · 提示词附录 ≤${overlay.promptBudget} 字`
+            + ` · 惊吓反应${overlay.scareReaction ? '开' : '关'}`
             + ` · 已抑制 ${overlay.suppressed} 次`
             + (overlay.pendingNotice ? ' · 有通知待发' : '')
             + (overlay.ocrOwner ? ` · OCR 锁在 ${overlay.ocrOwner}` : '')
@@ -5180,12 +5686,14 @@ export function apply(ctx, rawConfig) {
       + 'happened so far, which then replaces the individual events in the digest). '
       + 'action=candidates lists repeated strings from the subtitles and the audio with their evidence and sample lines: '
       + 'use it to decide whether a recurring word is a person name, a place, or just an ordinary word before recording it. '
+      + 'action=spaces lists existing game/video memory folders and marks the current one. '
+      + 'action=hotwords reads or sets the current game/video hotword list when asrHotwordsByVideo is on. '
       + 'Only record what the game actually showed — no guesses, and nothing the player has not seen yet.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['read', 'remember', 'candidates'], description: 'read (default) returns the digest and the full records; remember writes one entry; candidates lists repeated proper-noun candidates with their context.' },
+        action: { type: 'string', enum: ['read', 'remember', 'candidates', 'spaces', 'hotwords'], description: 'read (default) returns the digest and full records; remember writes one entry; candidates lists proper-noun candidates; spaces lists memory folders; hotwords reads/sets the current video hotwords.' },
         kind: { type: 'string', enum: ['character', 'event', 'thread', 'resolve', 'summary'], description: 'Only for action=remember.' },
         name: { type: 'string', description: 'kind=character: the name as the game shows it.' },
         role: { type: 'string', description: 'kind=character: one short role, e.g. 所长 / 实习生 / 委托人.' },
@@ -5196,6 +5704,7 @@ export function apply(ctx, rawConfig) {
         question: { type: 'string', description: 'kind=thread/resolve: the open question, e.g. 那个能力到底是什么.' },
         known: { type: 'boolean', description: 'Whether the player has seen this yet. Default true; set false only for things you inferred ahead of the game.' },
         layer: { type: 'string', enum: ['observation', 'inference', 'hypothesis'], description: 'How sure this record is. observation = the game plainly showed it; inference = follows from observations; hypothesis = a guess. Hypotheses never ride in the digest, so an unproven guess cannot be quoted back as a setting.' },
+        hotwords: { type: 'string', description: 'action=hotwords: comma-separated names/terms for the current game or video. Omit to read; pass an empty string to clear.' },
       },
     },
     output: {
@@ -5212,6 +5721,8 @@ export function apply(ctx, rawConfig) {
           threads: { type: 'array', items: { type: 'object', additionalProperties: true } },
           events: { type: 'array', items: { type: 'object', additionalProperties: true } },
           candidates: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          spaces: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          hotwords: { type: 'string' },
           created: { type: 'boolean' },
           suspected: { type: 'string' },
           summary: { type: 'object', additionalProperties: true },
@@ -5222,6 +5733,17 @@ export function apply(ctx, rawConfig) {
       render: (_args, value) => {
         if (!value.ok) {
           return [{ type: 'text', text: '没有写入：' + (value.reason || 'unknown') + '。' }]
+        }
+        if (value.action === 'spaces') {
+          const list = Array.isArray(value.spaces) ? value.spaces : []
+          if (list.length === 0) return [{ type: 'text', text: '还没有记忆空间。当前空间：' + value.space }]
+          return [{
+            type: 'text',
+            text: '当前空间：' + value.space + '\n' + list.map((entry) => `- ${entry.space}${entry.current ? '（当前）' : ''} · ${entry.path}`).join('\n'),
+          }]
+        }
+        if (value.action === 'hotwords') {
+          return [{ type: 'text', text: '当前空间热词（' + value.space + '）：' + (value.hotwords || '（空）') }]
         }
         if (value.action === 'candidates') {
           const list = Array.isArray(value.candidates) ? value.candidates : []
@@ -5255,6 +5777,19 @@ export function apply(ctx, rawConfig) {
       },
     },
     async execute(args) {
+      if (args && args.action === 'spaces') {
+        return { ok: true, action: 'spaces', space: memorySpace(), spaces: await listMemorySpaces() }
+      }
+      if (args && args.action === 'hotwords') {
+        if (!asrHotwordsByVideo()) return { ok: false, action: 'hotwords', reason: '先开启 asrHotwordsByVideo，再为当前视频保存热词。' }
+        if (Object.prototype.hasOwnProperty.call(args, 'hotwords')) {
+          await saveVideoHotwords(args.hotwords)
+          detach(reloadVideoHotwords(), 'video-hotwords')
+        } else {
+          await loadVideoHotwords()
+        }
+        return { ok: true, action: 'hotwords', space: memorySpace(), hotwords: activeVideoHotwords }
+      }
       if (args && args.action === 'candidates') {
         return {
           ok: true,
@@ -5274,7 +5809,8 @@ export function apply(ctx, rawConfig) {
       }
       const action = args && args.action === 'remember' ? 'remember' : 'read'
       if (action === 'remember') {
-        const result = await applyMemoryWrite(args)
+        const space = memorySpace()
+        const result = await applyMemoryWrite(args, space)
         const state = await loadMemory()
         return {
           ok: result.ok,
@@ -5645,13 +6181,13 @@ export function apply(ctx, rawConfig) {
       'Structured clues for the puzzle in progress: numbers, dates, Roman numerals, symbols, colours, directions and written rules. '
       + 'Every clue must cite the evidence it came from (evId from game_evidence, or cl: an already-recorded clue). '
       + 'A clue with no evidence can only be stored as a hypothesis (layer=hypothesis), and hypotheses are never shown in the prompt. '
-      + 'action=add records one clue, list shows the table, link attaches a clue to a puzzle, drop removes a wrong reading. '
+      + 'action=add records one clue, list shows the table, book shows the current clue notebook with timestamps and evidence, link attaches a clue to a puzzle, drop removes a wrong reading. '
       + 'Only available in horror-puzzle mode.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['list', 'add', 'link', 'drop'], description: 'list the clue table, add one clue, link a clue to a puzzle, or drop a clue.' },
+        action: { type: 'string', enum: ['list', 'add', 'book', 'link', 'drop'], description: 'list the clue table, add one clue, show the clue notebook, link a clue to a puzzle, or drop a clue.' },
         kind: { type: 'string', enum: CLUE_KINDS, description: 'What kind of clue this is.' },
         value: { type: 'string', description: 'The clue itself, e.g. "2413", "MMXX", "△□", "红色", "顺时针".' },
         location: { type: 'string', description: 'Where it was seen, e.g. 书房 / 走廊. Optional but useful in the digest.' },
@@ -5697,6 +6233,15 @@ export function apply(ctx, rawConfig) {
         if (value.action === 'drop') {
           return [{ type: 'text', text: '已删除这条线索。\n' + (value.digest || '') }]
         }
+        if (value.action === 'book') {
+          const clues = Array.isArray(value.clues) ? value.clues : []
+          if (clues.length === 0) return [{ type: 'text', text: '本局线索簿还是空的。看到关键事实后用 game_evidence 取证，再用 action=add 记一条。' }]
+          const lines = clues.map((clue) => {
+            const when = clue.lastSeen ? new Date(clue.lastSeen).toLocaleTimeString('zh-CN', { hour12: false }) : '--:--:--'
+            return `- [${when}] ${clue.value}${clue.location ? '（' + clue.location + '）' : ''} · 证据 ${(clue.evidence || []).join(',') || '无'}`
+          })
+          return [{ type: 'text', text: '本局线索簿：\n' + lines.join('\n') }]
+        }
         const clues = Array.isArray(value.clues) ? value.clues : []
         if (clues.length === 0) return [{ type: 'text', text: '还没有线索。看到数字/符号先用 game_evidence 取证，再用 action=add 记一条。' }]
         const lines = clues.map((clue) => {
@@ -5712,8 +6257,8 @@ export function apply(ctx, rawConfig) {
         return { ok: false, action: args.action || 'list', reason: '线索表只在恐怖解谜模式下可用：先用 game_config 把 gameMode 切到 horror-puzzle' }
       }
       await ensurePuzzleLoaded()
-      const action = ['add', 'link', 'drop'].includes(args.action) ? args.action : 'list'
-      if (action === 'list') {
+      const action = ['add', 'book', 'link', 'drop'].includes(args.action) ? args.action : 'list'
+      if (action === 'list' || action === 'book') {
         const limit = Math.max(1, Math.min(100, Math.round(Number(args.limit) || 40)))
         return {
           ok: true,
@@ -5765,6 +6310,7 @@ export function apply(ctx, rawConfig) {
           reason: '这些 evId 不在证据环里：' + missing.join('、') + '（会话太久被清理，或 id 写错了）。用 game_evidence list 重新查。',
         }
       }
+      for (const evidenceId of evidenceIds) pinEvidenceFrame(evidenceId)
       const result = upsertClue(puzzleState.clues, {
         kind: args.kind,
         value: args.value,
@@ -6425,16 +6971,18 @@ export function apply(ctx, rawConfig) {
           ? `模式：恐怖解谜·叠加层（陪看照常；唤醒 ${value.values?.puzzleWakePolicy ?? 'coexist'} · 吐槽 ${value.values?.puzzleBanterPolicy ?? 'defer'} · OCR 优先 ${value.values?.puzzleOcrPriority ?? 'subtitle'}）· 游戏 ID ${value.values?.puzzleGameId || '(空)'} / 周目 ${value.values?.puzzlePlaythrough || '(空)'}`
           : `模式：陪看（默认）`
         const puzzleLine = puzzle
-          ? `解谜：巡检 ${value.values?.puzzleScanSec ?? '?'} 秒 · 线索区域 ${value.values?.puzzleClueRegion ?? 'full'} · 暗图增强 ${value.values?.puzzleOcrEnhance ? '开' : '关'} · 回复上限 ${value.values?.puzzleMaxChars ?? '?'} 字 · 提示默认 L${value.values?.puzzleHintDefault ?? '?'} · 线索提醒间隔 ${value.values?.puzzleNoticeGapSec ?? '?'} 秒 · 惊吓静音 ${value.values?.puzzleScareMuteSec ?? '?'} 秒 · 提示词附录 ≤${value.values?.puzzlePromptBudget ?? '?'} 字 · 配额${value.values?.puzzleShareQuota !== false ? '共用' : '独立'} · 剧透过滤${value.values?.puzzleSpoilerGuard !== false ? '开' : '关'}`
+          ? `解谜：巡检 ${value.values?.puzzleScanSec ?? '?'} 秒 · 线索区域 ${value.values?.puzzleClueRegion ?? 'full'} · 暗图增强 ${value.values?.puzzleOcrEnhance ? '开' : '关'} · 回复上限 ${value.values?.puzzleMaxChars ?? '?'} 字 · 提示默认 L${value.values?.puzzleHintDefault ?? '?'} · 线索提醒间隔 ${value.values?.puzzleNoticeGapSec ?? '?'} 秒 · 惊吓静音 ${value.values?.puzzleScareMuteSec ?? '?'} 秒 · 惊吓反应 ${value.values?.puzzleScareReaction ? '开' : '关'} · 提示词附录 ≤${value.values?.puzzlePromptBudget ?? '?'} 字 · 配额${value.values?.puzzleShareQuota !== false ? '共用' : '独立'} · 剧透过滤${value.values?.puzzleSpoilerGuard !== false ? '开' : '关'}`
           : ''
         const lines = [
           `schema=${value.schemaLoaded ? 'loaded' : 'missing'} from ${value.schemaSource}; host namespace=${value.namespace ? 'served' : 'NOT served'}`,
           modeLine,
           ...(puzzleLine ? [puzzleLine] : []),
           `values: mode=${value.values?.captureMode ?? '?'}, title=${JSON.stringify(value.values?.windowTitle ?? '')}, process=${JSON.stringify(value.values?.processName ?? '')}, interval=${value.values?.intervalMs ?? '?'}ms, threshold=${value.values?.changeThreshold ?? '?'}, notify=${value.values?.autoNotify ? (value.values?.notifyUnlimited ? '实时·不限条数' : '限 ' + (value.values?.notifyMaxPer10Min ?? '?') + ' 条/10 分钟') : 'off'}${value.values?.autoNotify ? ` (间隔 ${value.values?.notifyMinGapMs ?? '?'}ms)` : ''}`,
-          `保留：磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条 · OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`,
-          `唤醒：${value.values?.autoNotify ? '开' : '关'} · ${value.values?.useCustomWakePrompt ? '自定义提示词' : '默认提示词'}${value.values?.useCustomWakePrompt && value.values?.wakePrompt ? '（' + String(value.values.wakePrompt).slice(0, 24) + '…）' : ''} · 间隔 ${Math.round(notifyMinGapMs() / 1000)} 秒`,
-          `语音进唤醒 ${value.values?.wakeSpeechSec ?? '?'} 秒 / ${value.values?.wakeSpeechLines ?? '?'} 句 · 播报上限 ${value.values?.wakeMaxChars ?? '?'} 字 · OCR band ${value.values?.ocrBandRect ? value.values.ocrBandRect : (value.values?.ocrBandTop ?? '?') + '~' + (value.values?.ocrBandBottom ?? '?')} · 遮罩 ${JSON.stringify(value.values?.maskWindows ?? '')} · 锁窗 ${value.values?.lockWindow ? '开' : '关'} · 热词 ${(value.values?.asrHotwords || '(空)').slice(0, 40)}`,
+          value.values?.retentionPreset && value.values.retentionPreset !== RETENTION_CUSTOM
+            ? `保留：${retentionMinutes(value.values.retentionPreset)} 分钟档（磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条）· OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`
+            : `保留：自定义 · 磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条 · OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`,
+          `唤醒：${value.values?.autoNotify ? '开' : '关'} · ${WAKE_PROMPT_PRESETS[value.values?.wakePromptPreset]?.label || (value.values?.useCustomWakePrompt ? '自定义' : '搭子')}提示词${value.values?.wakePromptPreset === 'custom' && value.values?.wakePrompt ? '（' + String(value.values.wakePrompt).slice(0, 24) + '…）' : ''} · 间隔 ${Math.round(notifyMinGapMs() / 1000)} 秒`,
+          `语音进唤醒 ${value.values?.wakeSpeechSec ?? '?'} 秒 / ${value.values?.wakeSpeechLines ?? '?'} 句 · 播报上限 ${value.values?.wakeMaxChars ?? '?'} 字 · OCR band ${value.values?.ocrBandRect ? value.values.ocrBandRect : (value.values?.ocrBandTop ?? '?') + '~' + (value.values?.ocrBandBottom ?? '?')} · 遮罩 ${JSON.stringify(value.values?.maskWindows ?? '')} · 锁窗 ${value.values?.lockWindow ? '开' : '关'} · 热词 ${(value.values?.asrHotwords || '(空)').slice(0, 40)}${value.values?.asrHotwordsByVideo ? '（按视频）' : ''} · 置信度 ≥${value.values?.asrMinConfidence ?? 0.55}`,
           `听觉：情绪打标 ${value.values?.asrTags === false ? '关' : '开'} · 声音事件 ${value.values?.asrSounds === false ? '关' : '开'} · 静音判定 ${value.values?.asrVad ?? 'auto'} · 编造过滤 ${value.values?.asrArtifactFilter === false ? '关' : '开'}`,
         ]
         if (value.applied === true) lines.unshift('配置已保存并立即生效。')
@@ -6455,12 +7003,14 @@ export function apply(ctx, rawConfig) {
         frameHistory: frameHistory(),
         eventCapacity: eventCapacity(),
         keepTextEvents: keepTextEvents(),
+        retentionPreset: retentionPreset(),
         keepOcrBands: keepOcrBands(),
         ocrBatchSize: ocrBatchSize(),
         muteAfter: muteAfter(),
         autoNotify: autoNotify(),
+        wakePromptPreset: wakePromptPreset(),
         useCustomWakePrompt: useCustomWakePrompt(),
-        wakePrompt: wakePrompt(),
+        wakePrompt: customWakePrompt(),
         petBackend: petBackendKind(),
         petEndpoint: petEndpoint(),
         petName: petName(),
@@ -6480,11 +7030,14 @@ export function apply(ctx, rawConfig) {
         banterPrompt: banterPrompt(),
         memoryEnabled: memoryEnabled(),
         memorySpace: memorySpace(),
+        memoryByVideoTitle: memoryByVideoTitle(),
         memoryWritesPer10Min: memoryWritesPer10Min(),
         notifyMinGapMs: notifyMinGapMs(),
         notifyUnlimited: notifyUnlimited(),
         notifyMaxPer10Min: notifyMaxPer10Min(),
         asrHotwords: asrHotwords(),
+        asrHotwordsByVideo: asrHotwordsByVideo(),
+        asrMinConfidence: asrMinConfidence(),
         asrTags: readOption(config, 'asrTags', true) !== false,
         asrArtifactFilter: readOption(config, 'asrArtifactFilter', true) !== false,
         asrVad: String(readOption(config, 'asrVad', 'auto')).trim() || 'auto',
@@ -6512,6 +7065,7 @@ export function apply(ctx, rawConfig) {
         puzzleSolverPort: puzzleSolverPort(),
         puzzleEvidenceKeep: puzzleEvidenceKeep(),
         puzzleScareMuteSec: puzzleScareMuteSec(),
+        puzzleScareReaction: puzzleScareReaction(),
         puzzleTensionQuiet: puzzleTensionQuiet(),
         puzzleSpoilerLog: puzzleSpoilerLog(),
         puzzleNoticeGapSec: puzzleNoticeGapSec(),
@@ -6560,21 +7114,34 @@ export function apply(ctx, rawConfig) {
       if (typeof args.processName === 'string') patch.processName = args.processName
       if (typeof args.intervalMs === 'number') patch.intervalMs = Math.round(numberOption(args.intervalMs, 500, 60000, 1500))
       if (typeof args.changeThreshold === 'number') patch.changeThreshold = numberOption(args.changeThreshold, 0.001, 1, 0.03)
-      if (typeof args.keepFrames === 'number') patch.keepFrames = Math.round(numberOption(args.keepFrames, 1, 200, 60))
-      if (typeof args.frameHistory === 'number') patch.frameHistory = Math.round(numberOption(args.frameHistory, 2, 200, 60))
-      if (typeof args.eventCapacity === 'number') patch.eventCapacity = Math.round(numberOption(args.eventCapacity, 50, 5000, 500))
-      if (typeof args.keepTextEvents === 'number') patch.keepTextEvents = Math.round(numberOption(args.keepTextEvents, 20, 2000, 200))
+      if (typeof args.keepFrames === 'number') patch.keepFrames = Math.round(numberOption(args.keepFrames, 1, 4500, 60))
+      if (typeof args.frameHistory === 'number') patch.frameHistory = Math.round(numberOption(args.frameHistory, 2, 4500, 60))
+      if (typeof args.eventCapacity === 'number') patch.eventCapacity = Math.round(numberOption(args.eventCapacity, 50, 9000, 500))
+      if (typeof args.keepTextEvents === 'number') patch.keepTextEvents = Math.round(numberOption(args.keepTextEvents, 20, 3000, 200))
+      if (typeof args.retentionPreset === 'string') {
+        const preset = args.retentionPreset.trim()
+        if (preset !== RETENTION_CUSTOM && !isRetentionPreset(preset)) {
+          throw new Error('retentionPreset 不合法：需要 15m / 30m / 60m / custom')
+        }
+        patch.retentionPreset = preset
+      }
       if (typeof args.keepOcrBands === 'number') patch.keepOcrBands = Math.round(numberOption(args.keepOcrBands, 2, 12, 6))
       if (typeof args.ocrBatchSize === 'number') patch.ocrBatchSize = Math.round(numberOption(args.ocrBatchSize, 1, 6, 3))
       if (typeof args.muteAfter === 'number') patch.muteAfter = Math.round(numberOption(args.muteAfter, 2, 20, 3))
       if (typeof args.autoNotify === 'boolean') patch.autoNotify = args.autoNotify
-      if (typeof args.useCustomWakePrompt === 'boolean') patch.useCustomWakePrompt = args.useCustomWakePrompt
-      if (typeof args.wakePrompt === 'string') patch.wakePrompt = args.wakePrompt.slice(0, 300)
+      if (['buddy', 'narrator', 'custom'].includes(args.wakePromptPreset)) {
+        patch.wakePromptPreset = args.wakePromptPreset
+        patch.useCustomWakePrompt = args.wakePromptPreset === 'custom'
+      } else if (typeof args.useCustomWakePrompt === 'boolean') {
+        patch.useCustomWakePrompt = args.useCustomWakePrompt
+        patch.wakePromptPreset = args.useCustomWakePrompt ? 'custom' : 'buddy'
+      }
+      if (typeof args.wakePrompt === 'string') patch.wakePrompt = args.wakePrompt.slice(0, 1200)
       if (args.petBackend === 'off' || args.petBackend === 'dsh-pet' || args.petBackend === 'webhook') patch.petBackend = args.petBackend
       if (typeof args.petEndpoint === 'string') patch.petEndpoint = args.petEndpoint.trim()
       if (typeof args.petName === 'string') patch.petName = args.petName.trim() || 'main'
       if (typeof args.petDurationMs === 'number') patch.petDurationMs = Math.round(numberOption(args.petDurationMs, 1000, 60000, 8000))
-      if (typeof args.petMaxChars === 'number') patch.petMaxChars = Math.round(numberOption(args.petMaxChars, 20, 300, 80))
+      if (typeof args.petMaxChars === 'number') patch.petMaxChars = Math.round(numberOption(args.petMaxChars, 20, 300, 120))
       if (typeof args.petOnlyMarked === 'boolean') patch.petOnlyMarked = args.petOnlyMarked
       if (typeof args.petSpeak === 'boolean') patch.petSpeak = args.petSpeak
       if (typeof args.petAnimations === 'boolean') patch.petAnimations = args.petAnimations
@@ -6589,11 +7156,14 @@ export function apply(ctx, rawConfig) {
       if (typeof args.banterPrompt === 'string') patch.banterPrompt = args.banterPrompt.slice(0, 300)
       if (typeof args.memoryEnabled === 'boolean') patch.memoryEnabled = args.memoryEnabled
       if (typeof args.memorySpace === 'string') patch.memorySpace = args.memorySpace.trim().slice(0, 40)
+      if (typeof args.memoryByVideoTitle === 'boolean') patch.memoryByVideoTitle = args.memoryByVideoTitle
       if (typeof args.memoryWritesPer10Min === 'number') patch.memoryWritesPer10Min = Math.round(numberOption(args.memoryWritesPer10Min, 1, 20, 3))
       if (typeof args.notifyMinGapMs === 'number') patch.notifyMinGapMs = Math.round(numberOption(args.notifyMinGapMs, 0, 3600000, 45000))
       if (typeof args.notifyUnlimited === 'boolean') patch.notifyUnlimited = args.notifyUnlimited
       if (typeof args.notifyMaxPer10Min === 'number') patch.notifyMaxPer10Min = Math.round(numberOption(args.notifyMaxPer10Min, 0, 1000, 10))
       if (typeof args.asrHotwords === 'string') patch.asrHotwords = args.asrHotwords.trim().slice(0, 400)
+      if (typeof args.asrHotwordsByVideo === 'boolean') patch.asrHotwordsByVideo = args.asrHotwordsByVideo
+      if (typeof args.asrMinConfidence === 'number') patch.asrMinConfidence = Math.round(numberOption(args.asrMinConfidence, 0, 1, 0.55) * 100) / 100
       if (typeof args.asrTags === 'boolean') patch.asrTags = args.asrTags
       if (typeof args.asrArtifactFilter === 'boolean') patch.asrArtifactFilter = args.asrArtifactFilter
       if (typeof args.asrVad === 'string') patch.asrVad = ['auto', 'silero', 'energy'].includes(args.asrVad.trim()) ? args.asrVad.trim() : 'auto'
@@ -6608,7 +7178,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.lockWindow === 'boolean') patch.lockWindow = args.lockWindow
       if (typeof args.wakeSpeechSec === 'number') patch.wakeSpeechSec = Math.round(numberOption(args.wakeSpeechSec, 5, 120, 15))
       if (typeof args.wakeSpeechLines === 'number') patch.wakeSpeechLines = Math.round(numberOption(args.wakeSpeechLines, 1, 10, 4))
-      if (typeof args.wakeMaxChars === 'number') patch.wakeMaxChars = Math.round(numberOption(args.wakeMaxChars, 20, 120, 45))
+      if (typeof args.wakeMaxChars === 'number') patch.wakeMaxChars = Math.round(numberOption(args.wakeMaxChars, 20, 120, 120))
       if (typeof args.memoryAutoCharacter === 'boolean') patch.memoryAutoCharacter = args.memoryAutoCharacter
       if (args.gameMode === 'watch' || args.gameMode === 'horror-puzzle') patch.gameMode = args.gameMode
       if (typeof args.puzzleGameId === 'string') patch.puzzleGameId = args.puzzleGameId.trim().slice(0, 40)
@@ -6621,6 +7191,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.puzzleSolverPort === 'number') patch.puzzleSolverPort = Math.round(numberOption(args.puzzleSolverPort, 1024, 65535, 8767))
       if (typeof args.puzzleEvidenceKeep === 'number') patch.puzzleEvidenceKeep = Math.round(numberOption(args.puzzleEvidenceKeep, 50, 5000, 500))
       if (typeof args.puzzleScareMuteSec === 'number') patch.puzzleScareMuteSec = Math.round(numberOption(args.puzzleScareMuteSec, 0, 60, 6))
+      if (typeof args.puzzleScareReaction === 'boolean') patch.puzzleScareReaction = args.puzzleScareReaction
       if (typeof args.puzzleTensionQuiet === 'boolean') patch.puzzleTensionQuiet = args.puzzleTensionQuiet
       if (typeof args.puzzleSpoilerLog === 'boolean') patch.puzzleSpoilerLog = args.puzzleSpoilerLog
       if (typeof args.puzzleNoticeGapSec === 'number') patch.puzzleNoticeGapSec = Math.round(numberOption(args.puzzleNoticeGapSec, 0, 3600, 120))
@@ -6633,7 +7204,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.puzzleShareQuota === 'boolean') patch.puzzleShareQuota = args.puzzleShareQuota
       if (typeof args.puzzleTotalWritesPer10Min === 'number') patch.puzzleTotalWritesPer10Min = Math.round(numberOption(args.puzzleTotalWritesPer10Min, 1, 200, 20))
       if (Object.keys(patch).length === 0) {
-        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, asrHotwords, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota or puzzleTotalWritesPer10Min')
+        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota or puzzleTotalWritesPer10Min')
       }
 
       const editor = ctx.get('configEditor')
@@ -6733,11 +7304,12 @@ export function apply(ctx, rawConfig) {
           sendJson(403, { ok: false, error: 'only loopback peers may open a folder' })
           return
         }
+        const root = String(request.url || '').includes('root=1')
+        const dir = root ? memoryRootDir() : memoryDir()
         if (process.platform !== 'win32') {
-          sendJson(501, { ok: false, path: memoryDir(), error: '只支持 Windows：这里用 Explorer 打开目录' })
+          sendJson(501, { ok: false, path: dir, error: '只支持 Windows：这里用 Explorer 打开目录' })
           return
         }
-        const dir = memoryDir()
         void mkdir(dir, { recursive: true })
           .then(() => {
             // detached + ignore: the explorer process must not hold this host
@@ -6971,6 +7543,60 @@ export function apply(ctx, rawConfig) {
       },
     }))
 
+    // 保留档位估算：配置页选 15 / 30 / 60 分钟档时，按实测采样节奏换算成四个环形
+    // 缓冲的大小和预计磁盘占用。只读：不启动盯屏、不写配置；单帧均值取磁盘上现有
+    // 截图（不足 5 张时用 420 KB 兜底）。
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: '/dsh-game-companion/retention',
+      handler: (request, response) => {
+        const remote = String(request.socket === undefined ? '' : request.socket.remoteAddress ?? '')
+        const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
+        const sendJson = (status, body) => {
+          response.writeHead(status, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          response.end(JSON.stringify(body))
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          response.writeHead(405, { allow: 'GET' })
+          response.end()
+          return
+        }
+        if (!loopback) {
+          sendJson(403, { ok: false, error: 'this endpoint only answers loopback peers' })
+          return
+        }
+        void (async () => {
+          try {
+            const frameBytes = await averageFrameBytes()
+            const plans = {}
+            for (const [key, minutes] of Object.entries(RETENTION_PRESETS)) {
+              const plan = retentionPlan(minutes)
+              plans[key] = { ...plan, bytes: estimateDiskBytes(plan, frameBytes) }
+            }
+            const custom = {
+              minutes: null,
+              keepFrames: rawKeepFrames(),
+              frameHistory: rawFrameHistory(),
+              keepTextEvents: rawKeepTextEvents(),
+              eventCapacity: rawEventCapacity(),
+            }
+            sendJson(200, {
+              ok: true,
+              preset: retentionPreset(),
+              frameBytes,
+              plans,
+              custom: { ...custom, bytes: estimateDiskBytes(custom, frameBytes) },
+            })
+          } catch (error) {
+            sendJson(500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+          }
+        })()
+      },
+    }))
+
     // 环境自检：配置页点一下，把采样 → 帧 → OCR → 音频 → ASR 逐段探一遍。
     // 只读：不启动盯屏，不写配置；盯屏关着时如实回答“关着”。
     webCtx.effect(() => webCtx.webServer.register({
@@ -7013,6 +7639,9 @@ export function apply(ctx, rawConfig) {
   // 填了音频来源；配置改动也只在盯屏开启时才跟随启停音频通道。关闭状态下改配置
   // 不会拉起音频/转写服务，开启时 startWatching 会按最新配置启动。
   let appliedAudioSource = audioSource()
+  let appliedMemoryByVideoTitle = memoryByVideoTitle()
+  let appliedMemorySpace = String(readOption(config, 'memorySpace', '')).trim()
+  let appliedAsrHotwordsByVideo = asrHotwordsByVideo()
   /** What the sampler was started with; a change here needs a fresh start(). */
   const captureSignature = () => {
     const target = resolveTarget(config)
@@ -7033,6 +7662,33 @@ export function apply(ctx, rawConfig) {
           void startAudioCapture().catch((error) => {
             watcher.audioError = error instanceof Error ? error.message : String(error)
           })
+        }
+      }
+    }
+    const nextAsrHotwordsByVideo = asrHotwordsByVideo()
+    if (nextAsrHotwordsByVideo !== appliedAsrHotwordsByVideo) {
+      appliedAsrHotwordsByVideo = nextAsrHotwordsByVideo
+      if (watcher.running) detach(reloadVideoHotwords(), 'video-hotwords')
+    }
+    const nextMemorySpace = String(readOption(config, 'memorySpace', '')).trim()
+    if (nextMemorySpace !== appliedMemorySpace) {
+      appliedMemorySpace = nextMemorySpace
+      if (watcher.running) resetMemoryScopedState(agentState.title, agentState.title, 'config')
+    }
+    const nextMemoryByVideoTitle = memoryByVideoTitle()
+    if (nextMemoryByVideoTitle !== appliedMemoryByVideoTitle) {
+      appliedMemoryByVideoTitle = nextMemoryByVideoTitle
+      if (watcher.running) {
+        if (nextMemoryByVideoTitle) {
+          if (watcher.runningAgent) {
+            armTitlePoll(500)
+            detach(refreshWindowTitle(true), 'title-refresh')
+          } else {
+            resetMemoryScopedState(agentState.title, agentState.title, 'config')
+          }
+        } else {
+          stopTitlePoll()
+          resetMemoryScopedState(agentState.title, agentState.title, 'config')
         }
       }
     }
@@ -7078,6 +7734,9 @@ export function apply(ctx, rawConfig) {
       })
       // A start() that landed while this probe was in flight owns the counters now.
       if (generation !== watcher.generation) return
+      if (settings.mode === 'window' && probe.window && probe.window !== '(full desktop)') {
+        noteWindowTitle(probe.window, 'capture')
+      }
       watcher.lastTickAt = Date.now()
       watcher.samples += 1
       watcher.error = ''
@@ -7135,7 +7794,7 @@ export function apply(ctx, rawConfig) {
       // The timeline got the event either way; only a cut or a big move is worth
       // interrupting the player for.
       if (shouldWake(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts }), 'wake')
-      await pruneFrames(framesDir(), keepFrames())
+      await pruneFrames(framesDir(), keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
     } catch (error) {
       if (generation !== watcher.generation) return
       watcher.lastTickAt = Date.now()

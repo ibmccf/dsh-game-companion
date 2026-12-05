@@ -189,26 +189,46 @@ function buildItems(events) {
   return items
 }
 
+/** Prompt text before the model instruction starts. */
+const INSTRUCTION_START_RE = /。你是坐在玩家旁边|。前后若出现矛盾|（本条消息已附图|（如果值得说|【解谜扩展|。分析|。请先调用/
+
+function promptContent(prompt) {
+  const text = String(prompt === undefined || prompt === null ? '' : prompt)
+  const match = INSTRUCTION_START_RE.exec(text)
+  return match === null ? text : text.slice(0, match.index)
+}
+
+function cleanPromptField(value) {
+  const text = String(value === undefined || value === null ? '' : value)
+  const match = INSTRUCTION_START_RE.exec(text)
+  if (match === null) return text.trim()
+  const kept = text.slice(0, match.index)
+  // The cut marker usually starts with the period that closed the game line;
+  // keep it so the debrief gist still reads as a finished sentence.
+  return (match[0].startsWith('。') ? kept + '。' : kept).trim()
+}
+
 /** Parse the wake header: 画面变化 / 屏幕文字 / 音频 / 语音 / 响声 / 最近台词. */
-function parseWake(prompt) {
-  const bodyMatch = /\[肥鱼实况[^\]]*\]\s*([\s\S]*?)(?:（本条消息已附图|。分析|。请先调用|$)/.exec(prompt)
-  const body = bodyMatch ? bodyMatch[1] : prompt
+export function parseWake(prompt) {
+  const clean = promptContent(prompt)
+  const bodyMatch = /\[肥鱼实况[^\]]*\]\s*([\s\S]*?)(?:（本条消息已附图|。分析|。请先调用|。你刚说过|$)/.exec(clean)
+  const body = bodyMatch ? bodyMatch[1] : clean
   const change = /画面变化\s*([\d.]+)\s*%/.exec(body)
   const screen = /屏幕文字：([^；\n]*)/.exec(body)
-  const audio = /音频：([^；\n（]*)/.exec(body)
-  const sound = /响声：([^；\n]*)/.exec(body)
-  const directSpeech = /(?:^|；)语音：([^；\n]*)/.exec(body)
+  const audio = /音频：([^；\n。]*)/.exec(body)
+  const sound = /响声：([^；\n。]*)/.exec(body)
+  const directSpeech = /(?:^|；)语音：([^；\n。]*)/.exec(body)
   // Wakes list dialogue as 最近语音：[HH:MM:SS]line / …; banter uses 最近 30 秒的台词.
-  const recentSpeech = /最近语音：([\s\S]*?)(?:。你是坐在玩家旁边|。前后若出现矛盾|（本条消息已附图|$)/.exec(prompt)
-    || /最近 30 秒的台词（带时间码）：([\s\S]*?)(?:。你刚说过|$)/.exec(prompt)
+  const recentSpeech = /最近语音：([\s\S]*?)(?:。你是坐在玩家旁边|。前后若出现矛盾|。你刚说过|（本条消息已附图|$)/.exec(clean)
+    || /最近 30 秒的台词（带时间码）：([\s\S]*?)(?:。你刚说过|。前后若出现矛盾|$)/.exec(clean)
   const speech = directSpeech
     ? directSpeech[1].trim()
     : (recentSpeech ? recentSpeech[1].replace(/\s+/g, ' ').trim().slice(0, 240) : '')
   return {
     change: change ? Number(change[1]) : null,
-    screen: screen ? screen[1].trim() : '',
-    audio: audio ? audio[1].trim() : (sound ? sound[1].trim() : ''),
-    speech,
+    screen: cleanPromptField(screen ? screen[1] : ''),
+    audio: cleanPromptField(audio ? audio[1] : (sound ? sound[1] : '')),
+    speech: cleanPromptField(speech),
   }
 }
 
@@ -245,11 +265,12 @@ function filterWindow(items, since, until) {
  * @param {object} item built item with parseWake fields applied
  * @returns {{type: string, gist: string}}
  */
-function describeItem(item) {
+export function describeItem(item) {
   const reply = String(item.reply || '')
-  const screen = String(item.screen || '')
-  const speech = String(item.speech || '')
-  const audio = String(item.audio || '')
+  const screen = cleanPromptField(item.screen)
+  const speech = cleanPromptField(item.speech)
+  const audio = cleanPromptField(item.audio)
+  const hasFrame = Boolean(item.frame || item.image)
   let type = '待机'
   if (item.kind === 'hello') type = '开场'
   else if (/End\s*\d|结局|ending/i.test(screen + speech)) type = '结局'
@@ -258,7 +279,8 @@ function describeItem(item) {
   else if (/惊吓|尖叫|白闪|scream|knock|heartbeat|alarm/i.test(audio)) type = '惊吓/紧张'
   else if (speech !== '') type = item.change !== null && item.change >= 30 ? '对话/转场' : '对话'
   else if (screen !== '') type = '画面文字'
-  else if (item.change !== null && item.change >= 30) type = '转场'
+  else if (item.change !== null && item.change >= 30) type = hasFrame ? '转场/CG' : '转场'
+  else if (hasFrame) type = '画面/CG'
   // The overlay notice and 🧩 replies are the two puzzle-originated moments.
   if (String(item.prompt || '').includes('[肥鱼实况·解谜]') || /^\s*🧩/u.test(reply)) type = '线索/解谜'
   const source = speech !== '' ? speech : screen
@@ -651,4 +673,4 @@ function main() {
 }
 
 let OUT_DIR = ''
-main()
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main()

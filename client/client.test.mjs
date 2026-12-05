@@ -225,32 +225,52 @@ const badges = findAll(windowTree, 'span').filter(node => (node.children || []).
 console.log('hint badges:', badges.length)
 console.log('hint text length (should be small):', collectText(windowTree).filter(t => typeof t === 'string').join('').length)
 
-// 记忆参数 is a collapsed group: hidden until its gate is switched on.
-const hiddenByDefault = !collectText(windowTree).includes('磁盘保留帧数')
-accepted = { ...accepted, showMemorySettings: true }
+// 保留档位：默认「自定义」暴露四个数值；选中档位后换成 Host 换算的摘要。
+const retentionCustomTree = render(() => tab.component(), false)
+const customShowsNumbers = collectText(retentionCustomTree).includes('磁盘保留帧数')
+accepted = { ...accepted, retentionPreset: '60m' }
 for (const listener of listeners) listener()
-const memoryTree = render(() => tab.component(), false)
-const visibleWhenOn = collectText(memoryTree).includes('磁盘保留帧数')
-const sectionTitles = ['画面与采样', '恐怖解谜叠加层', '画面文字（OCR）', '唤醒与提醒', '声音与语音', '剧情记忆', '记忆参数', '桌宠与吐槽', '环境自检']
-const sections = sectionTitles.map(label => collectText(memoryTree).includes(label))
-const boxes = findAll(memoryTree, 'section').length
-console.log('memory hidden by default:', hiddenByDefault, '| visible when on:', visibleWhenOn, '| sections:', sections.join(','), '| boxes:', boxes)
-if (!hiddenByDefault || !visibleWhenOn) throw new Error('memory settings gate failed')
+const tierTree = render(() => tab.component(), false)
+const tierText = collectText(tierTree).join('')
+const tierHidesNumbers = !tierText.includes('磁盘保留帧数')
+const tierShowsSummary = tierText.includes('保留时长') && tierText.includes('本档保留')
+accepted = { ...accepted, retentionPreset: 'custom' }
+for (const listener of listeners) listener()
+const backToCustom = collectText(render(() => tab.component(), false)).includes('磁盘保留帧数')
+const sectionTitles = ['画面与采样', '恐怖解谜扩展', '画面文字（OCR）', '声音与语音（ASR）', '唤醒与提醒', '剧情记忆', '缓存与保留', '桌宠与吐槽', '环境自检']
+const sections = sectionTitles.map(label => collectText(tierTree).includes(label))
+const boxes = findAll(tierTree, 'section').length
+console.log('custom numbers:', customShowsNumbers, '| tier hides them:', tierHidesNumbers, '| summary:', tierShowsSummary, '| back to custom:', backToCustom, '| sections:', sections.join(','), '| boxes:', boxes)
+if (!customShowsNumbers || !tierHidesNumbers || !tierShowsSummary || !backToCustom) throw new Error('retention tier gating failed')
 if (sections.some(present => !present)) throw new Error('section headers missing')
 if (boxes !== sectionTitles.length) throw new Error(`expected ${sectionTitles.length} section boxes, got ${boxes}`)
 
-// 自定义唤醒提示词：先开唤醒，再开自定义，textarea 才出现。
-accepted = { ...accepted, autoNotify: true }
+// 唤醒提示词预设：搭子/解说员只读预览，自定义才出现可编辑框。
+accepted = { ...accepted, autoNotify: true, wakePromptPreset: 'buddy', useCustomWakePrompt: false }
 for (const listener of listeners) listener()
 const wakeTree = render(() => tab.component(), false)
-const hasWakeToggle = collectText(wakeTree).includes('使用自定义唤醒提示词')
-const noCustomBox = findAll(wakeTree, 'textarea').length === 0
-accepted = { ...accepted, useCustomWakePrompt: true }
-for (const listener of listeners) listener()
+const buddyButton = find(wakeTree, 'button', '搭子')
+const narratorButton = find(wakeTree, 'button', '解说员')
+const customButton = find(wakeTree, 'button', '自定义')
+const buddyPreview = findAll(wakeTree, 'textarea').find(node => node.props && node.props.readOnly === true)
+if (!buddyButton || !narratorButton || !customButton || !buddyPreview) throw new Error('wake preset controls missing')
+if (!String(buddyPreview.props.value || '').includes('实况搭子')) throw new Error('buddy preview missing')
+customButton.props.onClick()
 const customTree = render(() => tab.component(), false)
-const customBox = findAll(customTree, 'textarea').length
-console.log('wake toggle:', hasWakeToggle, '| textarea off:', noCustomBox, '| textarea on:', customBox)
-if (!hasWakeToggle || !noCustomBox || customBox !== 1) throw new Error('custom wake prompt gating failed')
+const customBox = findAll(customTree, 'textarea').find(node => node.props && node.props.readOnly !== true)
+if (!customBox) throw new Error('custom wake prompt editor missing')
+narratorButton.props.onClick()
+const narratorTree = render(() => tab.component(), false)
+const narratorPreview = findAll(narratorTree, 'textarea').find(node => node.props && node.props.readOnly === true)
+if (!narratorPreview || !String(narratorPreview.props.value || '').includes('游戏解说员')) throw new Error('narrator preview missing')
+console.log('wake presets: buddy/narrator/custom ok')
+
+// 旧配置没有 wakePromptPreset 时，useCustomWakePrompt=true 仍迁移到自定义。
+accepted = { ...accepted, wakePromptPreset: undefined, useCustomWakePrompt: true }
+for (const listener of listeners) listener()
+const legacyWakeTree = render(() => tab.component(), false)
+const legacyEditor = findAll(legacyWakeTree, 'textarea').find(node => node.props && node.props.readOnly !== true)
+if (!legacyEditor) throw new Error('legacy custom wake prompt migration failed')
 
 // 最短提醒间隔：清空后不能被自动填回 45，空 = 0。
 accepted = { ...accepted, autoNotify: true, notifyMinGapMs: 45000, useCustomWakePrompt: false }
@@ -289,6 +309,8 @@ const asrOnTree = render(() => tab.component(), false)
 console.log('ocr off -> card gone:', !collectText(ocrOffTree).includes('识别引擎'), '| asr on -> card:', collectText(asrOnTree).includes('转写引擎'))
 if (collectText(ocrOffTree).includes('识别引擎')) throw new Error('OCR card should collapse when off')
 if (!collectText(asrOnTree).includes('转写引擎')) throw new Error('ASR card should appear when on')
+const asrQualityText = collectText(asrOnTree).join('')
+if (!asrQualityText.includes('当前视频独立热词') || !asrQualityText.includes('转写置信度')) throw new Error('ASR quality controls missing')
 
 // 吐槽指令：宠物后端起用后才有这一组；开吐槽模式、再开自定义，指令框才出现。
 accepted = { ...accepted, petBackend: 'dsh-pet', banterMode: 'lines', useCustomBanterPrompt: false }
@@ -321,11 +343,13 @@ if (!noScoreInput || !scoreInput) throw new Error('banter threshold gating faile
 accepted = { ...accepted, memoryEnabled: true }
 for (const listener of listeners) listener()
 const memoryCardTree = render(() => tab.component(), false)
-const openButton = find(memoryCardTree, 'button', '打开文件夹')
+const openButton = find(memoryCardTree, 'button', '打开当前空间')
+const openRootButton = find(memoryCardTree, 'button', '打开记忆库')
+if (!openRootButton) throw new Error('memory root button missing')
 accepted = { ...accepted, memoryEnabled: false }
 for (const listener of listeners) listener()
 const memoryOffTree = render(() => tab.component(), false)
-const openButtonOff = find(memoryOffTree, 'button', '打开文件夹')
+const openButtonOff = find(memoryOffTree, 'button', '打开当前空间')
 console.log('open memory button:', !!openButton, '| hidden when off:', !openButtonOff)
 if (!openButton) throw new Error('open-memory button missing')
 if (openButtonOff) throw new Error('open-memory button should hide with memory off')

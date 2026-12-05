@@ -178,6 +178,8 @@ class AsrRuntime:
                 "db": features["db"],
                 "style": voice_style(features, dur_sec, baseline),
             }
+            if "confidence" in result:
+                event["confidence"] = float(result.get("confidence", 0.0) or 0.0)
             # Only real speech updates the baseline; a hallucination that slipped
             # through must not move what counts as "normal loudness".
             self.recent_db.append(features["db"])

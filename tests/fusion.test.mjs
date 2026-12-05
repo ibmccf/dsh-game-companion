@@ -33,11 +33,13 @@ const transcripts = [{
   durSec: 3,
   ms: 900,
   text: '还说哪里有什么天才这就有我不过是把别人喝咖啡的时间',
+  lowConfidence: true,
 }]
 const fused = fuseSpeechWithSubtitles(transcripts, subtitles)
 check('same line prefers the subtitle', fused[0].source === 'ocr')
 check('fused text equals the subtitle', fused[0].text === subtitles[0].text)
 check('original transcript kept for reference', fused[0].asrText === transcripts[0].text)
+check('OCR correction clears low-confidence marker', fused[0].lowConfidence === undefined)
 check('similarity reported', typeof fused[0].similarity === 'number')
 
 // Different text: the subtitle is probably unrelated page text -> ASR wins.

@@ -140,6 +140,10 @@
   语气标签跟着合并后的那条走。
 - 热词：`asrHotwords`（逗号分隔）作为 `initial_prompt` / `hotwords` 交给 faster-whisper，专有名词
   （松崎小百合 → 宋奇/冲击 这类）会明显好一些；同一份词表也用来做「人物首次出现自动记忆」。
+- **按视频热词**：`asrHotwordsByVideo` 开启后，热词保存在当前记忆空间的 `hotwords.txt`，可用
+  `game_memory action=hotwords` 查看或修改；切换视频时自动加载对应热词。
+- **低置信度转写**：faster-whisper 返回段级平均概率，HTTP 接口有 `confidence` 时也会带入；低于
+  `asrMinConfidence`（默认 0.55）的句子标记为「低置信度」，只进上下文，不进事实、线索或自动人物记忆。
 - 落盘：每条转写追加到 `<插件或 outDir>/logs/speech-YYYY-MM-DD.jsonl`
   （`t / text / id / durSec / emotion / style / soundTags`），复盘工具因此可以离线回放和标注。
 
@@ -164,8 +168,8 @@
 - **语音进唤醒**：`wakeSpeechSec`（默认 15 秒）/ `wakeSpeechLines`（默认 4 句）把最近的转写拼进唤醒，
   并与同窗 OCR 字幕做融合校正（OCR 有精确名字时就采用 OCR 的文字）。视觉小说的大量信息在配音里，
   只给 OCR 时模型会对着一句台词回「无」。
-- **一句话契约**：默认提示词要求 15–45 字、禁止复述画面/台词、禁止元描述；`wakeMaxChars`（默认 45）
-  在发宠物前再硬裁一次，`「无」`必须整条（带说明的会被归一成「无」）。
+- **一句话契约**：内置提示词按搭子/解说员预设自限长度，并允许角色名、“你”或“他/她”自然指代；`wakeMaxChars`（默认 120）
+  只在发宠物前做最后硬裁，`「无」`必须整条（带说明的会被归一成「无」）。
 - **窗口锁定**：`lockWindow` 默认开——第一次匹配成功就锁住 HWND，只在窗口消失/标题失效时重新匹配，
   避免 msedge 多窗口时抓到 DSH 自己的窗口。`maskWindows` 可把指定窗口涂黑（默认关）。
 - **`captureRect` 失效保护**：像素裁剪只对「量的那一刻的窗口尺寸」有效。插件会记住首次使用时的捕获尺寸
@@ -187,14 +191,15 @@
     processName: ''
     interpreterHint: ''        # 让模型用某种称呼叫玩家
     maxWidth: 1280             # 保存/高清帧的最长边
-    keepFrames: 60             # 磁盘保留帧数（1–200）
-    frameHistory: 60           # 内存帧记录数，拼图从这里取（2–200）
-    eventCapacity: 500         # 事件队列容量（50–5000），下次开盯屏生效
-    keepTextEvents: 200        # 文字事件条数（20–2000）
+    keepFrames: 60             # 磁盘保留帧数（1–4500；4500 帧≈5 小时）
+    frameHistory: 60           # 内存帧记录数，拼图从这里取（2–4500）
+    eventCapacity: 500         # 事件队列容量（50–9000），下次开盯屏生效
+    keepTextEvents: 200        # 文字事件条数（20–3000）
+    retentionPreset: custom    # 保留档位：15m | 30m | 60m | custom（档位优先于上面四个数值；用途是「往回查多久」，不是记性）
     keepOcrBands: 6            # 对话带缓冲张数（2–12）
     ocrBatchSize: 3            # 一次 OCR 拼几帧（1–6）
     muteAfter: 3               # 重复几次后静音（2–20）
-    showMemorySettings: false  # 配置页「记忆参数」那一组的展开开关
+    showMemorySettings: false  # 配置页「缓存与保留」那一组的展开开关
     intervalMs: 1500           # 回退采样间隔
     fps: 8                     # 原生采样帧率（1–20）
     autoCrop: true             # 自动裁掉黑边/桌面留白
@@ -211,6 +216,8 @@
     asrApiKeyEnv: ''
     asrVadThreshold: -42
     asrHotwords: ''            # 逗号分隔的专有名词（ASR 提示 + 人物自动记忆）
+    asrHotwordsByVideo: false  # 热词保存在当前视频/游戏空间
+    asrMinConfidence: 0.55     # 低于此值的转写只作上下文
     ocrBandTop: 0.55           # OCR 对话带：上边界（捕获高度的比例）
     ocrBandBottom: 0.90        # OCR 对话带：下边界
     ocrBandRect: ''            # 'x,y,w,h' 像素矩形，优先于上面两个分数
@@ -219,7 +226,7 @@
     lockWindow: true           # 锁定窗口句柄，不再逐帧重新匹配
     wakeSpeechSec: 15          # 唤醒里带多少秒的语音
     wakeSpeechLines: 4         # 唤醒里带最近几句语音
-    wakeMaxChars: 45           # 一条播报的硬上限（字数）
+    wakeMaxChars: 120          # 一条播报的最后硬上限；内置提示词仍会要求更短
     memoryAutoCharacter: false # 名字首次出现自动建人物档（默认关；只认 asrHotwords 里声明的名字，出现两次才记）
     autoNotify: false
     wakeWithImage: true        # 唤醒消息里直接附带当前帧
@@ -228,8 +235,9 @@
     petName: main              # dsh-pet 的宠物 id
     petDurationMs: 8000        # 宠物气泡停留时长
     petWithFrame: true         # 气泡里带当前画面
-    useCustomWakePrompt: false # 用自定义唤醒提示词替换默认那句
-    wakePrompt: ''             # 自定义提示词（≤300 字），留空回落到默认
+    wakePromptPreset: ''       # buddy | narrator | custom；空值兼容旧 useCustomWakePrompt
+    useCustomWakePrompt: false # 旧配置开关；新配置优先用 wakePromptPreset
+    wakePrompt: ''             # 自定义提示词（≤1200 字），留空回落到搭子预设
     notifyMinGapMs: 45000
     notifyUnlimited: false
     notifyMaxPer10Min: 10
@@ -248,10 +256,10 @@
 |---|---|
 | **画面** | 采集范围、窗口目标、采样间隔、变化阈值、自动裁黑边、**文字识别（OCR）开关 + 引擎卡片**、变化时主动提醒及其间隔/上限 |
 | **音频** | 音频输入、电平表、**语音转写（ASR）开关 + 引擎卡片** |
-| **记忆参数** | 磁盘保留帧数、拼图取帧上限、事件队列容量、文字事件条数；**默认收起**，由「显示记忆参数调整」开关展开，开关本身也存进配置 |
+| **缓存与保留** | 保留时长档位（15 / 30 / 60 分钟 / 自定义）+ 预估磁盘占用；选「自定义」才展开磁盘保留帧数、拼图取帧上限、事件队列容量、文字事件条数 |
 
 OCR / ASR 是开关 + 卡片的结构：开关关掉时只留一行，卡片里的引擎、语言、批大小等参数一起收起；
-OCR 那三个调参项（一次读几帧、对话带缓冲、重复静音阈值）已经移进 OCR 卡片，不再挤在记忆参数里。
+OCR 那三个调参项（一次读几帧、对话带缓冲、重复静音阈值）已经移进 OCR 卡片，不再挤在缓存与保留里。
 
 ## 宠物广播（build 20）
 
@@ -273,7 +281,7 @@ OCR 那三个调参项（一次读几帧、对话带缓冲、重复静音阈值�
 | 开关 | 默认 | 作用 |
 |---|---|---|
 | `petOnlyMarked` | 开 | 只有模型以 **🐟** 开头的回复才进气泡；「无」和闲聊都不发。唤醒消息末尾会自动附上这条规则 |
-| `petMaxChars` | 80 | 气泡最长多少字，超出按句子断点裁；Markdown（代码块/加粗/链接）先洗掉 |
+| `petMaxChars` | 120 | 气泡最长多少字，超出按句子断点裁；Markdown（代码块/加粗/链接）先洗掉 |
 | `petSpeak` | 开 | 让 dsh-pet 用它自己的 TTS 把这句话读出来（传 `speak: true`） |
 
 `petWithFrame` 默认**关**：玩家本来就看着那一帧，气泡再贴图只是重复；需要时再开。
@@ -391,26 +399,27 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
 
 ## 剧情记忆
 
-一个游戏一个空间，模型边玩边写，每次唤醒和吐槽前都把摘要带在消息最前面。
+一个游戏或视频一个空间，模型边玩边写，每次唤醒和吐槽前都把摘要带在消息最前面。
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
 | `memoryEnabled` | `true` | 关掉就完全不读写记忆 |
-| `memorySpace` | `''` | 空间名（文件夹）。留空从 `processName` / `windowTitle` 推导 |
+| `memorySpace` | `''` | 空间名（文件夹）。留空从 `processName` / `windowTitle` 推导；开启标题分区时优先用真实窗口标题 |
+| `memoryByVideoTitle` | `false` | 仅在指定窗口采集时，用真实窗口标题作为记忆分区；标题变化自动切换，适合看视频 |
 | `memoryWritesPer10Min` | 3 | 每 10 分钟最多**新增**几条；更新已有条目和关闭伏笔不受限 |
 
 落盘位置：`outDir` 有值时在 `<outDir>/<space>/`，否则在插件目录的 `memory/<space>/`。
 三个文件：`characters.json`、`threads.json`、`events.json`（章节前情另有 `summary.json`）。
 
-配置页「剧情记忆」分组里有**打开记忆文件夹**：目录不存在时先建，再交给资源管理器打开，
-返回的绝对路径直接显示在按钮旁边。配置页是浏览器页面，碰不到文件系统，所以这一步走后端的
-`POST /dsh-game-companion/open-memory`——只收 POST（防止预取或误点链接弹窗），只答回环地址，
-非 Windows 返回 501。
+配置页「剧情记忆」分组里可以**打开当前空间**或**打开记忆库根目录**：目录不存在时先建，再交给资源管理器打开，
+返回的绝对路径直接显示在按钮旁边。`game_memory action=spaces` 会列出所有记忆空间并标记当前空间。
+配置页是浏览器页面，碰不到文件系统，所以这一步走后端的 `POST /dsh-game-companion/open-memory`——只收 POST，
+只答回环地址，非 Windows 返回 501。
 
 三类记录，对应三种需求：
 
 - **character** —— 谁是谁（名字、身份、别名）。这是「不要三次介绍同一个人」的保证。
-- **event** —— 发生了什么（一行，带涉及的人）。
+- **event** —— 发生了什么（一行，带涉及的人）。关键反转会自动标为 `importance=key`，在摘要里优先于后来的日常事件。
 - **thread** —— 还没解开的问题。解谜游戏里这一类最值钱。
 
 外加一个**章节前情**（`summary.json`，`kind=summary` 写入）：剧情告一段落时，模型把「到目前为止发生了什么」
@@ -505,7 +514,7 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
 - **build 12**：保留量全部变成配置项——`keepFrames` / `frameHistory` / `eventCapacity` /
   `keepTextEvents` / `keepOcrBands` / `ocrBatchSize` / `muteAfter`，配置页有对应的数字输入框，
   `game_config set` 也能改；事件队列容量在下次开盯屏时重建生效。
-- **build 13**：配置页分成**画面 / 音频 / 记忆参数**三组；记忆参数由 `showMemorySettings` 开关控制，
+- **build 13**：配置页分成**画面 / 音频 / 缓存与保留（原记忆参数）**三组；该组由 `showMemorySettings` 开关控制，
   默认收起，打开后才显示那七个数值（这个开关本身也存进配置，重启后保持）。
 - **build 14**：「变化时主动提醒」下面多了「使用自定义唤醒提示词」开关，打开后可填一段 ≤300 字的指令，
   替换默认的「先调 game_look 看画面、再一句话说重点」；留空或开关关闭时仍用默认。强制看图那套机制不变。
@@ -731,3 +740,35 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
     宠物说话、宠物队列、音频轮询）都挂上 catch，异常落 `background-error` 日志；**任何后台异常都不再能打死 Host**。
   - **回归测试** `tests/frame-safety.test.mjs`：断言 flash 分支的声明顺序、帧回调带 catch、
     风险调用不再出现裸 `void`；合计 287 条用例全绿。
+- **build 39**（惊吓反应开关，v0.11.3）：
+  - 新增 `puzzleScareReaction`（默认 `false`）：白闪或惊吓声音后约 300ms，允许一条 8–20 字害怕短句和 `（吓）` 动作。
+  - 普通陪看、吐槽、线索提醒仍受 `puzzleScareMuteSec` 抑制；惊吓反应有 12 秒冷却，玩家提问或宠物正忙时跳过。
+  - 宠物后端关闭时不输出；动作不可用时只留短句。所有发送与抑制写入 `kind: scare-reaction` 决策日志。
+- **build 40**（视频标题记忆分区，v0.11.4）：
+  - 新增 `memoryByVideoTitle`（默认 `false`）：仅在指定窗口采集时，用真实窗口标题生成稳定记忆分区。
+  - 捕获 agent 在启动和状态查询中返回真实标题；开启后每 3 秒检查一次，标题变化自动切换记忆、人物候选和谜题状态。
+  - 手填 `memorySpace` 仍优先；全屏采集、标题为空或标题规范化后不变时不会误切换。
+- **build 41**（保留时长档位，v0.11.5）：
+  - 新增 `retentionPreset`（默认 `custom`，兼容旧配置）：`15m` / `30m` / `60m` 由 `lib/retention.js`
+    按实测节奏换算 `keepFrames` / `frameHistory` / `keepTextEvents` / `eventCapacity`，四个数值仍原样保留，
+    切回 `custom` 立刻恢复手填值。
+  - 配置页「缓存与保留」改成按键组档位；只有「自定义」展开四个数值，档位下显示换算结果与预估磁盘占用。
+  - 新增只读路由 `GET /dsh-game-companion/retention`：返回三档参数、自定义基线和磁盘现有截图的单帧均值
+    （缓存 60 秒，样本不足 5 张时按 420 KB 估）。
+  - 新增 `tests/retention.test.mjs`（5 条）；`client/client.test.mjs` 同步到档位门控与新的分组标题。
+- **build 44**（唤醒提示词预设，v0.12.1）：
+  - 配置页新增**搭子 / 解说员 / 自定义**三选一；搭子和解说员显示只读预览，自定义显示可编辑框。
+  - 运行时按 `wakePromptPreset` 选择内置指令；旧配置没有该字段时仍按 `useCustomWakePrompt` 迁移。
+  - 自定义提示词上限从 300 字提高到 1200 字，空值回落到搭子；`wakeMaxChars` 默认 45 → 120，避免内置提示词的长句被提前截断。
+  - 新增 `lib/wake-prompts.js` 与 `tests/wake-prompts.test.mjs`；配置页测试覆盖三种选择、只读预览和自定义编辑。
+- **build 43**（保留上限扩展）：
+  - 自定义保留上限拉长到约 5 小时，`keepFrames` / `frameHistory` 1–4500、`keepTextEvents` 20–3000、`eventCapacity` 50–9000。
+  - `pruneFrames` 超出 2% 才清扫一次，避免几千帧时每几秒全量 stat。
+- **build 42**（Round 6 报告改进，v0.12.0）：
+  - **复盘数据**：debrief 在解析前剥离模型指令，`speech/audio/gist` 不再混入提示词；纯画面段标记为「画面/CG」或「转场/CG」。
+  - **记忆库**：`game_memory action=spaces` 列出所有空间；配置页可打开当前空间或记忆库根目录；关键反转事件优先进入摘要。
+  - **文本线索**：强叙事事实（死亡、身份、规则、地点关系）自动进入 `kind=text` 线索簿；`game_clues action=book` 查看带时间与证据的本局线索。
+  - **场景风格**：惊吓、反转、日常、片尾/职员表使用不同策略；职员表/菜单自动静默，反转段不吐槽，日常段限制（尬）标签。
+  - **惊吓覆盖**：新增喊叫、恐慌、害怕 + 心跳等语音惊吓触发；与白闪、碎裂声音共同进入静音和可选惊吓反应。
+  - **ASR 质量**：支持按视频保存热词（`asrHotwordsByVideo` + `game_memory action=hotwords`）；faster-whisper 输出置信度，低于 `asrMinConfidence` 的转写只作上下文。
+  - **证据保留**：被线索或取证调用引用的帧会钉住，不被普通滚动淘汰；最多保留 200 张钉住帧。

@@ -90,3 +90,11 @@ test('delivery rides inside the speech block, not as a separate line', () => {
   ])
   assert.equal(block, '最近语音：[02:32:31]等、等等……你听见没？（害怕·低声） / [02:32:34]门那边是不是有动静。')
 })
+
+test('low-confidence transcripts are marked as context-only', () => {
+  const block = formatSpeechBlock([
+    { clock: '02:32:31', text: '赫树', lowConfidence: true },
+    { clock: '02:32:34', text: '和树' },
+  ])
+  assert.equal(block, '最近语音：[02:32:31]赫树（低置信度） / [02:32:34]和树。')
+})

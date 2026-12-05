@@ -60,6 +60,7 @@ test('background helpers are detached, not voided', () => {
     'void flushNotices(',
     'void petSay(',
     'void deliverPetLine(',
+    'void deliverScareReaction(',
     'void pollAudioEvents(',
   ]
   for (const pattern of risky) {
@@ -69,4 +70,5 @@ test('background helpers are detached, not voided', () => {
   assert.match(source, /detach\(maybeNotify\(/)
   assert.match(source, /detach\(maybeBanter\(\)/)
   assert.match(source, /detach\(petSay\(value\)/)
+  assert.match(source, /detach\(deliverScareReaction\(/)
 })

@@ -48,6 +48,10 @@
         asrSoundModel: ''
         # Names the transcriber should get right (ASR prompt + auto-memory hints).
         asrHotwords: ''
+        # Store hotwords in the current game/video memory space.
+        asrHotwordsByVideo: false
+        # Lower-confidence transcripts are context-only.
+        asrMinConfidence: 0.55
         # OCR band inside the captured window (fractions), or an explicit pixel
         # rect 'x,y,w,h' that wins over the two fractions.
         ocrBandTop: 0.55
@@ -64,7 +68,7 @@
         # How much recent speech rides in front of a wake, and the wake-line cap.
         wakeSpeechSec: 15
         wakeSpeechLines: 4
-        wakeMaxChars: 45
+        wakeMaxChars: 120
         # Record a character when a declared ASR hotword is seen twice. Off by
         # default: speaker markup differs per game, so only the hotword list is
         # treated as a cast source.
@@ -76,7 +80,7 @@
         petName: main
         petDurationMs: 8000
         petWithFrame: false
-        petMaxChars: 80
+        petMaxChars: 120
         petOnlyMarked: true
         petSpeak: true
         petAnimations: true
@@ -92,11 +96,15 @@
         # the "do not repeat" note and the 🐟 marker rule are appended by the plugin.
         useCustomBanterPrompt: false
         banterPrompt: ''
-        # Story memory: one space per game. Empty memorySpace derives from
-        # processName/windowTitle; files land in <outDir or plugin>/memory/<space>/.
+        # Story memory: one space per game or video. Empty memorySpace derives from
+        # processName/windowTitle, or the real window title in video-title mode.
         memoryEnabled: true
         memorySpace: ''
+        # Video mode only: partition memory by the real capture-window title.
+        memoryByVideoTitle: false
         memoryWritesPer10Min: 3
+        # buddy | narrator | custom. Empty keeps legacy useCustomWakePrompt behavior.
+        wakePromptPreset: ''
         useCustomWakePrompt: false
         wakePrompt: ''
         notifyMinGapMs: 45000
@@ -128,6 +136,8 @@
         puzzleEvidenceKeep: 500
         # Jump-scare mute window; 0 disables it.
         puzzleScareMuteSec: 6
+        # Allow one short scared line + （吓） action after a jump scare.
+        puzzleScareReaction: false
         puzzleTensionQuiet: true
         puzzleSpoilerLog: true
         # New-clue notice: this is the overlay's own minimum gap (0 = every clue).

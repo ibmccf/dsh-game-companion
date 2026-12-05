@@ -478,7 +478,7 @@ public static class Grabber
         return false;
     }
 
-    static string WindowText(IntPtr hwnd) {
+    public static string WindowText(IntPtr hwnd) {
         int len = GetWindowTextLength(hwnd);
         if (len <= 0) return "";
         StringBuilder sb = new StringBuilder(len + 1);
@@ -872,6 +872,7 @@ while ($true) {
                     $state.running = $true
                     Emit @{
                         ev = 'started'; id = $id; hwnd = $state.hwnd.ToInt64()
+                        title = [Grabber]::WindowText($state.hwnd)
                         x = $target.x; y = $target.y; w = $target.w; h = $target.h
                         grid = @($state.gridW, $state.gridH); fps = $state.fps; content = $content
                         locked = ($state.hwnd -ne [IntPtr]::Zero)
@@ -963,6 +964,7 @@ while ($true) {
                 }                'status' {
                     Emit @{
                         ev = 'status'; id = $id; running = $state.running; frames = $state.frames
+                        title = [Grabber]::WindowText($state.hwnd)
                         fps = $state.fps; hwnd = $state.hwnd.ToInt64(); diff = $state.lastDiff
                         locked = ($state.lock -and $state.hwnd -ne [IntPtr]::Zero)
                         masks = @($state.masks.Count)

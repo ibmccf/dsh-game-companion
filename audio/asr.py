@@ -19,6 +19,7 @@ Step 2 only needs speech-to-text; emotion/event tags stay in the acoustic layer.
 
 import io
 import json
+import math
 import os
 import time
 import wave
@@ -186,10 +187,19 @@ class FasterWhisperBackend:
             # Older faster-whisper builds do not accept `hotwords` at all.
             kwargs.pop("hotwords", None)
             segments, info = self.model.transcribe(pcm, **kwargs)
-        text = "".join(segment.text for segment in segments).strip()
+        parts = []
+        logprobs = []
+        for segment in segments:
+            parts.append(segment.text)
+            value = getattr(segment, "avg_logprob", None)
+            if isinstance(value, (int, float)) and math.isfinite(value):
+                logprobs.append(float(value))
+        text = "".join(parts).strip()
+        confidence = math.exp(sum(logprobs) / len(logprobs)) if logprobs else 0.0
         return {
             "text": text,
             "language": getattr(info, "language", "") or "",
+            "confidence": round(max(0.0, min(1.0, confidence)), 4),
             "ms": int((time.time() - started) * 1000),
         }
 
@@ -233,11 +243,18 @@ class HttpApiBackend:
         )
         with urllib.request.urlopen(request, timeout=self.timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
-        return {
+        result = {
             "text": str(payload.get("text", "")).strip(),
             "language": self.language or str(payload.get("language", "")),
             "ms": int((time.time() - started) * 1000),
         }
+        if "confidence" in payload:
+            try:
+                confidence = float(payload.get("confidence", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                confidence = 0.0
+            result["confidence"] = round(max(0.0, min(1.0, confidence)), 4)
+        return result
 
 
 def parse_hotwords(value):
