@@ -107,3 +107,32 @@
         changeThreshold: 0.03
         minGapMs: 3000
         outDir: ''
+        # Game mode: watch = react to picture changes (default, unchanged
+        # behaviour); horror-puzzle = quiet puzzle partner. The mode only ever
+        # overrides settings at read time — entering it never rewrites the values
+        # below except where noted by the puzzle* fields.
+        gameMode: watch
+        # Puzzle-mode settings (inert while gameMode is watch).
+        puzzleGameId: ''
+        puzzlePlaythrough: ''
+        # Static clue scan in seconds (0 = off): reads the clue region even when
+        # the picture does not change, so wall text and notes are not missed.
+        puzzleScanSec: 20
+        # Where the clue channel reads: full | band | x,y,w,h.
+        puzzleClueRegion: full
+        # Gamma + CLAHE for dark scenes (RapidOCR sidecar support required).
+        puzzleOcrEnhance: true
+        puzzleMaxChars: 120
+        puzzleWritesPer10Min: 12
+        puzzleSolverPort: 8767
+        puzzleEvidenceKeep: 500
+        # Jump-scare mute window; 0 disables it.
+        puzzleScareMuteSec: 6
+        puzzleTensionQuiet: true
+        puzzleSpoilerLog: true
+        # New-clue notice: puzzle mode is passive except for this one, and this is
+        # its minimum gap (0 = notify on every new clue).
+        puzzleNoticeGapSec: 120
+        # Starting hint level: 0 none, 1 object, 2 relate clues, 3 method,
+        # 4 masked partial answer, 5 full answer. Advancing needs the player's ask.
+        puzzleHintDefault: 2

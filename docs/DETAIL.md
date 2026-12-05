@@ -600,3 +600,23 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
     读上下文后再决定记不记，普通词不记。插件不下"这是人名"的结论。
   - **会话隔离**：开盯屏时候选池清空，上一部片的名字不会漏到下一部。
   - 测试覆盖三种说话人写法、常用词排除、单次出现、双来源加权、peek/mark 语义与重置。
+- **build 31**（恐怖解谜模式 M0：模式骨架 + 线索通道 + 惊吓抑制）：
+  - **模式开关**（`gameMode`）：`watch`（默认，行为不变）与 `horror-puzzle`。
+    判定集中在 `lib/mode.js`：`resolveMode()` 兜底未知值，`forcedOption()` 提供**只读**覆盖
+    （解谜模式下 `autoNotify=false`、`banterMode=off`、`petOnlyMarked=true`，配置本身不被改写）。
+    插件内所有分支都走 `puzzleMode()`，`tests/mode-isolation.test.mjs` 直接断源码，防止散落分支。
+  - **线索通道**：解谜模式下，纯数字/符号行（`2413`、`1 2 3 4`、`MMXX`、`△□○`）在噪音过滤**之前**
+    被 `isClueLine()` 分流到 `recordClueLine()`。线索**不进**字幕流、候选词池、人物记忆，
+    只进 `clue` 事件与 `lib/clue-extract.js` 的结构化结果（数字/日期/罗马/中文数字/符号/颜色/方向）。
+    watch 模式下这些行仍按原规则丢弃，污染率不变。
+  - **被动交互**：解谜模式不主动吐槽、不主动汇报画面变化；唯一例外是**新线索轻提醒**
+    （默认 ≥120 秒一次，`puzzleNoticeGapSec`，紧张时加倍，惊吓窗口内静默）。
+  - **惊吓抑制**（`lib/scare.js`）：白闪（`flash` 分类）与尖叫/碎裂类声音事件触发静默窗口
+    （`puzzleScareMuteSec`，默认 6 秒），期间不唤醒、不吐槽、不发线索提醒。
+  - **解谜提示词**：系统提示追加解谜段（三层认知、默认提示等级 `puzzleHintDefault=2`、
+    🧩 标记、`puzzleMaxChars` 上限），宠物回显改用 🧩。
+  - **可读性**：解谜模式下 `game_look` 默认按配置全宽出图，避免 640 宽把 `2413` 读成 `241B`。
+  - **配置页**：新增「恐怖解谜模式」分组与参数卡片（游戏 ID / 周目 / 巡检间隔 / 线索区域 /
+    暗图增强 / 回复上限 / 提醒间隔 / 默认提示等级 / 惊吓静音 / 降频 / 剧透日志），默认收起。
+  - 测试：`mode`、`clue-extract`、`scare`、`text-filters.clue`、`mode-isolation` 共 5 个新文件；
+    合计 190 条用例全绿，bench 五项不劣化。

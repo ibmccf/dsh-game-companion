@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min']
+    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault']
 
     const text = {
       primary: 'var(--dsw-alias-text-primary, #1f2328)',
@@ -565,6 +565,16 @@ window.__ModuleLoader__.load({
         renderModeButtons(options, props))
     }
 
+    /** Which product this installation is: watch-along companion or puzzle partner. */
+    function GameModeSwitch(props) {
+      const options = [
+        { value: 'watch', label: '陪看（默认）' },
+        { value: 'horror-puzzle', label: '恐怖解谜' },
+      ]
+      return h('div', { role: 'radiogroup', 'aria-label': '游戏模式', style: { display: 'inline-flex', gap: '6px' } },
+        renderModeButtons(options, props))
+    }
+
     /** Render the two mode buttons; split out only to keep the JSX-free tree readable. */
     function renderModeButtons(options, props) {
       return options.map((option) => {
@@ -817,6 +827,133 @@ window.__ModuleLoader__.load({
             }),
             '裁掉纯黑边条',
           )),
+
+        h(SectionMark, { title: '恐怖解谜模式', hint: '当解谜搭子，不当解说员' }),
+
+        h(Row, { label: '模式', hint: '陪看：画面变了就说一句。恐怖解谜：默认不主动开口，专心记线索、等你问；数字/符号不再当噪音丢掉。切换后立即生效，不需要重启。' },
+          h(GameModeSwitch, {
+            value: draft.values.gameMode || 'watch',
+            disabled,
+            onChange: (value) => update('gameMode', value),
+          })),
+
+        (draft.values.gameMode || 'watch') === 'horror-puzzle'
+          ? h(Card, null,
+            h(Row, { label: '游戏 ID', hint: '记忆与线索按它分开存；同一部片二周目换一个新 ID 就不会串档。留空则跟自动推导的记忆空间走。' },
+              h('input', {
+                type: 'text',
+                value: String(draft.values.puzzleGameId || ''),
+                placeholder: '例如 sign-of-the-night',
+                disabled,
+                onChange: (event) => update('puzzleGameId', event.target.value),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '周目 / 存档', hint: '二周目、换存档时改这里：线索和谜题会另起一套，旧周目的答案不会提前泄露。' },
+              h('input', {
+                type: 'text',
+                value: String(draft.values.puzzlePlaythrough || ''),
+                placeholder: '例如 run2',
+                disabled,
+                onChange: (event) => update('puzzlePlaythrough', event.target.value),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '静态巡检间隔（秒）', hint: '画面不动也每隔几秒读一次线索区（墙上的字、纸条、道具栏）。0 = 关闭。默认 20 秒。' },
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 300,
+                step: 5,
+                value: String(draft.values.puzzleScanSec ?? 20),
+                disabled,
+                onChange: (event) => update('puzzleScanSec', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '线索识别区域', hint: 'full = 整帧；band = 和字幕同一条带；也可以填 x,y,w,h 指定矩形。默认整帧，避免墙上的字看不到。' },
+              h('input', {
+                type: 'text',
+                value: String(draft.values.puzzleClueRegion || 'full'),
+                placeholder: 'full / band / x,y,w,h',
+                disabled,
+                onChange: (event) => update('puzzleClueRegion', event.target.value),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '暗图增强', hint: '恐怖游戏画面偏暗，开启后对线索区做 gamma + 局部对比度增强，代价是单次 OCR 稍慢。' },
+              h(Toggle, {
+                label: '提亮再识别',
+                checked: draft.values.puzzleOcrEnhance !== false,
+                disabled,
+                onChange: (on) => update('puzzleOcrEnhance', on),
+              })),
+
+            h(Row, { label: '回复字数上限', hint: '解谜要讲清一步推理，比陪看的一句话长；默认 120 字。' },
+              h('input', {
+                type: 'number',
+                min: 40,
+                max: 300,
+                step: 10,
+                value: String(draft.values.puzzleMaxChars ?? 120),
+                disabled,
+                onChange: (event) => update('puzzleMaxChars', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '新线索提醒间隔（秒）', hint: '解谜模式默认不主动说话，只在出现新线索时轻轻提醒一次；这里是最小间隔，0 = 每条线索都提醒。默认 120 秒。' },
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 3600,
+                step: 30,
+                value: String(draft.values.puzzleNoticeGapSec ?? 120),
+                disabled,
+                onChange: (event) => update('puzzleNoticeGapSec', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '默认提示等级', hint: '0 不给提示；1 提醒注意哪个东西；2 指出两条线索的关系；3 给推理方法；4 给部分答案（掩码）；5 完整答案。默认 2，升级只能由你提出。' },
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 5,
+                step: 1,
+                value: String(draft.values.puzzleHintDefault ?? 2),
+                disabled,
+                onChange: (event) => update('puzzleHintDefault', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '惊吓静音（秒）', hint: '白闪或尖叫之后先别说话，等这一下过去；0 = 关闭。默认 6 秒。' },
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 60,
+                step: 1,
+                value: String(draft.values.puzzleScareMuteSec ?? 6),
+                disabled,
+                onChange: (event) => update('puzzleScareMuteSec', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '紧张时降频', hint: '声音/情绪判断为紧张时，把线索提醒间隔加倍，别在氛围最紧的时候插话。' },
+              h(Toggle, {
+                label: '紧张段落少打扰',
+                checked: draft.values.puzzleTensionQuiet !== false,
+                disabled,
+                onChange: (on) => update('puzzleTensionQuiet', on),
+              })),
+
+            h(Row, { label: '剧透拦截日志', hint: '记录每一次被拦下的越级答案与提示推进，便于复盘。' },
+              h(Toggle, {
+                label: '写 spoiler 日志',
+                checked: draft.values.puzzleSpoilerLog !== false,
+                disabled,
+                onChange: (on) => update('puzzleSpoilerLog', on),
+              })),
+          )
+          : null,
 
         h(SectionMark, { title: '画面文字（OCR）', hint: '屏幕上的字进不进时间线' }),
 
@@ -1747,6 +1884,21 @@ window.__ModuleLoader__.load({
       if (next.memoryAutoCharacter === undefined) next.memoryAutoCharacter = false
       if (next.memorySpace === undefined) next.memorySpace = ''
       if (!Number.isFinite(next.memoryWritesPer10Min)) next.memoryWritesPer10Min = 3
+      if (next.gameMode === undefined) next.gameMode = 'watch'
+      if (next.puzzleGameId === undefined) next.puzzleGameId = ''
+      if (next.puzzlePlaythrough === undefined) next.puzzlePlaythrough = ''
+      if (!Number.isFinite(next.puzzleScanSec)) next.puzzleScanSec = 20
+      if (next.puzzleClueRegion === undefined) next.puzzleClueRegion = 'full'
+      if (next.puzzleOcrEnhance === undefined) next.puzzleOcrEnhance = true
+      if (!Number.isFinite(next.puzzleMaxChars)) next.puzzleMaxChars = 120
+      if (!Number.isFinite(next.puzzleWritesPer10Min)) next.puzzleWritesPer10Min = 12
+      if (!Number.isFinite(next.puzzleSolverPort)) next.puzzleSolverPort = 8767
+      if (!Number.isFinite(next.puzzleEvidenceKeep)) next.puzzleEvidenceKeep = 500
+      if (!Number.isFinite(next.puzzleScareMuteSec)) next.puzzleScareMuteSec = 6
+      if (next.puzzleTensionQuiet === undefined) next.puzzleTensionQuiet = true
+      if (next.puzzleSpoilerLog === undefined) next.puzzleSpoilerLog = true
+      if (!Number.isFinite(next.puzzleNoticeGapSec)) next.puzzleNoticeGapSec = 120
+      if (!Number.isFinite(next.puzzleHintDefault)) next.puzzleHintDefault = 2
       return { values: next, dirty: false }
     }
 
@@ -1823,6 +1975,21 @@ window.__ModuleLoader__.load({
         if (key === 'notifyMinGapMs') value = Math.max(0, Math.min(3600000, Number(value) || 0))
         if (key === 'notifyUnlimited') value = value === true
         if (key === 'notifyMaxPer10Min') value = Math.max(0, Math.min(1000, Number(value) || 0))
+        if (key === 'gameMode') value = value === 'horror-puzzle' ? 'horror-puzzle' : 'watch'
+        if (key === 'puzzleGameId') value = String(value ?? '').trim().slice(0, 40)
+        if (key === 'puzzlePlaythrough') value = String(value ?? '').trim().slice(0, 24)
+        if (key === 'puzzleScanSec') value = clamp(Number(value), 0, 300, 20)
+        if (key === 'puzzleClueRegion') value = String(value ?? '').trim().slice(0, 40) || 'full'
+        if (key === 'puzzleOcrEnhance') value = value !== false
+        if (key === 'puzzleMaxChars') value = clamp(Number(value), 40, 300, 120)
+        if (key === 'puzzleWritesPer10Min') value = clamp(Number(value), 1, 60, 12)
+        if (key === 'puzzleSolverPort') value = clamp(Number(value), 1024, 65535, 8767)
+        if (key === 'puzzleEvidenceKeep') value = clamp(Number(value), 50, 5000, 500)
+        if (key === 'puzzleScareMuteSec') value = clamp(Number(value), 0, 60, 6)
+        if (key === 'puzzleTensionQuiet') value = value !== false
+        if (key === 'puzzleSpoilerLog') value = value !== false
+        if (key === 'puzzleNoticeGapSec') value = clamp(Number(value), 0, 3600, 120)
+        if (key === 'puzzleHintDefault') value = clamp(Number(value), 0, 5, 2)
         ops.push({ op: 'set', path: [key], value })
       }
       return ops

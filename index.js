@@ -54,8 +54,11 @@ import {
   upsertThread,
 } from './lib/memory.js'
 import { isSelfEcho } from './lib/echo.js'
-import { isFormatNoise, isHostUi } from './lib/text-filters.js'
+import { isClueLine, isFormatNoise, isHostUi } from './lib/text-filters.js'
 import { createCandidateTracker } from './lib/proper-noun.js'
+import { MODE_PUZZLE, PUZZLE_MARKER, forcedOption, resolveMode } from './lib/mode.js'
+import { extractClues } from './lib/clue-extract.js'
+import { isScareMuted, isScareSound, noteScare, tensionFromAudio } from './lib/scare.js'
 import { clampLine, deliveryTag, formatSpeechBlock, normalizeWakeReply } from './lib/wake-input.js'
 import { resolveCaptureRect } from './lib/capture-rect.js'
 import { createEventQueue } from './lib/event-queue.js'
@@ -84,7 +87,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 30
+export const BUILD = 31
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -251,6 +254,37 @@ export const Config = z === undefined
     changeThreshold: z.number().default(0.03).volatile(),
     minGapMs: z.number().default(3000).volatile(),
     outDir: z.string().default('').volatile(),
+    /**
+     * 'watch' (default): the companion reacts to picture changes.
+     * 'horror-puzzle': evidence-first puzzle partner — quiet unless asked or a
+     * clue lands, never computes answers in the prompt, never spoils.
+     */
+    gameMode: z.string().default('watch').volatile(),
+    /** Puzzle-mode settings; inert while gameMode is watch. */
+    puzzleGameId: z.string().default('').volatile(),
+    puzzlePlaythrough: z.string().default('').volatile(),
+    /** Static scan interval in seconds; 0 disables the scan channel. */
+    puzzleScanSec: z.number().default(20).volatile(),
+    /** Where the clue channel reads: full | band | x,y,w,h. */
+    puzzleClueRegion: z.string().default('full').volatile(),
+    /** Gamma/CLAHE enhancement for dark horror scenes. */
+    puzzleOcrEnhance: z.boolean().default(true).volatile(),
+    /** Hard cap for one puzzle-mode reply. */
+    puzzleMaxChars: z.number().default(120).volatile(),
+    /** Independent write budget for clues and puzzles. */
+    puzzleWritesPer10Min: z.number().default(12).volatile(),
+    puzzleSolverPort: z.number().default(8767).volatile(),
+    puzzleEvidenceKeep: z.number().default(500).volatile(),
+    /** Mute window after a jump scare, in seconds; 0 disables it. */
+    puzzleScareMuteSec: z.number().default(6).volatile(),
+    /** Double the notice gap while the mix is tense. */
+    puzzleTensionQuiet: z.boolean().default(true).volatile(),
+    /** Log blocked spoilers and hint advances. */
+    puzzleSpoilerLog: z.boolean().default(true).volatile(),
+    /** Minimum gap between two clue notices, in seconds; 0 means every new clue. */
+    puzzleNoticeGapSec: z.number().default(120).volatile(),
+    /** Hint level a puzzle starts at: 0 none, 1 point at an object, 2 relate two clues, 3 method, 4 partial answer, 5 full answer. */
+    puzzleHintDefault: z.number().default(2).volatile(),
   })
 
 const LOOK_PARAMETERS = {
@@ -514,6 +548,21 @@ const CONFIG_PARAMETERS = {
     wakeSpeechLines: { type: 'number', description: 'How many recent speech lines ride in front of a wake (1–10).' },
     wakeMaxChars: { type: 'number', description: 'Hard cap for one wake line, in characters (20–120). Default 45.' },
     memoryAutoCharacter: { type: 'boolean', description: 'Record a character automatically when a declared ASR hotword is seen twice. Speaker markup differs per game, so only the hotword list is trusted.' },
+    gameMode: { type: 'string', enum: ['watch', 'horror-puzzle'], description: 'watch = react to picture changes (the default). horror-puzzle = quiet puzzle partner: records clues, no proactive chatter, no banter, no spoilers.' },
+    puzzleGameId: { type: 'string', description: 'Puzzle-mode memory/knowledge key, up to 40 characters. Empty falls back to memorySpace.' },
+    puzzlePlaythrough: { type: 'string', description: 'Playthrough or save slot, up to 24 characters, so a second run does not inherit the first one\'s clues.' },
+    puzzleScanSec: { type: 'number', description: 'Static clue scan interval in seconds (0–300). 0 disables the scan channel.' },
+    puzzleClueRegion: { type: 'string', description: 'Where the clue channel reads: full, band, or x,y,w,h.' },
+    puzzleOcrEnhance: { type: 'boolean', description: 'Gamma/CLAHE enhancement for dark horror scenes in the clue channel.' },
+    puzzleMaxChars: { type: 'number', description: 'Hard cap for one puzzle-mode reply (40–300).' },
+    puzzleWritesPer10Min: { type: 'number', description: 'Independent write budget for clue/puzzle state per 10 minutes (1–60).' },
+    puzzleSolverPort: { type: 'number', description: 'Optional Z3 solver sidecar port (1024–65535).' },
+    puzzleEvidenceKeep: { type: 'number', description: 'In-memory evidence ring capacity (50–5000).' },
+    puzzleScareMuteSec: { type: 'number', description: 'Mute window after a jump scare, in seconds (0–60). 0 disables it.' },
+    puzzleTensionQuiet: { type: 'boolean', description: 'Double the clue-notice gap while the mix is tense.' },
+    puzzleSpoilerLog: { type: 'boolean', description: 'Log blocked spoilers and hint advances.' },
+    puzzleNoticeGapSec: { type: 'number', description: 'Minimum gap between two clue notices, in seconds (0–3600). 0 means every new clue may notify.' },
+    puzzleHintDefault: { type: 'number', description: 'Hint level a puzzle starts at: 0 none, 1 point at an object, 2 relate two clues, 3 method, 4 masked partial, 5 full answer (0–5).' },
   },
   required: ['action'],
 }
@@ -608,6 +657,23 @@ const watcher = {
   activeBeatId: '',
   /** The last few lines the model actually said (banter or wake reply). */
   recentBanter: [],
+  /**
+   * Horror-puzzle state. Only touched while `puzzleMode()` is on; a watch-mode
+   * session leaves it empty, which is what keeps the two products separate.
+   */
+  puzzle: {
+    /** Structured clues seen this session: {clueId, kind, value, text, at, band}. */
+    clues: [],
+    clueSeq: 0,
+    /** When the last clue landed, and when the last notice about one went out. */
+    lastClueAt: 0,
+    lastNoticeAt: 0,
+    /** Jump-scare mute window (lib/scare.js owns the rule). */
+    scareUntil: 0,
+    scareReason: '',
+    /** Coarse 0..1 tension, used to slow notices down instead of muting them. */
+    tension: 0,
+  },
   /** Largest picture change since the last beat, 0–1; the 'events' rhythm uses it. */
   peakMotion: 0,
   ocrBusy: false,
@@ -982,6 +1048,14 @@ export function apply(ctx, rawConfig) {
     for (const raw of lines) {
       const text = normalizeText(String(raw && raw.text !== undefined ? raw.text : '')).trim().slice(0, 200)
       if (text.length < 2) continue
+      // Puzzle mode takes whole lines that are pure puzzle material before the
+      // dialogue filters run: `2413` is format noise for subtitles, but it is the
+      // entire puzzle for the clue channel. It never joins the dialogue stream,
+      // the candidate-noun tracker or the memory cast — clues are not lines.
+      if (puzzleMode() && isClueLine(text)) {
+        recordClueLine(text, at, label, typeof raw.score === 'number' ? raw.score : 0)
+        continue
+      }
       if (isNoiseLine(text) || isChromeLine(text) || isHostUi(text)) continue
       const key = normalizeForCompare(text)
       if (key.length === 0) continue
@@ -1034,9 +1108,124 @@ export function apply(ctx, rawConfig) {
     return accepted
   }
 
-  /** Everything the companion noticed in the last N seconds, oldest first. */
-  function recentSummary(seconds = 10) {
-    const win = Math.max(1, Math.min(300, Math.round(Number(seconds) || 10)))
+  /**
+   * Note a scare; only puzzle mode has a mute window.
+   *
+   * Watch mode keeps its old behaviour (a white flash is simply not an event), so
+   * this is a no-op there.
+   *
+   * @param {number} at epoch ms
+   * @param {string} reason 'flash' | 'sound'
+   */
+  function noteScareNow(at, reason) {
+    if (!puzzleMode()) return
+    noteScare(watcher.puzzle, at, { sec: puzzleScareMuteSec(), reason })
+  }
+
+  /** Is the companion inside a scare window right now (puzzle mode only)? */
+  function isScareMutedNow(at = Date.now()) {
+    return puzzleMode() && isScareMuted(watcher.puzzle, at)
+  }
+
+  /**
+   * Put one puzzle line on the clue channel.
+   *
+   * Deliberately does *not* touch the dialogue stream: no `textEvents`, no
+   * `noteDialogueLine`, no candidate-noun feed, no auto-character. A clue is not
+   * something the game said; it is something the player has to read.
+   *
+   * @param {string} text the whole line, already normalized
+   * @param {number} at epoch ms
+   * @param {string} [label] where it was read ('band', 'full', …)
+   * @param {number} [score] OCR confidence when the engine reported one
+   */
+  function recordClueLine(text, at, label = 'band', score = 0) {
+    const extracted = extractClues(text)
+    const clues = []
+    for (const clue of extracted) {
+      watcher.puzzle.clueSeq += 1
+      clues.push({
+        clueId: 'c' + String(watcher.puzzle.clueSeq).padStart(4, '0'),
+        kind: clue.kind,
+        value: clue.value,
+        text,
+        at,
+        band: label,
+        score,
+      })
+    }
+    if (clues.length > 0) {
+      watcher.puzzle.clues.push(...clues)
+      // Keep the session ring bounded; the digest only shows the newest anyway.
+      if (watcher.puzzle.clues.length > 200) {
+        watcher.puzzle.clues.splice(0, watcher.puzzle.clues.length - 200)
+      }
+    }
+    watcher.puzzle.lastClueAt = at
+    watcher.lastText = text
+    if (watcher.queue !== null) {
+      watcher.queue.add('clue', {
+        text,
+        at,
+        band: label,
+        clues: clues.map((clue) => ({ kind: clue.kind, value: clue.value })),
+      })
+    }
+    void appendDecision({
+      t: Date.now(),
+      kind: 'clue',
+      band: label,
+      text: text.slice(0, 80),
+      values: clues.map((clue) => clue.value).join('/').slice(0, 80),
+    })
+    if (clues.length > 0) maybePuzzleNotify(clues, text)
+  }
+
+  /**
+   * One gentle notice when a clue lands, and never a second one too soon.
+   *
+   * Puzzle mode is passive: no scene-change chatter, no banter. The single
+   * exception is a new clue, because the player may genuinely not have noticed
+   * it — and even that is rate-limited (default one per two minutes) and silenced
+   * during a scare.
+   *
+   * @param {object[]} clues new clues
+   * @param {string} text the source line
+   */
+  function maybePuzzleNotify(clues, text) {
+    if (!puzzleMode() || clues.length === 0) return
+    if (!watcher.running || watcher.notifyAgent === null) return
+    const now = Date.now()
+    if (isScareMutedNow(now)) return
+    if (inboxDepth().total >= 4) return
+    let gapMs = puzzleNoticeGapSec() * 1000
+    if (puzzleTensionQuiet() && watcher.puzzle.tension >= 0.7) gapMs *= 2
+    if (gapMs > 0 && now - watcher.puzzle.lastNoticeAt < gapMs) return
+    const values = clues.map((clue) => clue.value).slice(0, 4).join(' / ')
+    const recent = watcher.puzzle.clues.slice(-6)
+      .map((clue) => '[' + clockOf(clue.at) + '] ' + clue.value + '（' + clue.kind + '）')
+      .join('；')
+    const textOut = '[谜题]\n最近线索：' + (recent || values) + '\n\n'
+      + '[肥鱼实况·解谜] 画面/字幕里出现了线索：' + values + '。'
+      + '不要直接给答案；如果它和正在解的机关有关，用一句话点出可以往哪个方向想。'
+      + '（如果值得说，把这句话以 ' + PUZZLE_MARKER + ' 开头；没什么值得说的就只回「无」，不要加 ' + PUZZLE_MARKER + '。）'
+    void (async () => {
+      const sent = await sendNotice(textOut)
+      if (!sent) return
+      watcher.puzzle.lastNoticeAt = Date.now()
+      void appendDecision({
+        t: Date.now(),
+        kind: 'puzzle-notice',
+        values: values,
+        chars: textOut.length,
+      })
+    })()
+  }
+
+  /**
+   * Everything the companion noticed in the last N seconds, oldest first.
+   */
+  function recentSummary(seconds = 10) {    const win = Math.max(1, Math.min(300, Math.round(Number(seconds) || 10)))
     const read = watcher.queue === null
       ? { events: [] }
       : watcher.queue.read({ lastSec: win, limit: 200 })
@@ -1422,9 +1611,39 @@ export function apply(ctx, rawConfig) {
 
   /** Speech-to-text engine: '' (off), 'faster-whisper', or 'http-api'. */
   const asrEngine = () => String(readOption(config, 'asrEngine', '')).toLowerCase()
-  const autoNotify = () => readOption(config, 'autoNotify', false) === true
+  /**
+   * Which product this session is: a watch-along companion or a puzzle partner.
+   *
+   * Every puzzle behaviour branches on `puzzleMode()`, never on a raw config
+   * read, so switching the mode back to `watch` restores the previous build's
+   * behaviour exactly (lib/mode.js explains why).
+   */
+  const gameMode = () => resolveMode(readOption(config, 'gameMode', 'watch'))
+  const puzzleMode = () => gameMode() === MODE_PUZZLE
+  /** A setting read through the mode's read-only overrides. */
+  const modeOption = (key, value) => forcedOption(gameMode(), key, value)
+  const autoNotify = () => modeOption('autoNotify', readOption(config, 'autoNotify', false) === true) === true
   /** Attach the newest frame to the wake message, so no game_look round trip is needed. */
   const wakeWithImage = () => readOption(config, 'wakeWithImage', true) !== false
+
+  // ---- puzzle-mode knobs (inert in watch mode) ---------------------------
+  const puzzleGameId = () => String(readOption(config, 'puzzleGameId', '')).trim().slice(0, 40)
+  const puzzlePlaythrough = () => String(readOption(config, 'puzzlePlaythrough', '')).trim().slice(0, 24)
+  const puzzleScanSec = () => Math.round(numberOption(readOption(config, 'puzzleScanSec', 20), 0, 300, 20))
+  const puzzleClueRegion = () => String(readOption(config, 'puzzleClueRegion', 'full')).trim() || 'full'
+  const puzzleOcrEnhance = () => readOption(config, 'puzzleOcrEnhance', true) !== false
+  /** Puzzle replies may explain a step; they are still capped. */
+  const puzzleMaxChars = () => Math.round(numberOption(readOption(config, 'puzzleMaxChars', 120), 40, 300, 120))
+  const puzzleWritesPer10Min = () => Math.round(numberOption(readOption(config, 'puzzleWritesPer10Min', 12), 1, 60, 12))
+  const puzzleSolverPort = () => Math.round(numberOption(readOption(config, 'puzzleSolverPort', 8767), 1024, 65535, 8767))
+  const puzzleEvidenceKeep = () => Math.round(numberOption(readOption(config, 'puzzleEvidenceKeep', 500), 50, 5000, 500))
+  const puzzleScareMuteSec = () => Math.round(numberOption(readOption(config, 'puzzleScareMuteSec', 6), 0, 60, 6))
+  const puzzleTensionQuiet = () => readOption(config, 'puzzleTensionQuiet', true) !== false
+  const puzzleSpoilerLog = () => readOption(config, 'puzzleSpoilerLog', true) !== false
+  /** Light clue notices: at most one per this many seconds (0 = every clue). */
+  const puzzleNoticeGapSec = () => Math.round(numberOption(readOption(config, 'puzzleNoticeGapSec', 120), 0, 3600, 120))
+  /** Hint level a puzzle starts at; advancing needs the player's own request. */
+  const puzzleHintDefault = () => Math.round(numberOption(readOption(config, 'puzzleHintDefault', 2), 0, 5, 2))
 
   // ---- wake input knobs ---------------------------------------------------
   /** Names the transcriber should hear right; also the first cast hints for memory. */
@@ -1500,7 +1719,7 @@ export function apply(ctx, rawConfig) {
     /** Bubble length cap; a pet bubble is one glance, not a paragraph. */
   const petMaxChars = () => Math.round(numberOption(readOption(config, 'petMaxChars', 80), 20, 300, 80))
   /** Only lines the model explicitly marked as worth telling reach the pet. */
-  const petOnlyMarked = () => readOption(config, 'petOnlyMarked', true) !== false
+  const petOnlyMarked = () => modeOption('petOnlyMarked', readOption(config, 'petOnlyMarked', true) !== false) === true
   /** Let the pet read the line aloud through its own TTS. */
   const petSpeak = () => readOption(config, 'petSpeak', true) !== false
   const petAnimations = () => readOption(config, 'petAnimations', true) !== false
@@ -1509,7 +1728,10 @@ export function apply(ctx, rawConfig) {
   // ---- banter mode -------------------------------------------------------
   // "有料判断" keeps the pet quiet; banter is the opposite: it reacts to the
   // dialogue itself, one beat at a time. Off by default.
-  const banterMode = () => (String(readOption(config, 'banterMode', 'off')).toLowerCase() === 'lines' ? 'lines' : 'off')
+  const banterMode = () => modeOption(
+    'banterMode',
+    String(readOption(config, 'banterMode', 'off')).toLowerCase() === 'lines' ? 'lines' : 'off',
+  )
   const banterEverySec = () => Math.round(numberOption(readOption(config, 'banterEverySec', 90), 30, 600, 90))
   const banterWindowSec = () => Math.round(numberOption(readOption(config, 'banterWindowSec', 30), 10, 120, 30))
   /** Beat rhythm: 'events' only when the moment scores high enough. */
@@ -1647,6 +1869,20 @@ export function apply(ctx, rawConfig) {
       wakeMaxChars: key('wakeMaxChars'),
       intervalMs: key('intervalMs'),
       changeThreshold: key('changeThreshold'),
+      // Which product the session ran as, plus the puzzle knobs. Without these a
+      // debrief cannot explain "why did it stay quiet the whole time".
+      gameMode: puzzleMode() ? MODE_PUZZLE : 'watch',
+      puzzleGameId: String(key('puzzleGameId') || ''),
+      puzzlePlaythrough: String(key('puzzlePlaythrough') || ''),
+      puzzleScanSec: key('puzzleScanSec'),
+      puzzleClueRegion: String(key('puzzleClueRegion') || 'full'),
+      puzzleOcrEnhance: key('puzzleOcrEnhance') !== false,
+      puzzleMaxChars: key('puzzleMaxChars'),
+      puzzleWritesPer10Min: key('puzzleWritesPer10Min'),
+      puzzleEvidenceKeep: key('puzzleEvidenceKeep'),
+      puzzleScareMuteSec: key('puzzleScareMuteSec'),
+      puzzleNoticeGapSec: key('puzzleNoticeGapSec'),
+      puzzleHintDefault: key('puzzleHintDefault'),
     }
   }
 
@@ -2004,6 +2240,9 @@ export function apply(ctx, rawConfig) {
    */
   async function maybeBanter() {
     if (banterMode() === 'off' || !watcher.running || petBackendKind() === 'off') return
+    // A scare is not a punchline; the same window that silences a wake silences a
+    // banter beat.
+    if (isScareMutedNow()) return
     if (watcher.banterBusy) return
     const now = Date.now()
     if (now - watcher.lastBanterAt < banterEverySec() * 1000) return
@@ -2374,6 +2613,7 @@ export function apply(ctx, rawConfig) {
   async function maybeNotify(info) {
     if (!autoNotify() || watcher.notifyExhausted) return
     if (!watcher.notifyAgent || !watcher.running) return
+    if (isScareMutedNow()) return
     const now = Date.now()
     if (now - watcher.notifyAt < notifyMinGapMs()) return
     if (now - watcher.notifyWindowStart > 600000) {
@@ -2538,15 +2778,18 @@ export function apply(ctx, rawConfig) {
     const tagged = splitTag(value)
     value = tagged.text
     if (petOnlyMarked()) {
-      if (!value.startsWith(PET_MARKER)) {
+      // Puzzle mode uses its own marker: a 🧩 line is a hint the player asked
+      // for, and a 🐟 line (the watch-mode companion voice) must not appear here.
+      const marker = puzzleMode() ? PUZZLE_MARKER : PET_MARKER
+      if (!value.startsWith(marker)) {
         // "无" means nothing worth saying — body language can still answer for it.
         if (value === '无' || value === '无异常') maybeIdleAnim()
         return
       }
-      value = value.slice(PET_MARKER.length).trim()
+      value = value.slice(marker.length).trim()
       // Hard cap: even when told to be short, the model occasionally runs long.
       // Cut at a sentence boundary instead of letting the bubble recite a paragraph.
-      value = clampText(value, wakeMaxChars())
+      value = clampText(value, puzzleMode() ? puzzleMaxChars() : wakeMaxChars())
     }
     // NB: the "same line twice" check lives in petSay(), which also owns
     // petLastText. Assigning it here would make the very first send look like a
@@ -2766,6 +3009,11 @@ export function apply(ctx, rawConfig) {
                 text: names.slice(0, 3).join('/'),
                 labels: Array.isArray(event.labels) ? event.labels.slice(0, 3) : [],
               })
+              // A scream or shattering glass is a jump scare even when the
+              // picture did not flash: same short mute.
+              if (puzzleMode() && isScareSound(names)) {
+                noteScareNow(Number(event.t) || Date.now(), 'sound')
+              }
             }
           }
         }
@@ -2797,6 +3045,15 @@ export function apply(ctx, rawConfig) {
                 if (typeof event.emotionEvent === 'string' && event.emotionEvent !== '' && event.emotionEvent !== 'unknown') heard.voiceEvent = event.emotionEvent
                 if (watcher.lastAudioTag !== '') heard.soundTags = watcher.lastAudioTag
                 watcher.queue.add('speech', { text, at, ...heard })
+                // Puzzle mode keeps a coarse tension estimate so a tense scene
+                // slows the clue notices down instead of muting them.
+                if (puzzleMode()) {
+                  watcher.puzzle.tension = tensionFromAudio({
+                    style: heard.style || '',
+                    emotion: heard.emotion || '',
+                    soundTags: heard.soundTags || '',
+                  })
+                }
                 noteDialogueLine(text)
                 noteCandidateText(text, 'asr')
                 void maybeAutoCharacters(text)
@@ -2964,6 +3221,9 @@ export function apply(ctx, rawConfig) {
       back: typeof frame.back === 'number' ? frame.back : null,
     })
     if (change.kind === 'flash') {
+      // A white blink in a horror game is a jump scare far more often than it is
+      // a rendering artefact: the companion goes quiet for a few seconds.
+      noteScareNow(now, 'flash')
       // Only a picture change can be undone: a subtitle blinking back out is
       // simply not worth an event.
       if (watcher.lastMotion !== null && watcher.lastMotion.change !== 'overlay') markFlash()
@@ -3053,6 +3313,17 @@ export function apply(ctx, rawConfig) {
       if (ctx.tools.get('game_look', scope, toolSet) === undefined) return ''
       const hint = String(readOption(config, 'interpreterHint', ''))
       const address = hint ? ` Address the player as ${hint}.` : ''
+      const puzzleSection = puzzleMode()
+        ? ' This session is in horror-puzzle mode: the player is solving a puzzle game and you are a companion, not a walkthrough. '
+          + 'Numbers, symbols, dates, colours and directions that appear on screen are clues, not scenery; the clue channel reports them separately from dialogue. '
+          + 'Keep three layers apart: observation (what the screen or the audio plainly shows), inference (a guess built on observations) and hypothesis (unverified). '
+          + 'Never say a guess as if it were a setting. '
+          + 'When the player asks for help, start one hint level below the answer and only reveal more when they ask again: '
+          + 'default level is L' + puzzleHintDefault() + ' — L1 point at an object, L2 relate two clues, L3 give the reasoning method, L4 give a masked partial answer, L5 give the full answer. '
+          + 'Never compute a password in your head when the pieces can be written down as clues first; if you are not sure, say which evidence you would need. '
+          + 'Replies are at most ' + puzzleMaxChars() + ' characters, one to three sentences; a reply worth showing on the pet starts with ' + PUZZLE_MARKER + ', otherwise just 「无」. '
+          + 'Do not crack jokes during a jump scare, and never narrate the picture.'
+        : ''
       return 'The player is working through a story-driven puzzle game and has given you its screen. '
         + 'The 盯屏(background watch) switch belongs to the player: never start or stop it on your own initiative, '
         + 'only when the player explicitly asks you to; while it is off, do not capture the screen, transcribe audio, or wake them. '
@@ -3066,6 +3337,7 @@ export function apply(ctx, rawConfig) {
         + 'A wake reply that is worth showing on the desktop pet starts with ' + PET_MARKER + '; a wake reply with nothing to say is just 「无」. '
         + 'Stay a hint-giver, not a walkthrough: open with what the scene shows and what it implies, ask before escalating, '
         + 'and give the concrete solution only when they ask for it directly. Never claim to have moved the mouse or pressed a key — you cannot control the game.'
+        + puzzleSection
         + address
     },
   })
@@ -3163,9 +3435,12 @@ export function apply(ctx, rawConfig) {
       const configuredWidth = Math.round(numberOption(readOption(config, 'maxWidth', 1280), 480, 4096, 1280))
       // 640 is plenty for faces and scenes and costs about half the image tokens;
       // hd keeps the configured width for small text.
+      // Puzzle mode reads numbers and symbols off the screen, so the preview size
+      // is a correctness issue: a 640-wide frame can turn 2413 into 241B.
+      const hdRequested = args.hd === true || puzzleMode()
       const uploadWidth = typeof args.maxWidth === 'number'
         ? args.maxWidth
-        : args.hd === true
+        : hdRequested
           ? configuredWidth
           : Math.min(640, configuredWidth)
       const target = resolveTarget(config, {
@@ -3487,6 +3762,17 @@ export function apply(ctx, rawConfig) {
     // A new session starts with no candidate nouns: the previous game's cast must
     // not leak into this one's list.
     nounTracker.reset()
+    // Same for puzzle state: a fresh switch-on means a fresh game (or a fresh
+    // attempt), and stale clues are worse than no clues.
+    watcher.puzzle = {
+      clues: [],
+      clueSeq: 0,
+      lastClueAt: 0,
+      lastNoticeAt: 0,
+      scareUntil: 0,
+      scareReason: '',
+      tension: 0,
+    }
     watcher.notifyCount = 0
     watcher.notifyWindowStart = 0
     watcher.notifyMisses = 0
@@ -3798,7 +4084,7 @@ export function apply(ctx, rawConfig) {
   ctx.tools.register({
     name: 'game_events',
     description:
-      'Read the timeline the sampler has been building: picture changes, recognized on-screen text, and speech, all with timestamps '
+      'Read the timeline the sampler has been building: picture changes, recognized on-screen text, speech, and (in horror-puzzle mode) clues, all with timestamps '
       + 'and a shared id. Use lastSec for "what was said just now" (e.g. 10), or sinceId to continue where the last read stopped. '
       + 'outline:true folds the recent past into equal windows (cuts, text volume, speech, a strength bar, the windows worth opening) '
       + 'without reading any picture — use it first when the session is long. '
@@ -3852,7 +4138,7 @@ export function apply(ctx, rawConfig) {
               : `没有新事件（此刻很安静）${value.pending ? `，还有 ${value.pending} 条待读` : ''}。`,
           }]
         }
-        const label = { motion: '画面', ocr: '字幕', speech: '声音', sound: '响声' }
+        const label = { motion: '画面', ocr: '字幕', speech: '声音', sound: '响声', clue: '线索' }
         const lines = value.events.map((event) => {
           const clock = new Date(event.at).toTimeString().slice(0, 8)
           const change = typeof event.change === 'string' && event.change !== '' ? '·' + kindLabel(event.change) : ''
@@ -4139,8 +4425,17 @@ export function apply(ctx, rawConfig) {
     output: {
       schema: CONFIG_OUTPUT,
       render: (_args, value) => {
+        const puzzle = value.values?.gameMode === 'horror-puzzle'
+        const modeLine = puzzle
+          ? `模式：恐怖解谜（被动；主动提醒=${value.values?.autoNotify ? '开' : '关'}（模式覆盖为关）· 吐槽=${value.values?.banterMode ?? 'off'}（模式覆盖为关））· 游戏 ID ${value.values?.puzzleGameId || '(空)'} / 周目 ${value.values?.puzzlePlaythrough || '(空)'}`
+          : `模式：陪看（默认）`
+        const puzzleLine = puzzle
+          ? `解谜：巡检 ${value.values?.puzzleScanSec ?? '?'} 秒 · 线索区域 ${value.values?.puzzleClueRegion ?? 'full'} · 暗图增强 ${value.values?.puzzleOcrEnhance ? '开' : '关'} · 回复上限 ${value.values?.puzzleMaxChars ?? '?'} 字 · 提示默认 L${value.values?.puzzleHintDefault ?? '?'} · 线索提醒间隔 ${value.values?.puzzleNoticeGapSec ?? '?'} 秒 · 惊吓静音 ${value.values?.puzzleScareMuteSec ?? '?'} 秒`
+          : ''
         const lines = [
           `schema=${value.schemaLoaded ? 'loaded' : 'missing'} from ${value.schemaSource}; host namespace=${value.namespace ? 'served' : 'NOT served'}`,
+          modeLine,
+          ...(puzzleLine ? [puzzleLine] : []),
           `values: mode=${value.values?.captureMode ?? '?'}, title=${JSON.stringify(value.values?.windowTitle ?? '')}, process=${JSON.stringify(value.values?.processName ?? '')}, interval=${value.values?.intervalMs ?? '?'}ms, threshold=${value.values?.changeThreshold ?? '?'}, notify=${value.values?.autoNotify ? (value.values?.notifyUnlimited ? '实时·不限条数' : '限 ' + (value.values?.notifyMaxPer10Min ?? '?') + ' 条/10 分钟') : 'off'}${value.values?.autoNotify ? ` (间隔 ${value.values?.notifyMinGapMs ?? '?'}ms)` : ''}`,
           `保留：磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条 · OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`,
           `唤醒：${value.values?.autoNotify ? '开' : '关'} · ${value.values?.useCustomWakePrompt ? '自定义提示词' : '默认提示词'}${value.values?.useCustomWakePrompt && value.values?.wakePrompt ? '（' + String(value.values.wakePrompt).slice(0, 24) + '…）' : ''} · 间隔 ${Math.round(notifyMinGapMs() / 1000)} 秒`,
@@ -4211,6 +4506,21 @@ export function apply(ctx, rawConfig) {
         wakeSpeechLines: wakeSpeechLines(),
         wakeMaxChars: wakeMaxChars(),
         memoryAutoCharacter: autoCharacter(),
+        gameMode: gameMode(),
+        puzzleGameId: puzzleGameId(),
+        puzzlePlaythrough: puzzlePlaythrough(),
+        puzzleScanSec: puzzleScanSec(),
+        puzzleClueRegion: puzzleClueRegion(),
+        puzzleOcrEnhance: puzzleOcrEnhance(),
+        puzzleMaxChars: puzzleMaxChars(),
+        puzzleWritesPer10Min: puzzleWritesPer10Min(),
+        puzzleSolverPort: puzzleSolverPort(),
+        puzzleEvidenceKeep: puzzleEvidenceKeep(),
+        puzzleScareMuteSec: puzzleScareMuteSec(),
+        puzzleTensionQuiet: puzzleTensionQuiet(),
+        puzzleSpoilerLog: puzzleSpoilerLog(),
+        puzzleNoticeGapSec: puzzleNoticeGapSec(),
+        puzzleHintDefault: puzzleHintDefault(),
       })
 
       // The settings service is optional: without it the page cannot render, but
@@ -4298,8 +4608,23 @@ export function apply(ctx, rawConfig) {
       if (typeof args.wakeSpeechLines === 'number') patch.wakeSpeechLines = Math.round(numberOption(args.wakeSpeechLines, 1, 10, 4))
       if (typeof args.wakeMaxChars === 'number') patch.wakeMaxChars = Math.round(numberOption(args.wakeMaxChars, 20, 120, 45))
       if (typeof args.memoryAutoCharacter === 'boolean') patch.memoryAutoCharacter = args.memoryAutoCharacter
+      if (args.gameMode === 'watch' || args.gameMode === 'horror-puzzle') patch.gameMode = args.gameMode
+      if (typeof args.puzzleGameId === 'string') patch.puzzleGameId = args.puzzleGameId.trim().slice(0, 40)
+      if (typeof args.puzzlePlaythrough === 'string') patch.puzzlePlaythrough = args.puzzlePlaythrough.trim().slice(0, 24)
+      if (typeof args.puzzleScanSec === 'number') patch.puzzleScanSec = Math.round(numberOption(args.puzzleScanSec, 0, 300, 20))
+      if (typeof args.puzzleClueRegion === 'string') patch.puzzleClueRegion = args.puzzleClueRegion.trim().slice(0, 40) || 'full'
+      if (typeof args.puzzleOcrEnhance === 'boolean') patch.puzzleOcrEnhance = args.puzzleOcrEnhance
+      if (typeof args.puzzleMaxChars === 'number') patch.puzzleMaxChars = Math.round(numberOption(args.puzzleMaxChars, 40, 300, 120))
+      if (typeof args.puzzleWritesPer10Min === 'number') patch.puzzleWritesPer10Min = Math.round(numberOption(args.puzzleWritesPer10Min, 1, 60, 12))
+      if (typeof args.puzzleSolverPort === 'number') patch.puzzleSolverPort = Math.round(numberOption(args.puzzleSolverPort, 1024, 65535, 8767))
+      if (typeof args.puzzleEvidenceKeep === 'number') patch.puzzleEvidenceKeep = Math.round(numberOption(args.puzzleEvidenceKeep, 50, 5000, 500))
+      if (typeof args.puzzleScareMuteSec === 'number') patch.puzzleScareMuteSec = Math.round(numberOption(args.puzzleScareMuteSec, 0, 60, 6))
+      if (typeof args.puzzleTensionQuiet === 'boolean') patch.puzzleTensionQuiet = args.puzzleTensionQuiet
+      if (typeof args.puzzleSpoilerLog === 'boolean') patch.puzzleSpoilerLog = args.puzzleSpoilerLog
+      if (typeof args.puzzleNoticeGapSec === 'number') patch.puzzleNoticeGapSec = Math.round(numberOption(args.puzzleNoticeGapSec, 0, 3600, 120))
+      if (typeof args.puzzleHintDefault === 'number') patch.puzzleHintDefault = Math.round(numberOption(args.puzzleHintDefault, 0, 5, 2))
       if (Object.keys(patch).length === 0) {
-        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, asrHotwords, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars or memoryAutoCharacter')
+        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, asrHotwords, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec or puzzleHintDefault')
       }
 
       const editor = ctx.get('configEditor')
@@ -4846,4 +5171,4 @@ export function apply(ctx, rawConfig) {
 }
 
 /** Exported for tests and for the plugin detail document. */
-export const internals = { GRID_COLS, GRID_ROWS, defaultFrameDir, describeAge, readOption, resolveTarget }
+export const internals = { GRID_COLS, GRID_ROWS, defaultFrameDir, describeAge, readOption, resolveTarget, resolveMode, forcedOption }
