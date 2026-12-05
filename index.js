@@ -864,6 +864,33 @@ function ageMs(at) {
 }
 
 /**
+ * Make a tool result safe to serialize.
+ *
+ * OCR/ASR text occasionally contains lone UTF-16 surrogates (a half-decoded
+ * glyph), and the Host validates tool results as lossless JSON: one bad string
+ * makes the whole tool call fail with "value is not lossless JSON". NaN/Infinity
+ * have the same effect. Sanitize at the output boundary, never at the input.
+ *
+ * @param {unknown} value
+ * @returns {unknown}
+ */
+function jsonSafe(value) {
+  if (typeof value === 'string') {
+    return typeof value.toWellFormed === 'function' ? value.toWellFormed() : value
+  }
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (Array.isArray(value)) return value.map((item) => (item === undefined ? null : jsonSafe(item)))
+  if (value && typeof value === 'object') {
+    const out = {}
+    for (const [key, item] of Object.entries(value)) {
+      if (item !== undefined) out[key] = jsonSafe(item)
+    }
+    return out
+  }
+  return value
+}
+
+/**
  * Human-readable age, because a model reasons better about "12 秒前" than about
  * an epoch millisecond count.
  * @param {number|null} ms
@@ -5064,7 +5091,7 @@ export function apply(ctx, rawConfig) {
       const lastChangeAge = ageMs(watcher.lastChangeAt)
       const newestFrameAge = ageMs(watcher.lastFrameAt)
       const lastTickAge = ageMs(watcher.lastTickAt)
-      return {
+      return jsonSafe({
         running: watcher.running,
         mode: watcher.settings === null ? resolveTarget(config).mode : watcher.settings.mode,
         samples: watcher.samples,
@@ -5099,7 +5126,7 @@ export function apply(ctx, rawConfig) {
         ...(captureWarning() === '' ? {} : { warning: captureWarning() }),
         ...overlayState(),
         ...(watcher.error ? { error: watcher.error } : {}),
-      }
+      })
     },
   })
 
