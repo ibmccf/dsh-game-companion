@@ -50,6 +50,8 @@ Options:
   --cols <n>             contact sheet columns (default 6)
   --logs <dir>           plugin logs directory (decisions-*.jsonl / evidence-*.jsonl);
                          adds the puzzle dimension: hints, spoiler blocks, suppressions
+  --since <time>         only items at/after this time: HH:MM (same day) or ISO
+  --until <time>         only items before this time: HH:MM (same day) or ISO
   -h, --help             show this help
 `
 
@@ -187,20 +189,83 @@ function buildItems(events) {
   return items
 }
 
-/** Parse the wake header: 画面变化 / 屏幕文字 / 音频 / 语音. */
+/** Parse the wake header: 画面变化 / 屏幕文字 / 音频 / 语音 / 响声 / 最近台词. */
 function parseWake(prompt) {
   const bodyMatch = /\[肥鱼实况[^\]]*\]\s*([\s\S]*?)(?:（本条消息已附图|。分析|。请先调用|$)/.exec(prompt)
   const body = bodyMatch ? bodyMatch[1] : prompt
   const change = /画面变化\s*([\d.]+)\s*%/.exec(body)
   const screen = /屏幕文字：([^；\n]*)/.exec(body)
   const audio = /音频：([^；\n（]*)/.exec(body)
-  const speech = /语音：([^；\n]*)/.exec(body)
+  const sound = /响声：([^；\n]*)/.exec(body)
+  const directSpeech = /(?:^|；)语音：([^；\n]*)/.exec(body)
+  // Wakes list dialogue as 最近语音：[HH:MM:SS]line / …; banter uses 最近 30 秒的台词.
+  const recentSpeech = /最近语音：([\s\S]*?)(?:。你是坐在玩家旁边|。前后若出现矛盾|（本条消息已附图|$)/.exec(prompt)
+    || /最近 30 秒的台词（带时间码）：([\s\S]*?)(?:。你刚说过|$)/.exec(prompt)
+  const speech = directSpeech
+    ? directSpeech[1].trim()
+    : (recentSpeech ? recentSpeech[1].replace(/\s+/g, ' ').trim().slice(0, 240) : '')
   return {
     change: change ? Number(change[1]) : null,
     screen: screen ? screen[1].trim() : '',
-    audio: audio ? audio[1].trim() : '',
-    speech: speech ? speech[1].trim() : '',
+    audio: audio ? audio[1].trim() : (sound ? sound[1].trim() : ''),
+    speech,
   }
+}
+
+/** HH:MM or ISO → epoch ms. HH:MM borrows the day from `reference`. */
+function parseTimeBound(value, reference) {
+  const raw = String(value === undefined || value === null ? '' : value).trim()
+  if (raw === '') return null
+  if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(raw)) {
+    const [hours, minutes] = raw.split(':').map(Number)
+    const base = new Date(reference)
+    base.setHours(hours, minutes, 0, 0)
+    return base.getTime()
+  }
+  const parsed = Date.parse(raw)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+/** Keep only the items inside the requested clock window (for a single round). */
+function filterWindow(items, since, until) {
+  if (since === undefined && until === undefined) return items
+  const reference = items.length > 0 ? items[0].time : Date.now()
+  const from = parseTimeBound(since, reference)
+  const to = parseTimeBound(until, reference)
+  return items.filter((item) => (from === null || item.time >= from) && (to === null || item.time <= to))
+}
+
+/**
+ * What kind of moment is this, and what was it roughly about?
+ *
+ * Heuristic on purpose: the plugin cannot see the picture, so the gist is built
+ * from the screen text and speech it did record. This is the part a human reads
+ * before opening the images.
+ *
+ * @param {object} item built item with parseWake fields applied
+ * @returns {{type: string, gist: string}}
+ */
+function describeItem(item) {
+  const reply = String(item.reply || '')
+  const screen = String(item.screen || '')
+  const speech = String(item.speech || '')
+  const audio = String(item.audio || '')
+  let type = '待机'
+  if (item.kind === 'hello') type = '开场'
+  else if (/End\s*\d|结局|ending/i.test(screen + speech)) type = '结局'
+  else if (/字幕志愿者|ありがとう|谢谢观看|制作名单|credits|staff/i.test(screen + speech)) type = '片尾/名单'
+  else if (/咱们来玩|今天来玩|来玩一下|开场|hello everyone/i.test(speech)) type = '开场'
+  else if (/惊吓|尖叫|白闪|scream|knock|heartbeat|alarm/i.test(audio)) type = '惊吓/紧张'
+  else if (speech !== '') type = item.change !== null && item.change >= 30 ? '对话/转场' : '对话'
+  else if (screen !== '') type = '画面文字'
+  else if (item.change !== null && item.change >= 30) type = '转场'
+  // The overlay notice and 🧩 replies are the two puzzle-originated moments.
+  if (String(item.prompt || '').includes('[肥鱼实况·解谜]') || /^\s*🧩/u.test(reply)) type = '线索/解谜'
+  const source = speech !== '' ? speech : screen
+  const gist = source !== ''
+    ? source.replace(/\s+/g, ' ').slice(0, 180)
+    : '（没有读到文字或语音，只有画面变化）'
+  return { type, gist }
 }
 
 function copyImages(items, attachments) {
@@ -424,8 +489,9 @@ function renderHtml({ title, stats, items, limit, puzzle = null }) {
   <section class="card">
     <header><span class="seq">${String(index + 1).padStart(2, '0')}</span>
       <span class="time">${clock(item.time)}</span>
-      <span class="kind ${item.kind}">${kindLabel}</span>${flag}</header>
+      <span class="kind ${item.kind}">${kindLabel}${item.type ? ' · ' + escapeHtml(item.type) : ''}</span>${flag}</header>
     <p class="head">${escapeHtml(head)}</p>
+    <p class="gist">看了什么：${escapeHtml(item.gist || '（未记录文字/语音）')}</p>
     <p class="meta">音频：${escapeHtml(item.audio || '—')}${item.change != null ? ` ｜ 变化 ${item.change}%` : ''}</p>
     ${speech}
     ${item.frame ? `<figure><img src="${item.frame}" loading="lazy" alt="第 ${index + 1} 帧"><figcaption>${escapeHtml(item.frame)}</figcaption></figure>` : ''}
@@ -473,6 +539,7 @@ h1{font-size:22px;margin:0 0 4px}
 .flag.marked{border-color:#2f5d8a;color:#7fb6e8}
 .flag.note{border-color:#6b4a3a;color:#ddb49f}
 .head{margin:0 0 4px;color:#cfd5e2}
+.gist{margin:0 0 4px;color:#aeb8cc;font-size:12.5px}
 .meta{margin:0;color:#6f7789;font-size:12px}
 .speech{margin:6px 0 0;padding:6px 10px;border-left:2px solid #33405c;background:#12151c;color:#a9b6cf;font-size:12.5px;white-space:pre-wrap}
 figure{margin:8px 0}
@@ -522,13 +589,16 @@ function main() {
   const session = events.find((event) => event.type === 'session')
   const sessionId = session?.data?.id || session?.id || basename(sessionPath)
 
-  const items = buildItems(events)
+  let items = buildItems(events)
   if (items.length === 0) console.warn('debrief: warning: no game-companion wake found in this session')
 
   for (const item of items) {
     if (item.kind !== 'wake') continue
     Object.assign(item, parseWake(item.prompt))
   }
+  items = filterWindow(items, opts.since, opts.until)
+  for (const item of items) Object.assign(item, describeItem(item))
+  if (items.length === 0) fail('no item inside the requested --since/--until window')
 
   const imageCount = copyImages(items, attachments)
   const manifest = copyFrames(framesDir)
@@ -536,16 +606,26 @@ function main() {
   const sheet = renderContactSheet(join(OUT_DIR, 'frames'), manifest, python, cols)
 
   const stats = buildStats(items, manifest, limit)
+  // The puzzle dimension follows the same clock window as the timeline, otherwise
+  // an earlier test session's hints would be counted into this round.
+  const windowFrom = items.length > 0 ? items[0].time : 0
+  const windowTo = items.length > 0 ? items[items.length - 1].time : Date.now()
+  const inWindow = (row) => {
+    const stamp = Number(row && row.t)
+    return Number.isFinite(stamp) && stamp >= windowFrom && stamp <= windowTo
+  }
   const puzzleStats = logsDir === ''
     ? null
     : buildPuzzleStats({
-      decisions: readJsonlLogs(logsDir, /^decisions-.*\.jsonl$/),
-      evidence: readJsonlLogs(logsDir, /^evidence-.*\.jsonl$/),
+      decisions: readJsonlLogs(logsDir, /^decisions-.*\.jsonl$/).filter(inWindow),
+      evidence: readJsonlLogs(logsDir, /^evidence-.*\.jsonl$/).filter(inWindow),
     })
   const exported = items.map((item) => ({
     time: item.time,
     clock: clock(item.time),
     kind: item.kind,
+    type: item.type ?? '',
+    gist: item.gist ?? '',
     prompt: item.prompt,
     reply: item.reply,
     change: item.change ?? null,
