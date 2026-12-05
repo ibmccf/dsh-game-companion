@@ -129,7 +129,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 37
+export const BUILD = 38
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -1416,11 +1416,36 @@ export function apply(ctx, rawConfig) {
     if (noticeTimer === null) {
       noticeTimer = setTimeout(() => {
         noticeTimer = null
-        void flushNotices()
+        detach(flushNotices(), 'notices')
       }, NOTICE_BATCH_MS)
       if (typeof noticeTimer.unref === 'function') noticeTimer.unref()
     }
     return true
+  }
+
+  /**
+   * Run a background helper without letting a rejection escape.
+   *
+   * The Host treats an unhandled promise rejection as fatal: one thrown error
+   * inside a fire-and-forget helper exits the whole app (observed 2026-12-05,
+   * when a frame handler threw). Background work therefore always goes through
+   * here; failures land in watcher.error and the decision log, and the next
+   * frame / clue / beat simply tries again.
+   *
+   * @param {Promise<unknown>|unknown} task
+   * @param {string} label which background job this was, for the log
+   * @returns {Promise<unknown>}
+   */
+  function detach(task, label) {
+    return Promise.resolve(task).catch((error) => {
+      watcher.error = error instanceof Error ? error.message : String(error)
+      void appendDecision({
+        t: Date.now(),
+        kind: 'background-error',
+        label: String(label || ''),
+        error: String(watcher.error).slice(0, 160),
+      })
+    })
   }
 
   /** Send the winner of the current batch, log every loser. */
@@ -3197,7 +3222,7 @@ export function apply(ctx, rawConfig) {
   function noteDialogueLine(text) {
     if (isNoiseLine(text) || isChromeLine(text)) return
     watcher.linesSinceBanter += 1
-    if (watcher.linesSinceBanter >= 2) void maybeBanter()
+    if (watcher.linesSinceBanter >= 2) detach(maybeBanter(), 'banter')
   }
 
   /**
@@ -3256,7 +3281,7 @@ export function apply(ctx, rawConfig) {
       petTimer = null
       if (!watcher.running) return
       const next = petQueueFor().flush(Date.now())
-      if (next.send !== null) void deliverPetLine(next.send)
+      if (next.send !== null) detach(deliverPetLine(next.send), 'pet-line')
       schedulePetFlush(next.nextAt)
     }, delay)
     if (typeof petTimer.unref === 'function') petTimer.unref()
@@ -3732,7 +3757,7 @@ export function apply(ctx, rawConfig) {
     // this exact string back out of the bubble a second from now.
     watcher.recentBanter.push(value)
     while (watcher.recentBanter.length > 5) watcher.recentBanter.shift()
-    void petSay(value)
+    detach(petSay(value), 'pet-say')
     if (tagged.anim) void sendPetAnim(tagged.anim)
     void appendDecision({
       t: Date.now(),
@@ -3933,7 +3958,7 @@ export function apply(ctx, rawConfig) {
       }
     }
     if (audioService.polling === null) {
-      audioService.polling = setInterval(() => { void pollAudioEvents() }, 1000)
+      audioService.polling = setInterval(() => { detach(pollAudioEvents(), 'audio-poll') }, 1000)
       if (typeof audioService.polling.unref === 'function') audioService.polling.unref()
     }
     return { running: true, device: watcher.audioDevice }
@@ -4344,6 +4369,11 @@ export function apply(ctx, rawConfig) {
       rows: rows !== null && rows.length > 0 ? rows.length : GRID_ROWS,
       back: typeof frame.back === 'number' ? frame.back : null,
     })
+    // Declared before the flash branch: `noteScareNow(now, …)` used to sit above
+    // this line, which is a temporal-dead-zone ReferenceError on the first white
+    // flash. It escaped as an unhandled rejection and killed the Host (round 7,
+    // 2026-12-05 19:00 local). Keep the declaration first.
+    const now = Date.now()
     if (change.kind === 'flash') {
       // A white blink in a horror game is a jump scare far more often than it is
       // a rendering artefact: the companion goes quiet for a few seconds.
@@ -4353,7 +4383,6 @@ export function apply(ctx, rawConfig) {
       if (watcher.lastMotion !== null && watcher.lastMotion.change !== 'overlay') markFlash()
       return
     }
-    const now = Date.now()
     if (now - watcher.lastEventAt < watcher.settings.minGapMs) return
     watcher.lastEventAt = now
     if (change.kind === 'overlay') {
@@ -4379,7 +4408,7 @@ export function apply(ctx, rawConfig) {
       if (watcher.frames.length > frameHistory()) watcher.frames.splice(0, watcher.frames.length - frameHistory())
       // The timeline got the event either way; only a cut or a big move is worth
       // interrupting the player for.
-      if (shouldWake(change)) void maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts })
+      if (shouldWake(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts }), 'wake')
       await pruneFrames(framesDir(), keepFrames())
     } catch (error) {
       watcher.error = error instanceof Error ? error.message : String(error)
@@ -4393,7 +4422,18 @@ export function apply(ctx, rawConfig) {
     const agent = await getAgent()
     const started = await agent.start(agentOptions(settings, settings.fps, 12))
     if (agentState.offFrame !== null) agentState.offFrame()
-    agentState.offFrame = agent.onFrame((frame) => { void onAgentFrame(frame) })
+    agentState.offFrame = agent.onFrame((frame) => {
+      // A throw inside the frame handler must never reach the Host: an unhandled
+      // rejection is fatal there, so one bad frame would take the whole app down.
+      void onAgentFrame(frame).catch((error) => {
+        watcher.error = error instanceof Error ? error.message : String(error)
+        void appendDecision({
+          t: Date.now(),
+          kind: 'frame-error',
+          error: String(watcher.error).slice(0, 160),
+        })
+      })
+    })
     agentState.dimension = { width: started.w, height: started.h }
     watcher.runningAgent = true
     watcher.engine = 'native'
@@ -7094,7 +7134,7 @@ export function apply(ctx, rawConfig) {
       kickOcr(watcher.lastFrameAt)
       // The timeline got the event either way; only a cut or a big move is worth
       // interrupting the player for.
-      if (shouldWake(change)) void maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts })
+      if (shouldWake(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts }), 'wake')
       await pruneFrames(framesDir(), keepFrames())
     } catch (error) {
       if (generation !== watcher.generation) return

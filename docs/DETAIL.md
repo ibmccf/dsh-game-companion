@@ -718,3 +718,16 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
     与 `gist`（从当轮记录的屏幕文字/语音提炼的一句「看了什么」）；`index.html` 卡片多一行，`data.json` 多两个字段。
   - 解谜维度（提示推进/剧透拦截/抑制原因）也按同一时间窗过滤，避免把测试数据算进这一局。
   - `parseWake` 补上「最近语音 / 最近 30 秒的台词」与「响声」的解析，之前只认「语音：」字段，导致大量唤醒的语音为空。
+
+- **build 38**（采样帧回调打死 Host 的修复，v0.11.2）：
+  - **根因**：`onAgentFrame` 的 `flash` 分支里 `noteScareNow(now, 'flash')` 出现在 `const now = Date.now()`
+    之前，属于暂时性死区（TDZ）。第一次判出白闪就抛 `ReferenceError: Cannot access 'now' before initialization`，
+    而这个异常从 `void onAgentFrame(...)` 逃逸成未处理的 Promise rejection，Host 视为致命错误直接退出
+    （2026-12-05 19:00 本地实测：`fatal load failure`，整个桌面端退出）。该行从 build 31 起就存在，
+    只是白闪很少被判出来，之前一直没触发。
+  - **修复**：`const now` 提到 flash 分支之前；帧回调改为 `onAgentFrame(frame).catch(...)`，
+    失败只记 `watcher.error` 与 `frame-error` 日志，采样继续。
+  - **兜底**：新增 `detach(task, label)`，把全部后台 fire-and-forget 调用（唤醒、吐槽、通知批处理、
+    宠物说话、宠物队列、音频轮询）都挂上 catch，异常落 `background-error` 日志；**任何后台异常都不再能打死 Host**。
+  - **回归测试** `tests/frame-safety.test.mjs`：断言 flash 分支的声明顺序、帧回调带 catch、
+    风险调用不再出现裸 `void`；合计 287 条用例全绿。
