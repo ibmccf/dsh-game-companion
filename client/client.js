@@ -1271,7 +1271,7 @@ window.__ModuleLoader__.load({
 
         draft.values.memoryEnabled !== false
           ? [
-            h(Row, { label: '自动记人物', hint: '第一次在名字旁看到某个名字时自动记一条人物（需二次出现才确认；尖括号说话人可直接确认）。默认关：OCR 常把素材名单、界面文字读成人名。' },
+            h(Row, { label: '自动记人物', hint: '只认「ASR 热词」里声明的名字：出现两次才记一条。默认关。不说话人标记格式——每个游戏都不一样，写死在代码里只会认错。' },
               h(Toggle, {
                 label: '看到新名字就记一条',
                 checked: draft.values.memoryAutoCharacter === true,

@@ -83,7 +83,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 28
+export const BUILD = 29
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -208,9 +208,9 @@ export const Config = z === undefined
     wakeSpeechLines: z.number().default(4).volatile(),
     wakeMaxChars: z.number().default(45).volatile(),
     /**
-     * Record a character the first time a name is seen (bracket speaker or
-     * hotword). Off by default: OCR also reads the UPS listing, the credits and
-     * the overlay text, and every one of those became an empty "character".
+     * Record a character when a declared ASR hotword is seen twice. Off by
+     * default: OCR also reads the credits and the overlay text, and every one of
+     * those became an empty "character" in an earlier build.
      */
     memoryAutoCharacter: z.boolean().default(false).volatile(),
     autoNotify: z.boolean().default(false).volatile(),
@@ -512,7 +512,7 @@ const CONFIG_PARAMETERS = {
     wakeSpeechSec: { type: 'number', description: 'How many seconds of recent speech ride in front of a wake (5–120).' },
     wakeSpeechLines: { type: 'number', description: 'How many recent speech lines ride in front of a wake (1–10).' },
     wakeMaxChars: { type: 'number', description: 'Hard cap for one wake line, in characters (20–120). Default 45.' },
-    memoryAutoCharacter: { type: 'boolean', description: 'Record a character automatically the first time its name is seen (bracket speaker or ASR hotword).' },
+    memoryAutoCharacter: { type: 'boolean', description: 'Record a character automatically when a declared ASR hotword is seen twice. Speaker markup differs per game, so only the hotword list is trusted.' },
   },
   required: ['action'],
 }
@@ -1799,15 +1799,22 @@ export function apply(ctx, rawConfig) {
    * Record a character the moment its name is first seen.
    *
    * A visual novel introduces people far faster than a model remembers to call
-   * game_memory, so the cast entry is made for it: a bracketed speaker on screen
-   * (「〈唐天香〉」) or one of the configured ASR hotwords (「松崎小百合」) is enough.
+   * game_memory, so a declared name is recorded for it. The only source this
+   * plugin trusts is the player's own `asrHotwords` list: it names the cast in
+   * advance, and it is the one place where a token is known to be a person.
+   *
+   * Speaker markup on screen is deliberately NOT a source. `〈唐天香〉` was one
+   * game's convention, another writes `【名字】`, a third puts the name in a
+   * separate box; encoding one of those as a general rule just misreads the
+   * others. Anything format-specific belongs in the hotword list, not in code.
+   *
    * The role stays a placeholder until the model fills it in — an entry with a
    * name is already worth more than an empty cast.
    *
    * Called on both OCR and speech lines; failures are swallowed on purpose.
    */
   const autoCharacterSeen = new Set()
-  /** How often a name was seen; a hotword alone is not enough to be a character. */
+  /** How often a name was seen; one sighting is not enough to be a character. */
   const autoCharacterHits = new Map()
   let autoCharacterChain = Promise.resolve()
   // Memory is read-modify-write; two names seen in the same second would lose
@@ -1819,34 +1826,26 @@ export function apply(ctx, rawConfig) {
   /**
    * Is this string plausibly a person, rather than a line the OCR read wrong?
    *
-   * The credits block ("素材提供", "効果音ラボ", "DOVA-SYNDROME"), the UPS listing
-   * and the overlay counters all look like short names to a naive extractor. A
-   * bracketed speaker on screen is the strong signal; a hotword match has to be
-   * seen twice before it is believed.
+   * The credits block ("素材提供", "効果音ラボ", "DOVA-SYNDROME") and the overlay
+   * counters all look like short names to a naive extractor, so even a declared
+   * name needs one guard and a second sighting before it becomes a character.
    */
-  function autoCharacterCandidate(name, strong) {
+  function autoCharacterCandidate(name) {
     if (name.length < 2 || name.length > 12) return false
     if (/^(素材|制作|提供|致谢|协力|测试|音楽|音人|效果音|効果音)/.test(name)) return false
     if (isHostUi(name) || isFormatNoise(name)) return false
     const hits = (autoCharacterHits.get(name) || 0) + 1
     autoCharacterHits.set(name, hits)
-    if (strong) return true
     return hits >= 2
   }
   async function autoCharacterPass(text) {
     if (memoryEnabled() === false || autoCharacter() === false) return
-    const bracketed = new Set()
-    for (const match of String(text || '').matchAll(/[<〈《]([^>〉》\s]{2,12})[>〉》]/g)) bracketed.add(match[1])
-    const names = []
-    for (const name of bracketed) names.push({ name, strong: true })
-    for (const name of hotwordList()) {
-      if (bracketed.has(name)) continue
-      if (String(text || '').includes(name)) names.push({ name, strong: false })
-    }
-    for (const candidate of names) {
-      const name = String(candidate.name).trim()
+    const line = String(text || '')
+    const names = hotwordList().filter((name) => line.includes(name))
+    for (const raw of names) {
+      const name = String(raw).trim()
       if (name === '' || autoCharacterSeen.has(name)) continue
-      if (!autoCharacterCandidate(name, candidate.strong)) continue
+      if (!autoCharacterCandidate(name)) continue
       autoCharacterSeen.add(name)
       try {
         const state = await loadMemory()

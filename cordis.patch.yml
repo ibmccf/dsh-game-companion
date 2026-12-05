@@ -65,8 +65,10 @@
         wakeSpeechSec: 15
         wakeSpeechLines: 4
         wakeMaxChars: 45
-        # Record a character the first time its name is seen (bracket/hotword).
-        memoryAutoCharacter: true
+        # Record a character when a declared ASR hotword is seen twice. Off by
+        # default: speaker markup differs per game, so only the hotword list is
+        # treated as a cast source.
+        memoryAutoCharacter: false
         autoNotify: false
         wakeWithImage: true
         petBackend: off

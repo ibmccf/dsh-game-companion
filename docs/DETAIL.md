@@ -220,7 +220,7 @@
     wakeSpeechSec: 15          # 唤醒里带多少秒的语音
     wakeSpeechLines: 4         # 唤醒里带最近几句语音
     wakeMaxChars: 45           # 一条播报的硬上限（字数）
-    memoryAutoCharacter: false # 名字首次出现自动建人物档（默认关；尖括号说话人直接确认，热词需出现两次）
+    memoryAutoCharacter: false # 名字首次出现自动建人物档（默认关；只认 asrHotwords 里声明的名字，出现两次才记）
     autoNotify: false
     wakeWithImage: true        # 唤醒消息里直接附带当前帧
     petBackend: off            # off | dsh-pet | webhook
@@ -537,8 +537,9 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
     （带失效保护：窗口尺寸一变就自动停用并在 `game_watch status` 提示）；
     `maskWindows` 可涂黑桌面宠物窗口（默认关，避免整窗遮罩吃掉画面）。
   - **窗口句柄锁定**（`lockWindow`），排除标题含 deepseek/dsh 的窗口，修 msedge 多窗口漂移。
-  - **记忆自动化**：`memoryAutoCharacter`（默认关）——尖括号说话人直接建人物档，热词需出现两次；
-    素材/制作/界面词一律不建档。
+  - **记忆自动化**：`memoryAutoCharacter`（默认关）——只认 `asrHotwords` 里声明的名字，出现两次才建档；
+    素材/制作/界面词一律不建档。**不解析说话人标记**：`〈名字〉` 只是某一款游戏的写法，
+    `【名字】`、独立名字框、对话框内嵌各家不同，写死在代码里会认错别的游戏。
   - **ASR 热词**（`asrHotwords`）与**语音事件落盘**（`logs/speech-*.jsonl`）；`tools/debrief.mjs`
     一条命令出一整套复盘（时间线 HTML / data.json / images / 采样帧 / 联系表）。
 - **build 25**（视频采样报告的 A/B 两项）：
@@ -580,6 +581,10 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
   - **复盘可追溯**：决策日志新增 `beatId`（输入与回答成对）、`reply.text`（≤80 字）、
     盯屏开启时的 `config` 配置快照，以及配置变更的 `config-change` before/after（设置页保存也会记）。
     复盘脚本不再需要手工抄回复。
-  - **人物自动建档默认关**，开启后需通过「尖括号说话人」或「热词出现两次」的门槛，素材/制作/界面词不建档。
+  - **人物自动建档默认关**，开启后需通过「说话人名字」或「热词出现两次」的门槛，素材/制作/界面词不建档。
   - **采集自检**：`game_watch status` 在 `captureMode=screen` 或未设 `captureRect` 时直接提示
     「会拍到自己 / 桌宠气泡会被拍进去」。
+- **build 29**（说话人判定修正）：
+  - build 28 把「`〈名字〉` 形式的说话人」当成自动建档的强信号，但这只是**某一款游戏**的写法。
+    插件不应内置任何一种说话人标记：现在自动建档**只认 `asrHotwords` 里声明的名字**（出现两次才记），
+    解析代码里不再有 `〈〉` 正则。别的游戏用什么格式，由玩家写进热词表决定。
