@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { CaptureAgent } from '../lib/agent-client.js'
+import { WgcAgent } from '../lib/wgc-agent.js'
 import { apply } from '../index.js'
 
 function reply(handler, method, body) {
@@ -115,10 +118,33 @@ test('an illegal backend is rejected with a readable error and no write', async 
   }
 })
 
-test('a WGC-configured watch without the helper fails loudly instead of running BitBlt', async (t) => {
+test('a WGC-configured watch without components fails loudly instead of running BitBlt', async (t) => {
   // The page cannot pick WGC while the probe says unavailable, but game_config
   // can still persist it. Switching 盯屏 on must then say why nothing can be
   // sampled, not quietly sample through the other backend under a WGC label.
+  //
+  // The probe is made unavailable with env overrides (a temp path that does not
+  // exist), so the bundled components can never be picked up by accident and
+  // the test never spawns PowerShell.
+  const missingRoot = join(tmpdir(), 'dsh-wgc-missing-' + process.pid + '-' + Date.now())
+  const envKeys = ['DSH_GAME_COMPANION_WGC_SCRIPT', 'DSH_GAME_COMPANION_WGC_DLL', 'DSH_GAME_COMPANION_WGC_RUNTIME_DIR']
+  const previous = envKeys.map((key) => [key, process.env[key]])
+  process.env.DSH_GAME_COMPANION_WGC_SCRIPT = join(missingRoot, 'wgc-capture.ps1')
+  process.env.DSH_GAME_COMPANION_WGC_DLL = join(missingRoot, 'WgcPs.dll')
+  process.env.DSH_GAME_COMPANION_WGC_RUNTIME_DIR = join(missingRoot, 'stage')
+  t.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+  let bitbltStarts = 0
+  t.mock.method(CaptureAgent.prototype, 'ensure', async function () { return this })
+  t.mock.method(CaptureAgent.prototype, 'start', async function () { bitbltStarts += 1; return {} })
+  t.mock.method(CaptureAgent.prototype, 'stop', async () => ({}))
+  t.mock.method(CaptureAgent.prototype, 'dispose', async () => {})
+  // A regression in the gate must fail the test, not launch a real capture host.
+  t.mock.method(WgcAgent.prototype, 'start', async () => { throw new Error('WGC start must not run without components') })
   const host = harness(t, { captureMode: 'window', windowCaptureBackend: 'wgc', processName: 'msedge' })
   try {
     const toggle = host.routes.get('/dsh-game-companion/watch-toggle')
@@ -131,7 +157,9 @@ test('a WGC-configured watch without the helper fails loudly instead of running 
     assert.equal(on.value.capture.reason, 'wgc_unavailable')
     assert.equal(on.value.capture.backend, 'wgc')
     assert.match(on.value.error, /指定窗口（WGC）不可用：/u)
+    assert.match(on.value.error, /缺少窗口采集脚本/u)
     assert.doesNotMatch(on.value.error, /native_unavailable/u)
+    assert.equal(bitbltStarts, 0, 'a blocked WGC watch must not fall back to the BitBlt agent')
     const off = await reply(toggle, 'POST', { enabled: false })
     assert.equal(off.value.running, false)
     assert.equal(off.value.capture.status, 'idle')
