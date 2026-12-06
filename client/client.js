@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min']
+    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min']
 
     const WAKE_PROMPT_PRESETS = {
       buddy: {
@@ -339,27 +339,22 @@ window.__ModuleLoader__.load({
       }
 
       const on = state.running === true
-      const paused = on && state.capture && state.capture.status !== 'ok'
-      const pauseReason = state.capture?.reason || ''
-      const reasonHints = {
-        own_window: '点完开关后切回视频窗口即可；若一直停在 DSH 自己，请把 DSH 移开或最小化。',
-        target_offscreen: '窗口有一部分在屏幕外；把它拖回同一显示器内，验证后会自动恢复。',
-        target_not_foreground: '请切回选中的窗口，验证后会自动恢复。',
-        target_covered: '有窗口盖住了目标；移开覆盖窗口后会自动恢复。',
-      }
-      const resumeHint = state.capture?.status === 'error' ? '采集不可用，请检查采集配置后重开盯屏。'
-        : reasonHints[pauseReason] || '请切回选中的窗口并移开覆盖，验证后将自动恢复。'
+      // The watch has two states only. A target that cannot be read is a retry,
+      // not a pause: nothing here waits for the player to resume it.
+      const captureFailed = on && state.capture?.status === 'error'
       const targetLabel = state.capture?.title || state.capture?.proc || ''
+      const statusNote = state.error
+        ? '盯屏状态读取失败：' + state.error
+        : on
+          ? '盯屏已开启' + (targetLabel ? ' · ' + targetLabel : '') + (captureFailed ? ' · 采集失败，正在重试' : '') + ' · 点击关闭'
+          : '盯屏已关闭 · 点击开启陪玩'
       return h('button', {
         type: 'button',
         role: 'switch',
         'aria-checked': on,
-        'aria-label': paused ? '关闭盯屏（采集已暂停）' : on ? '关闭盯屏' : '开启盯屏',
+        'aria-label': on ? '关闭盯屏' : '开启盯屏',
         disabled: busy,
-        title: state.error
-          ? '盯屏状态读取失败：' + state.error
-          : paused ? '采集已暂停。' + resumeHint + (targetLabel ? ' 目标：' + targetLabel : '')
-            : (on ? '盯屏已开启' + (targetLabel ? ' · ' + targetLabel : '') + ' · 点击关闭' : '盯屏已关闭 · 点击开启陪玩'),
+        title: statusNote,
         onClick: toggle,
         style: {
           width: '100%',
@@ -379,19 +374,19 @@ window.__ModuleLoader__.load({
         },
       },
         h('span', {
-          style: { width: '8px', height: '8px', borderRadius: '50%', flex: 'none', background: on && !paused ? '#30a46c' : 'var(--dsw-alias-text-3, #9aa0a6)' },
+          style: { width: '8px', height: '8px', borderRadius: '50%', flex: 'none', background: on ? '#30a46c' : 'var(--dsw-alias-text-3, #9aa0a6)' },
         }),
         h('span', { style: { flex: 1 } }, '盯屏'),
         h('span', {
           style: {
             fontSize: '11px',
             fontWeight: 600,
-            color: on && !paused ? '#2f9e68' : text.secondary,
+            color: on ? '#2f9e68' : text.secondary,
             padding: '1px 6px',
             borderRadius: '999px',
-            background: on && !paused ? 'rgba(48,164,108,0.12)' : 'transparent',
+            background: on ? 'rgba(48,164,108,0.12)' : 'transparent',
           },
-        }, paused ? '暂停' : on ? '开' : '关'),
+        }, on ? '开' : '关'),
       )
     }
 
@@ -1961,6 +1956,14 @@ window.__ModuleLoader__.load({
                 onChange: (on) => update('petSpeak', on),
               })),
 
+            h(Row, { label: '复用专用盯屏对话', hint: '开启时，主动提醒始终发到同一个陪看对话，找不到时在首次发送前创建。关闭时优先使用已绑定对话。' },
+              h(Toggle, {
+                label: '复用专用盯屏对话',
+                checked: draft.values.dedicatedWatchDialogue === true,
+                disabled,
+                onChange: (on) => update('dedicatedWatchDialogue', on),
+              })),
+
             h(Row, { label: '全局影子运行', hint: '开启后，唤醒与吐槽都会照常组装并写入 wake-shadow / banter-shadow 决策日志，但不发送给模型、不播报；用于第一批调参后的无副作用对照。' },
               h(Toggle, {
                 label: '只记录，不发送',
@@ -2351,7 +2354,7 @@ window.__ModuleLoader__.load({
         if (key === 'petWithFrame') value = value === true
         if (key === 'petEndpoint') value = String(value ?? '').trim()
         if (key === 'banterMode') value = ['lines', 'facts'].includes(value) ? value : 'off'
-        if (key === 'banterShadow' || key === 'shadowMode' || key === 'trustAudioSource') value = value === true
+        if (key === 'banterShadow' || key === 'shadowMode' || key === 'dedicatedWatchDialogue' || key === 'trustAudioSource') value = value === true
         if (key === 'hudRect') value = String(value ?? '').trim()
         if (key === 'banterEverySec') value = clamp(Number(value), 30, 600, 90)
         if (key === 'banterWindowSec') value = clamp(Number(value), 10, 120, 30)

@@ -64,18 +64,9 @@ public static class Grabber
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr p, uint flags, StringBuilder name, ref int size);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
-    [DllImport("user32.dll")] static extern IntPtr GetTopWindow(IntPtr h);
-    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowLong(IntPtr h, int index);
-    [DllImport("user32.dll")] static extern int GetWindowRgn(IntPtr h, IntPtr region);
-    [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
-    [DllImport("user32.dll")] static extern IntPtr MonitorFromRect(ref RECT r, uint flags);
-    [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
-    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT value, int size);
-    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int value, int size);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] static extern int FillRect(IntPtr dc, ref RECT rc, IntPtr brush);
@@ -88,8 +79,6 @@ public static class Grabber
     public struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)]
     struct POINT { public int X, Y; }
-    [StructLayout(LayoutKind.Sequential)]
-    struct MONITORINFO { public int Size; public RECT Monitor, Work; public uint Flags; }
 
     // Snapshot returned to PowerShell (and checked again around each pixel copy).
     public sealed class WindowSample {
@@ -97,9 +86,11 @@ public static class Grabber
         public uint Pid, Thread;
         public string Title = "", Proc = "", Reason = "";
         public int X, Y, W, H;
+        // Identity is the window handle, not its caption: a player or a video site
+        // can change the title mid-watch and capture must keep going.
         public bool SameTargetAndBounds(WindowSample b) {
             return b != null && Hwnd == b.Hwnd && Pid == b.Pid && Thread == b.Thread
-                && Title == b.Title && Proc == b.Proc && X == b.X && Y == b.Y && W == b.W && H == b.H;
+                && X == b.X && Y == b.Y && W == b.W && H == b.H;
         }
     }
 
@@ -484,14 +475,6 @@ public static class Grabber
         return ProcessNameOfPid(pid);
     }
 
-    static bool Intersects(RECT a, RECT b) {
-        return a.Left < b.Right && a.Right > b.Left && a.Top < b.Bottom && a.Bottom > b.Top;
-    }
-
-    static bool Contains(RECT a, RECT b) {
-        return a.Left <= b.Left && a.Right >= b.Right && a.Top <= b.Top && a.Bottom >= b.Bottom;
-    }
-
     static RECT Intersect(RECT a, RECT b) {
         RECT r = new RECT();
         r.Left = Math.Max(a.Left, b.Left);
@@ -507,99 +490,65 @@ public static class Grabber
         return w <= 0 || h <= 0 ? 0 : w * h;
     }
 
-    static string CheckOcclusion(IntPtr target, RECT region) {
-        IntPtr h = GetTopWindow(IntPtr.Zero);
-        // Inspect every higher-z top-level window, not just foreground ownership.
-        // No same-process, WS_EX_TRANSPARENT, or own-overlay exemption: translucent
-        // or mouse-transparent windows can still paint unrelated content.
-        for (int i = 0; h != IntPtr.Zero && i < 512; i++, h = GetWindow(h, 2)) {
-            if (h == target) return "";
-            if (!IsWindowVisible(h) || IsIconic(h)) continue;
-            RECT bounds;
-            if (DwmGetWindowAttribute(h, 9, out bounds, Marshal.SizeOf(typeof(RECT))) != 0
-                && !GetWindowRect(h, out bounds)) return "visibility_unknown";
-            if (!Intersects(bounds, region)) continue;
-            int cloaked;
-            if (DwmGetWindowAttribute(h, 14, out cloaked, sizeof(int)) == 0 && cloaked != 0) continue;
-            return "target_covered";
-        }
-        return "visibility_unknown";
-    }
-
+    // Bind the chosen window and return its client rectangle in screen pixels.
+    // This deliberately has no pause policy: focus, occlusion, a changed caption,
+    // a layered/shaped frame and a partly off-screen window all still get captured.
+    // The player asked for one switch (on/off) and no automatic suspension; a
+    // Reason is set only when there is genuinely nothing to copy (the window is
+    // gone, or its rectangle lies entirely outside every display).
     public static WindowSample ValidateWindow(string titleRegex, string processName, long lockedHwnd, uint lockedPid, uint lockedThread) {
         WindowSample s = new WindowSample();
-        IntPtr foreground = GetForegroundWindow();
-        s.Foreground = foreground.ToInt64();
+        s.Foreground = GetForegroundWindow().ToInt64();
         s.Hwnd = lockedHwnd;
-        if (string.IsNullOrWhiteSpace(titleRegex) && string.IsNullOrWhiteSpace(processName)) {
+        if (lockedHwnd == 0 && string.IsNullOrWhiteSpace(titleRegex) && string.IsNullOrWhiteSpace(processName)) {
             s.Reason = "selector_required"; return s;
         }
-        IntPtr target = lockedHwnd == 0 ? foreground : new IntPtr(lockedHwnd);
+        IntPtr target;
+        if (lockedHwnd != 0) {
+            target = new IntPtr(lockedHwnd);
+        } else {
+            target = GetForegroundWindow();
+        }
         if (target == IntPtr.Zero || !IsWindow(target)) {
-            s.Reason = lockedHwnd == 0 ? "foreground_unavailable" : "target_gone"; return s;
+            s.Reason = lockedHwnd == 0 ? "target_not_found" : "target_gone"; return s;
         }
         s.Thread = GetWindowThreadProcessId(target, out s.Pid);
         s.Title = WindowText(target);
         s.Proc = ProcessNameOfPid(s.Pid);
-        if (lockedHwnd != 0 && (s.Pid != lockedPid || s.Thread != lockedThread)) {
-            s.Pid = 0; s.Title = ""; s.Proc = "";
-            s.Reason = "target_replaced"; return s;
-        }
-        if ((!string.IsNullOrWhiteSpace(titleRegex) && !Regex.IsMatch(s.Title, titleRegex, RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(100)))
+        if (lockedHwnd != 0) {
+            // Once locked, only the handle's identity matters. A video title change
+            // or a page navigating must never stop the watch.
+            if (s.Pid != lockedPid || s.Thread != lockedThread) {
+                s.Pid = 0; s.Title = ""; s.Proc = "";
+                s.Reason = "target_replaced"; return s;
+            }
+        } else if ((!string.IsNullOrWhiteSpace(titleRegex) && !Regex.IsMatch(s.Title, titleRegex, RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(100)))
             || (!string.IsNullOrWhiteSpace(processName) && !MatchesProcess(s.Proc, processName.Trim()))) {
-            if (lockedHwnd == 0) { s.Pid = 0; s.Title = ""; s.Proc = ""; }
+            s.Pid = 0; s.Title = ""; s.Proc = "";
             s.Reason = "target_mismatch"; return s;
         }
         s.Hwnd = target.ToInt64();
         if (s.Thread == 0 || s.Pid == 0 || s.Proc.Length == 0) { s.Reason = "identity_unknown"; return s; }
-        if (IsIconic(target)) { s.Reason = "target_minimized"; return s; }
-        if (!IsWindowVisible(target)) { s.Reason = "target_hidden"; return s; }
-        if (!perMonitorDpi) { s.Reason = "dpi_unknown"; return s; }
-        int cloak;
-        RECT visible, client;
+        RECT client;
         POINT origin = new POINT(), end = new POINT();
-        if (DwmGetWindowAttribute(target, 14, out cloak, sizeof(int)) != 0
-            || DwmGetWindowAttribute(target, 9, out visible, Marshal.SizeOf(typeof(RECT))) != 0
-            || !GetClientRect(target, out client)) { s.Reason = "visibility_unknown"; return s; }
-        if (cloak != 0) { s.Reason = "target_hidden"; return s; }
-        // Layered, no-redirection and custom-shaped windows can expose underlying pixels.
-        if ((GetWindowLong(target, -20) & (0x80000 | 0x200000)) != 0) { s.Reason = "target_transparent"; return s; }
-        IntPtr shape = CreateRectRgn(0, 0, 0, 0);
-        if (shape == IntPtr.Zero) throw new InvalidOperationException("window region allocation failed");
-        try {
-            if (GetWindowRgn(target, shape) != 0) { s.Reason = "target_shaped"; return s; }
-        } finally { DeleteObject(shape); }
+        if (!GetClientRect(target, out client)) { s.Reason = "visibility_unknown"; return s; }
         end.X = client.Right; end.Y = client.Bottom;
         if (!ClientToScreen(target, ref origin) || !ClientToScreen(target, ref end)) {
             s.Reason = "visibility_unknown"; return s;
         }
-        // A small inset avoids composed/rounded outer edges on borderless Windows 11 windows.
         RECT region = new RECT();
-        region.Left = Math.Max(visible.Left + 8, origin.X);
-        region.Top = Math.Max(visible.Top + 8, origin.Y);
-        region.Right = Math.Min(visible.Right - 8, end.X);
-        region.Bottom = Math.Min(visible.Bottom - 8, end.Y);
-        s.X = region.Left; s.Y = region.Top; s.W = region.Right - region.Left; s.H = region.Bottom - region.Top;
-        if (s.W < 64 || s.H < 64) { s.Reason = "target_too_small"; return s; }
-        IntPtr monitor = MonitorFromRect(ref region, 0);
-        MONITORINFO info = new MONITORINFO();
-        info.Size = Marshal.SizeOf(typeof(MONITORINFO));
-        if (monitor == IntPtr.Zero || !GetMonitorInfo(monitor, ref info)) {
-            s.Reason = "target_offscreen"; return s;
-        }
-        // A maximized borderless window can exceed the monitor by a few pixels
-        // through DPI rounding, and a window can straddle two monitors. Capture
-        // the on-screen part instead of refusing the whole frame: the downstream
-        // dialogue band still sees the visible client area. Only a window that is
-        // mostly off-screen is rejected.
-        long whole = Area(region);
-        RECT onScreen = Intersect(region, info.Monitor);
-        long visibleArea = Area(onScreen);
-        if (visibleArea < 64 * 64 || visibleArea * 10 < whole * 9) {
-            s.Reason = "target_offscreen"; return s;
-        }
-        region = onScreen;
-        s.X = region.Left; s.Y = region.Top; s.W = region.Right - region.Left; s.H = region.Bottom - region.Top;
+        region.Left = origin.X; region.Top = origin.Y;
+        region.Right = end.X; region.Bottom = end.Y;
+        if (Area(region) <= 0) { s.Reason = "target_too_small"; return s; }
+        int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77);
+        int vw = GetSystemMetrics(78), vh = GetSystemMetrics(79);
+        if (vw <= 0 || vh <= 0) { s.Reason = "visibility_unknown"; return s; }
+        RECT screen = new RECT();
+        screen.Left = vx; screen.Top = vy; screen.Right = vx + vw; screen.Bottom = vy + vh;
+        RECT onScreen = Intersect(region, screen);
+        if (Area(onScreen) <= 0) { s.Reason = "target_offscreen"; return s; }
+        s.X = onScreen.Left; s.Y = onScreen.Top;
+        s.W = onScreen.Right - onScreen.Left; s.H = onScreen.Bottom - onScreen.Top;
         return s;
     }
 

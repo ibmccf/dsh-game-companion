@@ -21,7 +21,7 @@ test('one-shot incorporates the real native validator and brackets screen copy',
   assert.ok(validates[validates.length - 1] < oneShotCaptureScript.indexOf('$final.Save('))
 })
 
-test('blocked capture transitions are not frames or fatal errors', () => {
+test('failed capture transitions are not frames or fatal errors', () => {
   const agent = new CaptureAgent()
   const frames = [], states = [], errors = []
   agent.onFrame((value) => frames.push(value))

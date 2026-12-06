@@ -15,7 +15,7 @@ function reply(handler, method, body) {
   })
 }
 
-test('Host integration pauses without desktop fallback and rebinds only after native verification', async (t) => {
+test('Host integration reports a failed target as error and rebinds only after native verification', async (t) => {
   let native
   const start = Date.now()
   const sample = { captureStatus: 'ok', sourceMode: 'window', title: 'Sample - Microsoft Edge', proc: 'msedge', hwnd: 41,
@@ -44,7 +44,7 @@ test('Host integration pauses without desktop fallback and rebinds only after na
   try {
     const on = await reply(toggle, 'POST', { enabled: true })
     assert.equal(on.status, 200)
-    assert.equal(on.value.capture.status, 'blocked')
+    assert.equal(on.value.capture.status, 'error')
     assert.equal(on.value.memoryIdentity.space, '')
     assert.equal((await tools.get('game_memory').execute({ action: 'remember', summary: 'wrong' })).ok, false)
     native.handleMessage(JSON.stringify({ ev: 'frame', ...sample, i: 1, diff: 0 }))

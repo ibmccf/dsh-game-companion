@@ -150,11 +150,13 @@ import {
   resolveFrameDir,
 } from './lib/capture.js'
 
+import { createWatchDialogueRouter } from './lib/watch-dialogue.js'
+
 export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 45
+export const BUILD = 46
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -310,6 +312,7 @@ export const Config = z === undefined
     banterMode: z.string().default('off').volatile(),
     hudRect: z.string().default('').volatile(),
     banterShadow: z.boolean().default(false).volatile(),
+    dedicatedWatchDialogue: z.boolean().default(false).volatile(),
     /** Record would-send wakes/banter without delivering them (offline review). */
     shadowMode: z.boolean().default(false).volatile(),
     trustAudioSource: z.boolean().default(false).volatile(),
@@ -635,6 +638,7 @@ const CONFIG_PARAMETERS = {
     banterMode: { type: 'string', enum: ['off', 'lines', 'facts'], description: 'Off, dialogue lines, or confirmed HUD facts (replaces generic background reactions; use hudRect).' },
     hudRect: { type: 'string', description: 'x,y,w,h of the facts HUD, relative to the window client area.' },
     banterShadow: { type: 'boolean', description: 'Log facts and would-send decisions without sending.' },
+    dedicatedWatchDialogue: { type: 'boolean', description: 'Route automatic watch notices to a reusable dedicated conversation.' },
     shadowMode: { type: 'boolean', description: 'Shadow run: compose wakes and banter, log what would have been said, but never send it. Use for a first pass after tuning.' },
     shadowMode: { type: 'boolean', description: 'Shadow run: compose wakes and banter, log what would have been said, but never send it. Use for a first pass after tuning.' },
     trustAudioSource: { type: 'boolean', description: 'Use configured audio as story material only if you have verified it belongs to the capture target.' },
@@ -1317,9 +1321,9 @@ export function apply(ctx, rawConfig) {
     if (!changed) return
     clearCaptureInputs()
     if (state.status !== 'ok') {
-      // The window is covered, minimized or otherwise unverifiable: treat it as
-      // external UI so automatic lines stay quiet until capture is verified again.
-      setScene('external-ui', Date.now() + 5_000, state.reason || 'capture-blocked')
+      // No usable source right now: drop this frame's inputs and keep automatic
+      // lines quiet until a sample verifies again. This is a retry, not a pause.
+      setScene('external-ui', Date.now() + 5_000, state.reason || 'capture-failed')
     }
     const logKey = [state.status, state.reason, state.hwnd, state.pid, state.title].join('|')
     if (logKey !== captureLogKey) {
@@ -2001,7 +2005,7 @@ export function apply(ctx, rawConfig) {
 
   function maybePuzzleNotify(clues, text) {
     if (!puzzleMode() || clues.length === 0) return
-    if (!watcher.running || watcher.notifyAgent === null) return
+    if (!watcher.running) return
     const now = Date.now()
     if (isScareMutedNow(now)) {
       noteSuppress('puzzle-notice', 'scare')
@@ -2038,10 +2042,14 @@ export function apply(ctx, rawConfig) {
       void appendDecision({ t: Date.now(), kind: 'spoiler-block', outlet: 'notice', puzzleId: vault.leaks(textOut).puzzleId })
       return
     }
+    const frame = evidenceIds.map((id) => evidence.get(id)).find((item) => item?.frame && item.source !== 'asr' && now >= item.t && now - item.t < PUZZLE_NOTICE_FRAME_MAX_AGE_MS)
+    const frameIsFresh = Boolean(frame)
+    const frameAge = frame ? now - frame.t : null
+    const textWithImage = textOut + '\n（已附线索来源画面。）'
     requestNotice({
       kind: 'puzzle-notice',
       text: textOut,
-      ...(frameIsFresh ? { options: { withImage: true, textWithImage } } : {}),
+      ...(frameIsFresh ? { options: { withImage: true, textWithImage, framePath: frame.frame, token: captureToken(), expiresAt: frame.t + PUZZLE_NOTICE_FRAME_MAX_AGE_MS } } : {}),
       meta: { values, evidenceIds, frameAttached: frameIsFresh, frameAgeMs: frameAge },
       onSent: () => {
         watcher.puzzle.lastNoticeAt = Date.now()
@@ -2067,7 +2075,7 @@ export function apply(ctx, rawConfig) {
    * @param {object} puzzle
    */
   function notifyPuzzleSolvable(puzzle) {
-    if (!puzzleMode() || !watcher.running || watcher.notifyAgent === null) return
+    if (!puzzleMode() || !watcher.running) return
     const now = Date.now()
     if (isScareMutedNow(now)) {
       noteSuppress('puzzle-notice', 'scare')
@@ -3161,6 +3169,13 @@ export function apply(ctx, rawConfig) {
     return mode === 'lines' || mode === 'facts' ? mode : 'off'
   }
   const hudRect = () => String(readOption(config, 'hudRect', '')).trim()
+  const dedicatedWatchDialogue = () => readOption(config, 'dedicatedWatchDialogue', false) === true
+  const watchDialogue = createWatchDialogueRouter({
+    controller: () => ctx.get('sessionController'),
+    dedicated: dedicatedWatchDialogue,
+    shadow: () => shadowMode(),
+    fallbackId: 'session-' + randomUUID(),
+  })
   const banterShadow = () => readOption(config, 'banterShadow', false) === true
   /** Shadow run: compose, log, never deliver. */
   const shadowMode = () => readOption(config, 'shadowMode', false) === true
@@ -3535,7 +3550,7 @@ export function apply(ctx, rawConfig) {
       notifyUnlimited: key('notifyUnlimited') === true,
       notifyMaxPer10Min: key('notifyMaxPer10Min'),
       banterMode: String(key('banterMode') || 'off'),
-      hudRect: hudRect(), banterShadow: banterShadow(), shadowMode: shadowMode(), trustAudioSource: observedAudioTrusted(),
+      hudRect: hudRect(), banterShadow: banterShadow(), shadowMode: shadowMode(), dedicatedWatchDialogue: dedicatedWatchDialogue(), trustAudioSource: observedAudioTrusted(),
       banterTrigger: String(key('banterTrigger') || ''),
       banterEverySec: key('banterEverySec'),
       banterWindowSec: key('banterWindowSec'),
@@ -3645,7 +3660,7 @@ export function apply(ctx, rawConfig) {
    */
   async function applyMemoryWrite(input, expectedSpace = '', token = null) {
     if (!memoryEnabled()) return { ok: false, reason: 'memory is off' }
-    if (!canUseObservedMemory()) return { ok: false, reason: '采集来源或记忆空间未确认，暂停写入' }
+    if (!canUseObservedMemory()) return { ok: false, reason: '采集来源或记忆空间未确认，未写入' }
     if (token === null && watcher.running) token = captureToken()
     const current = () => (token === null || captureValid(token)) && (expectedSpace === '' || expectedSpace === memorySpace())
     if (!current()) return { ok: false, reason: 'memory space switched' }
@@ -4427,7 +4442,7 @@ export function apply(ctx, rawConfig) {
   /** Remember the agent that last drove this plugin, so change notices can wake it. */
   function rememberAgent(exec) {
     const agent = exec && exec.agent
-    if (agent && typeof agent.followup === 'function') watcher.notifyAgent = agent
+    if (agent && typeof agent.followup === 'function') watchDialogue.bind(agent)
     // Any tool call is proof the model is awake; the wake path uses this to
     // notice a session that stopped answering.
     watcher.lastAgentCallAt = Date.now()
@@ -4440,8 +4455,7 @@ export function apply(ctx, rawConfig) {
    * that will be injected at the next step boundary. `plugin` is how many of the
    * pending turns this plugin queued itself.
    */
-  function inboxDepth() {
-    const agent = watcher.notifyAgent
+  function inboxDepth(agent = watcher.notifyAgent) {
     const inbox = agent && agent.inbox
     const nextTurn = inbox && Array.isArray(inbox.nextTurn) ? inbox.nextTurn.length : 0
     const nextStep = inbox && Array.isArray(inbox.nextStep) ? inbox.nextStep.length : 0
@@ -4503,14 +4517,16 @@ export function apply(ctx, rawConfig) {
 
   /** Send one notice into the owning session. Returns true when it went out. */
   async function sendNotice(text, options = {}) {
-    const agent = watcher.notifyAgent
     const token = options.token ?? captureToken()
-    const valid = () => captureValid(token) && (!options.expiresAt || Date.now() < options.expiresAt)
-    if (!agent || !valid()) return false
+    const valid = () => !shadowMode() && captureValid(token) && (!options.expiresAt || Date.now() < options.expiresAt)
+    if (!valid()) return false
     try {
+      const agent = await watchDialogue.resolve(valid)
+      if (!agent || !valid()) return false
+      watcher.notifyAgent = agent
       // A session that is already backed up must not get yet another turn
       // queued behind it; the next change will try again once it drains.
-      const depth = inboxDepth()
+      const depth = inboxDepth(agent)
       if (depth.total >= 4) {
         watcher.notifySkipped += 1
         return false
@@ -4579,7 +4595,7 @@ export function apply(ctx, rawConfig) {
    */
   async function maybeNotify(info) {
     if (!autoNotify() || watcher.notifyExhausted || banterMode() === 'facts') return
-    if (!watcher.notifyAgent || !captureValid()) return
+    if (!captureValid()) return
     const token = captureToken()
     if (isScareMutedNow()) {
       if (puzzleMode()) noteSuppress('wake', 'scare')
@@ -6105,7 +6121,7 @@ export function apply(ctx, rawConfig) {
       }
       if (!watcher.running || generation !== watcher.generation) throw new Error('盯屏已切换，请重试。')
 
-      if (target.mode === 'window' && !target.region && !local) throw new Error('目标窗口采集暂停：无法确认可见像素，请让目标窗口处于前台并移开覆盖窗口。')
+      if (target.mode === 'window' && !target.region && !local) throw new Error('目标窗口采集失败：没读到可用像素，请确认窗口还在同一块显示器上。')
       const payload = await captureFrame({
         mode: 'capture',
         target: target.mode,
@@ -6115,7 +6131,7 @@ export function apply(ctx, rawConfig) {
         maxWidth: target.maxWidth,
         outDir: dir,
       })
-      if (payload.captureStatus === 'blocked') throw new Error('目标窗口采集暂停（' + payload.captureReason + '）；请切回目标并移开覆盖。')
+      if (payload.captureStatus === 'blocked') throw new Error('目标窗口采集失败（' + payload.captureReason + '）。')
       if (!watcher.running || generation !== watcher.generation) throw new Error('盯屏已切换，请重试。')
       await pruneFrames(dir, keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
       return {
@@ -6214,7 +6230,7 @@ export function apply(ctx, rawConfig) {
       const actual = captureScope.snapshot()
       push('target', '采集目标', actual.status === 'ok' ? 'ok' : 'warn',
         actual.status === 'ok' ? (actual.title || '显式全屏') + ' · ' + actual.source
-          : '已暂停：' + (actual.reason || '等待确认目标') + '。请切回选中的窗口并移开遮挡。')
+          : '采集失败：' + (actual.reason || '来源未确认') + '。下一次采样会自动重试。')
       const identity = memoryIdentity()
       push('memory-source', '记忆分区', identity.space ? 'ok' : 'warn', identity.space || '未绑定：屏幕模式需手填空间，窗口模式需确认来源。')
     }
@@ -6223,7 +6239,7 @@ export function apply(ctx, rawConfig) {
     if (!watcher.running) {
       push('frames', '画面帧', 'off', '盯屏关闭，没有截图。')
     } else if (!captureValid()) {
-      push('frames', '画面帧', 'warn', '采集来源未确认，已暂停使用画面。')
+      push('frames', '画面帧', 'warn', '采集来源未确认，没有可用画面。')
     } else if (watcher.lastPath === '') {
       push('frames', '画面帧', 'warn', '还在采样，但一帧都还没保存：画面一直没动，或变化阈值太高。')
     } else {
@@ -6600,10 +6616,10 @@ export function apply(ctx, rawConfig) {
           ? `\n排队：本轮 ${inbound.nextTurn ?? 0} 条、下一步 ${inbound.nextStep ?? 0} 条（其中插件提醒 ${inbound.plugin ?? 0} 条）${value.skipped ? `；已跳过 ${value.skipped} 次唤醒` : ''}`
           : (value.skipped ? `\n已跳过 ${value.skipped} 次唤醒（会话在忙）` : '')
         const identity = value.memoryIdentity || {}
-        const identityNote = identity.basis ? '\n实际记忆：' + (identity.space || '暂停') + ' · ' + identity.basis : ''
+        const identityNote = identity.basis ? '\n实际记忆：' + (identity.space || '未绑定') + ' · ' + identity.basis : ''
         const capture = value.capture || {}
         const targetNote = capture.status && capture.status !== 'idle'
-          ? `\n实际采集：${capture.title || capture.proc || capture.mode || '未确认'} · ${capture.status === 'ok' ? '已确认' : '暂停'}${capture.reason ? '（' + capture.reason + '）' : ''}` : ''
+          ? `\n实际采集：${capture.title || capture.proc || capture.mode || '未确认'} · ${capture.status === 'ok' ? '已确认' : '失败'}${capture.reason ? '（' + capture.reason + '）' : ''}` : ''
         const warningNote = value.warning ? `\n注意：${value.warning}` : ''
         return [{
           type: 'text',
@@ -8094,7 +8110,7 @@ export function apply(ctx, rawConfig) {
         decisionLog: decisionLog(),
         petWithFrame: petWithFrame(),
         banterMode: banterMode(),
-        hudRect: hudRect(), banterShadow: banterShadow(), shadowMode: shadowMode(), trustAudioSource: observedAudioTrusted(),
+        hudRect: hudRect(), banterShadow: banterShadow(), shadowMode: shadowMode(), dedicatedWatchDialogue: dedicatedWatchDialogue(), trustAudioSource: observedAudioTrusted(),
         banterEverySec: banterEverySec(),
         banterWindowSec: banterWindowSec(),
         banterTrigger: banterTrigger(),
@@ -8223,6 +8239,7 @@ export function apply(ctx, rawConfig) {
       if (['off', 'lines', 'facts'].includes(args.banterMode)) patch.banterMode = args.banterMode
       if (typeof args.hudRect === 'string') patch.hudRect = args.hudRect.trim()
       if (typeof args.banterShadow === 'boolean') patch.banterShadow = args.banterShadow
+      if (typeof args.dedicatedWatchDialogue === 'boolean') patch.dedicatedWatchDialogue = args.dedicatedWatchDialogue
       if (typeof args.shadowMode === 'boolean') patch.shadowMode = args.shadowMode
       if (typeof args.trustAudioSource === 'boolean') patch.trustAudioSource = args.trustAudioSource
       if (typeof args.banterEverySec === 'number') patch.banterEverySec = Math.round(numberOption(args.banterEverySec, 30, 600, 90))

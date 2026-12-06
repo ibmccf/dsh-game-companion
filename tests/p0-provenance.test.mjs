@@ -7,18 +7,18 @@ const title = (pages, name = '游戏实况') => `${name} - 哔哩哔哩 和另�
 const frame = (overrides = {}) => ({ sourceMode: 'window', captureStatus: 'ok', hwnd: 12, foreground: 12, pid: 4,
   title: title(1), w: 1280, h: 720, sampledAt: 1000, ...overrides })
 
-test('a covered window is still the chosen source; screen mode and blocked frames are rejected', () => {
+test('a covered window is still the chosen source; screen mode and failed frames are rejected', () => {
   const scope = createCaptureProvenance()
   scope.reset('window')
   assert.equal(scope.update(frame({ foreground: 17 })).state.status, 'ok')
   assert.equal(scope.accepts(frame({ foreground: 17 }), scope.token()), true)
-  assert.equal(scope.update(frame({ sourceMode: 'screen' })).state.status, 'blocked')
+  assert.equal(scope.update(frame({ sourceMode: 'screen' })).state.status, 'error')
   assert.equal(scope.update(frame({ captureStatus: 'blocked', captureReason: 'occluded' })).state.reason, 'occluded')
   assert.equal(scope.update(frame()).state.status, 'ok')
   assert.equal(scope.accepts(frame(), scope.token()), true)
 })
 
-test('target changes and a pause of the same target invalidate delayed OCR/notification work', () => {
+test('target changes and a failed sample invalidate delayed OCR/notification work', () => {
   const scope = createCaptureProvenance()
   scope.reset('window')
   scope.update(frame())

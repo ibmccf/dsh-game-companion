@@ -49,24 +49,45 @@ function Assert($test, $message) { if (-not $test) { throw $message } }
 
 $state.mode = 'window'
 $state.running = $true
-$focus = New-Object 'FakeGrabber+Snapshot'
-$blocked = New-Object 'FakeGrabber+Snapshot'
-$blocked.Foreground = 7; $blocked.Reason = 'target_not_foreground'
-[FakeGrabber]::Next = $focus; [FakeGrabber]::After = $blocked
-Assert (-not (Take-Sample)) 'focus lost after BitBlt must not validate the copied bitmap'
+$base = New-Object 'FakeGrabber+Snapshot'
+$retitled = New-Object 'FakeGrabber+Snapshot'
+$retitled.Title = 'Another episode'
+$retitled.Foreground = 7
+[FakeGrabber]::Next = $base; [FakeGrabber]::After = $retitled
+Assert (Take-Sample) 'a caption or focus change must not pause the watch'
 Publish-Transition
-Assert ($messages[0].captureStatus -eq 'blocked' -and $null -eq $state.surface) 'no surface after validation failure'
+Assert ($messages[0].captureStatus -eq 'ok') 'a retitled window still publishes an ok sample'
+Assert ($state.surface.id -eq 1) 'the retitled window surface is retained'
+Assert (Test-Surface @{ id = 10; sampleId = 1 }) 'exact retained surface unavailable'
+
+# Only a real rectangle change between the two reads rejects the mixed frame.
+$moved = New-Object 'FakeGrabber+Snapshot'
+$moved.W = 800
+[FakeGrabber]::Next = $base; [FakeGrabber]::After = $moved
+Assert (-not (Take-Sample)) 'a rectangle change after BitBlt must not validate the copied bitmap'
+Assert ($state.status -eq 'blocked' -and $state.reason -eq 'target_changed') 'rectangle change lost its reason'
+Publish-Transition
+Assert ($messages[1].captureStatus -eq 'blocked' -and $messages[1].captureReason -eq 'target_changed') 'failed sample must publish its reason'
 Assert (-not (Test-Surface @{ id = 11 })) 'invalid surface must not save'
-Assert ($messages[1].ev -eq 'blocked' -and $messages[1].captureReason -eq 'target_not_foreground') 'blocked save loses capture reason'
-[FakeGrabber]::Next = $focus; [FakeGrabber]::After = $focus
-Assert (Take-Sample) 'valid foreground sample did not recover'
+Assert ($messages[2].ev -eq 'blocked' -and $messages[2].captureReason -eq 'target_changed') 'failed save loses capture reason'
+
+[FakeGrabber]::Next = $base; [FakeGrabber]::After = $base
+Assert (Take-Sample) 'a valid sample did not recover after the rectangle settled'
 Publish-Transition
-Assert ($messages[2].captureStatus -eq 'ok' -and $messages[2].sampleId -eq 1) 'recovery must publish sampled provenance'
-Assert (Test-Surface @{ id = 12; sampleId = 1 }) 'exact retained surface unavailable'
-Assert (-not (Test-Surface @{ id = 13; sampleId = 2 })) 'exact ID mismatch must not use newest surface'
-Assert ($state.status -eq 'ok' -and $messages[3].captureReason -eq 'sample_replaced') 'command-local mismatch corrupted global status'
-[FakeGrabber]::Next = $blocked
-Assert (-not (Test-Surface @{ id = 14 })) 'a retained sample must not save after focus loss'
-Assert ($messages[4].ev -eq 'captureStatus' -and $messages[5].ev -eq 'blocked') 'blocked transition must precede the command reply'
-Assert ([FakeGrabber]::Copies -eq 2) 'saving/validating must never copy the live screen'
-'Windows PowerShell parses and compiles native code; fake-native provenance cases passed (no native calls).'
+Assert ($messages[3].captureStatus -eq 'ok' -and $messages[3].sampleId -eq 2) 'recovery must publish sampled provenance'
+Assert (Test-Surface @{ id = 12; sampleId = 2 }) 'exact retained surface unavailable'
+Assert (-not (Test-Surface @{ id = 13; sampleId = 99 })) 'exact ID mismatch must not use newest surface'
+Assert ($state.status -eq 'ok' -and $messages[4].captureReason -eq 'sample_replaced') 'command-local mismatch corrupted global status'
+
+$gone = New-Object 'FakeGrabber+Snapshot'
+$gone.Hwnd = 0; $gone.Reason = 'target_gone'
+[FakeGrabber]::Next = $gone
+Assert (-not (Test-Surface @{ id = 14 })) 'a retained sample must not save after the target is gone'
+Assert ($messages[5].ev -eq 'captureStatus' -and $messages[6].ev -eq 'blocked') 'failure transition must precede the command reply'
+Assert ([FakeGrabber]::Copies -eq 3) 'saving/validating must never copy the live screen'
+
+# The pause policy must stay deleted: no occlusion/foreground/visibility gate.
+foreach ($needle in 'CheckOcclusion', 'target_covered', 'target_minimized', 'target_not_foreground', 'DwmGetWindowAttribute') {
+    Assert (-not ($native.Value.Contains($needle))) "pause policy still present: $needle"
+}
+'Windows PowerShell parses and compiles native code; fake-native no-pause cases passed (no native calls).'
