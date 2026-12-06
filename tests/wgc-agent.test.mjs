@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { classifyChange } from '../lib/change-classify.js'
 import { createWgcAgent, WgcAgent } from '../lib/wgc-agent.js'
 
 /** A child whose streams the test drives, so protocol behaviour is deterministic. */
@@ -165,7 +166,16 @@ test('a host that never reports a status yields an explicit status_timeout', asy
 const FRAME_IDENTITY = { backend: 'wgc', sourceMode: 'window', hwnd: 42, pid: 7, title: 'Fake Game', proc: 'fake.exe' }
 const round3 = (value) => Math.round(Number(value) * 1000) / 1000
 
-test('frames are adapted from the delivered mean/hash protocol and labelled WGC', async () => {
+/** 336 [r,g,b] cells, the delivered 24x14 grid; overrides are cell index -> cell. */
+function makeGrid(overrides = {}) {
+  const cells = []
+  for (let index = 0; index < 24 * 14; index += 1) {
+    cells.push(overrides[index] ? [...overrides[index]] : [10, 20, 30])
+  }
+  return cells
+}
+
+test('frames without a grid fall back to the mean/hash approximation', async () => {
   const context = await startFake()
   const frames = []
   context.agent.onFrame((frame) => frames.push(frame))
@@ -176,13 +186,15 @@ test('frames are adapted from the delivered mean/hash protocol and labelled WGC'
   assert.equal(frames.length, 4)
   assert.equal(frames[0].i, 1)
   assert.equal(frames[0].sampledAt, 1100)
-  assert.equal(frames[0].diff, 0, 'the first frame has nothing to compare against')
+  assert.equal(frames[0].diff, 1, 'the first sample is a full change, like BitBlt')
+  assert.equal(frames[0].back, 1)
   assert.equal(frames[0].captureStatus, 'ok', 'the current capture status is attached')
   assert.equal(frames[0].backend, 'wgc')
   assert.equal(frames[0].sourceMode, 'window')
   assert.equal(frames[0].hwnd, 42)
-  assert.equal(frames[0].rows, null, 'the delivered protocol has no per-cell grid, so no row profile')
-  assert.equal(frames[1].diff, 0, 'an unchanged grid hash is no change even when the frame is re-sent')
+  assert.equal(frames[0].rows, null, 'no grid means no row profile')
+  assert.equal(frames[1].diff, 0, 'an unchanged hash is no change even when the frame is re-sent')
+  assert.equal(frames[1].back, 1, 'there is no frame two samples back yet')
   assert.equal(frames[2].diff, 0.05, 'a changed hash with a small mean delta takes the local-change floor')
   assert.equal(frames[2].back, 0.05, 'two-sample comparison uses the same floor')
   assert.equal(round3(frames[3].diff), round3(188 / 255), 'a large mean delta scales the magnitude')
@@ -198,6 +210,76 @@ test('a hash that returns to the previous grid marks the middle frame as a flash
   context.child.emitLine({ ev: 'frame', seq: 3, t: 1300, w: 482, h: 379, mean: [10, 20, 30], hash: 'A', ...FRAME_IDENTITY, sampledAt: 1300 })
   assert.equal(frames[2].back, 0, 'the identical grid two samples back is what a flash returns to')
   assert.ok(frames[2].diff > 0.5, 'the intervening white frame still reads as a large change')
+})
+
+test('a grid change confined to the dialogue band classifies as overlay', async () => {
+  const context = await startFake()
+  const frames = []
+  context.agent.onFrame((frame) => frames.push(frame))
+  const baseline = makeGrid()
+  // Two cells in row 10 (inside the default 0.55-0.90 band of 14 rows).
+  const subtitle = makeGrid({
+    [10 * 24 + 3]: [250, 20, 30],
+    [10 * 24 + 4]: [250, 20, 30],
+  })
+  context.child.emitLine({ ev: 'frame', seq: 1, t: 1100, w: 482, h: 379, mean: [10, 20, 30], hash: 'G1', grid: baseline, ...FRAME_IDENTITY, sampledAt: 1100 })
+  context.child.emitLine({ ev: 'frame', seq: 2, t: 1200, w: 482, h: 379, mean: [11, 20, 30], hash: 'G2', grid: subtitle, ...FRAME_IDENTITY, sampledAt: 1200 })
+  const first = frames[0]
+  const second = frames[1]
+  assert.equal(first.diff, 1, 'the first grid sample is a full change like BitBlt')
+  assert.deepEqual(first.rows, new Array(14).fill(0))
+  assert.equal(second.rows.length, 14)
+  assert.equal(second.rows[10], 2, 'only the band row has changed cells')
+  assert.equal(second.cols, 24)
+  assert.equal(second.diff, 0.006, '2 changed cells out of 336')
+  assert.equal(second.back, 1, 'still no frame two samples back')
+  const change = classifyChange({
+    ratio: second.diff,
+    rowCounts: second.rows,
+    cols: second.cols,
+    rows: second.rows.length,
+    bandTop: 0.55,
+    bandBottom: 0.9,
+    back: second.back,
+  })
+  assert.equal(change.kind, 'overlay')
+})
+
+test('a full-frame grid change classifies as cut', async () => {
+  const context = await startFake()
+  const frames = []
+  context.agent.onFrame((frame) => frames.push(frame))
+  const baseline = makeGrid()
+  const scene = makeGrid(Object.fromEntries(Array.from({ length: 24 * 14 }, (_, index) => [index, [250, 250, 250]])))
+  context.child.emitLine({ ev: 'frame', seq: 1, t: 1100, w: 482, h: 379, mean: [10, 20, 30], hash: 'C1', grid: baseline, ...FRAME_IDENTITY, sampledAt: 1100 })
+  context.child.emitLine({ ev: 'frame', seq: 2, t: 1200, w: 482, h: 379, mean: [250, 250, 250], hash: 'C2', grid: scene, ...FRAME_IDENTITY, sampledAt: 1200 })
+  const second = frames[1]
+  assert.equal(second.diff, 1, 'every cell changed')
+  assert.deepEqual(second.rows, new Array(14).fill(24))
+  const change = classifyChange({
+    ratio: second.diff,
+    rowCounts: second.rows,
+    cols: second.cols,
+    rows: second.rows.length,
+    bandTop: 0.55,
+    bandBottom: 0.9,
+    back: second.back,
+  })
+  assert.equal(change.kind, 'cut')
+})
+
+test('a frame follows the host title and pid refresh', async () => {
+  const context = await startFake()
+  const frames = []
+  context.agent.onFrame((frame) => frames.push(frame))
+  context.child.emitLine({ ev: 'frame', seq: 1, t: 1100, w: 482, h: 379, mean: [10, 20, 30], hash: 'T1', ...FRAME_IDENTITY, sampledAt: 1100 })
+  context.child.emitLine({
+    ev: 'frame', seq: 2, t: 1200, w: 482, h: 379, mean: [10, 20, 30], hash: 'T1',
+    backend: 'wgc', sourceMode: 'window', hwnd: 42, pid: 99, title: 'Fake Game RENAMED', proc: 'fake.exe', sampledAt: 1200,
+  })
+  assert.equal(frames[0].title, 'Fake Game')
+  assert.equal(frames[1].title, 'Fake Game RENAMED')
+  assert.equal(frames[1].pid, 99)
 })
 
 test('save sends the contract command and annotates the reply with provenance', async () => {
@@ -242,23 +324,24 @@ test('saveBand converts band fractions into a pixel rect from the reported size'
   assert.equal(saved.sampledAt, 1100)
 })
 
-test('saveBand uses the saved image geometry after a window-sized full-frame save', async () => {
+test('saveBand crops against the content-sized saved image', async () => {
   const context = await startFake()
-  context.child.emitLine({ ev: 'frame', seq: 1, t: 1100, w: 604, h: 458, mean: [10, 20, 30], hash: 'H1', ...FRAME_IDENTITY, sampledAt: 1100 })
+  context.child.emitLine({ ev: 'frame', seq: 1, t: 1100, w: 604, h: 458, mean: [10, 20, 30], hash: 'H1', grid: makeGrid(), ...FRAME_IDENTITY, sampledAt: 1100 })
   const full = context.agent.save('C:\\tmp\\full.png', 640)
   await new Promise((resolve) => setImmediate(resolve))
   const fullCommand = context.child.received[0]
   assert.equal(fullCommand.rect, undefined)
-  context.child.emitLine({ id: fullCommand.id, ev: 'ok', bytes: 17068, w: 628, h: 470 })
-  await full
+  context.child.emitLine({ id: fullCommand.id, ev: 'ok', bytes: 6458, w: 604, h: 458 })
+  const saved = await full
+  // The delivered SavePng crops the surface to ContentSize: saved size == frame w/h.
+  assert.equal(saved.w, 604)
+  assert.equal(saved.h, 458)
 
-  // The delivered host saved a 628x470 window-sized PNG while the frame said
-  // 604x458; the dialogue band must be expressed against the saved image.
   const band = context.agent.saveBand('C:\\tmp\\band2.png', { top: 0.5, bottom: 1, maxWidth: 1280 })
   await new Promise((resolve) => setImmediate(resolve))
   const bandCommand = context.child.received[1]
-  assert.deepEqual(bandCommand.rect, [0, 235, 628, 235])
-  context.child.emitLine({ id: bandCommand.id, ev: 'ok', bytes: 10, w: 628, h: 235 })
+  assert.deepEqual(bandCommand.rect, [0, 229, 604, 229])
+  context.child.emitLine({ id: bandCommand.id, ev: 'ok', bytes: 10, w: 604, h: 229 })
   await band
 })
 
@@ -337,6 +420,9 @@ test('the real spawn path speaks the JSONL protocol to a fake host', async () =>
     assert.equal(frame.captureStatus, 'ok')
     assert.equal(frame.i, 1)
     assert.ok(Number(frame.sampledAt) > 0)
+    assert.equal(Array.isArray(frame.grid), true, 'the real grid survives parsing')
+    assert.equal(frame.rows.length, 14, 'the grid produces a BitBlt-shaped row profile')
+    assert.equal(frame.diff, 1, 'the first grid sample is a full change')
 
     const saved = await agent.save('C:\\tmp\\fake-frame.png', 640)
     assert.equal(saved.ok, true)

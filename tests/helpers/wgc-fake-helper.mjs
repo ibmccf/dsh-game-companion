@@ -44,6 +44,13 @@ function meanTriplet(seed) {
   ].map((value) => Number(value.toFixed(2)))
 }
 
+/** The delivered protocol also ships the real 24x14 grid. */
+function defaultGrid() {
+  const cells = []
+  for (let index = 0; index < 24 * 14; index += 1) cells.push([10, 20, 30])
+  return cells
+}
+
 let seq = 0
 let lastStatus = 'ok'
 
@@ -109,8 +116,9 @@ reader.on('line', (line) => {
         ? command.mean.map(Number)
         : meanTriplet(seq)
       const hash = typeof command.hash === 'string' ? command.hash : 'h' + seq
+      const grid = Array.isArray(command.grid) ? command.grid : defaultGrid()
       emit({
-        ev: 'frame', seq, t: Date.now(), w: 320, h: 180, mean, hash,
+        ev: 'frame', seq, t: Date.now(), w: 320, h: 180, mean, hash, grid,
         backend: 'wgc', sourceMode: 'window', hwnd, pid, title, proc, sampledAt: Date.now(),
       })
       emit({ id, ev: 'ok', ok: true, seq })
