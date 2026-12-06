@@ -24,27 +24,45 @@ WGC 是**第三种并列选项**，不改变前两种：旧配置（没有 `wind
 
 - **为什么是 PowerShell**：本机实测，非 `powershell.exe` 宿主进程调用
   `IGraphicsCaptureItemInterop.CreateForWindow` 统一返回 `0x80070005`。所以扫描路径是
-  `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File lib/wgc-capture.ps1
-  -Hwnd <n> -Title <t> -Proc <p> -Fps <n> -Dll <暂存 DLL>`，窗口匹配（FindWindow/ValidateWindow 语义）
-  在脚本内完成，`ready` 回报实际绑定的 hwnd/pid/title/proc。
-- **DLL 暂存**：工作区路径的程序集加载被拒（`0x80131515`），所以 `prepareWgcRuntime()` 先把投影 DLL
-  复制到 `%LOCALAPPDATA%\dsh-game-companion\wgc\`（同尺寸幂等跳过、复制后校验大小、临时文件原子替换；
-  `%TEMP%` 也可加载）。
-- **探测**：脚本存在 + DLL 存在（源目录或已暂存）+ Windows 10 1903（build 18362）以上才算可用，
+  `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File lib/native/wgc/wgc-capture.ps1
+  -Hwnd <n> | -Title <t> -Proc <p> -Fps <n> -Dll <暂存 WgcPs.dll>`；`-Hwnd` 与 `-Title/-Proc`
+  是二选一，后者的窗口匹配是**子串**（`FindWindowsAny`），不是 BitBlt 那边的正则。`ready` 回报
+  脚本实际绑定的 hwnd/pid/title/proc。
+- **随插件打包**：`lib/native/wgc/wgc-capture.ps1` 与 `lib/native/wgc/WgcPs.dll` 由
+  `_wgc_proto/wgcps/` 原样拷入（`package.json` 的 `lib` 会带上子目录）。工作区路径的程序集加载被拒
+  （`0x80131515`），所以 `prepareWgcRuntime()` 先把 DLL 复制到
+  `%LOCALAPPDATA%\dsh-game-companion\wgc\WgcPs.dll`（同尺寸幂等跳过、复制后校验大小、临时文件
+  原子替换），再把暂存路径作为 `-Dll` 交给脚本；脚本自己还会复制到 `%TEMP%` 再 `Add-Type`。
+- **探测**：脚本存在 + DLL 存在（插件目录或已暂存）+ Windows 10 1903（build 18362）以上才算可用，
   原因码区分 `script_missing` / `dll_missing` / `os_too_old` / `unsupported_platform`；组件缺失时
   配置页第三项保持禁用并显示原因，可选项与提交的字段仍只有前两种。
 - **协议**：stdout JSONL 的 `ready` / `frame` / `captureStatus` / `status` / `error` 与 `{id, ev}`
   应答；stdin 是 `save` / `status` / `stop` 三条命令。帧、状态和保存应答都带 `backend:'wgc'` 与
   `sourceMode:'window'`；来源门禁（`lib/capture-provenance.js`）要求窗口样本的 backend 与本次盯屏一致，
   screen 模式不受影响。
+- **变化检测的边界**：宿主只发整帧平均色 `mean:[r,g,b]` 和 24×14 网格的 FNV `hash`，不发逐格网格。
+  Node 侧因此按「hash 相同=无变化；hash 变化=有变化」处理，变化幅度用整帧均值差近似并设 `0.05` 下限
+  （高于默认阈值、低于唤醒门槛：本地小变化进时间线但不打扰玩家）；`rows` 恒为 null，分类退化为
+  只看比例，无法把字幕变化识别成 `overlay`。要完全对齐 BitLlt 的 overlay/cut 分类，需要原生补发
+  24×14 逐格均值（或 diff/rows）。
+- **尺寸边界**：frame 的 `w/h` 是 WGC content 尺寸（实测记事本 604×458），但宿主 `SavePng` 用帧池
+  表面尺寸保存（同一窗口 628×470，含标题栏/边框）。WgcAgent 在整帧保存后用回复里的 w/h 校准后续
+  台词带裁切（band 用已保存图像尺寸），但首帧的 `captureRect`、首张 OCR band 仍可能按 content 尺寸
+  计算，最大偏差约一个边框/标题栏。建议原生让 `SavePng` 先裁到 ContentSize，或把 content 在表面内的
+  偏移回报给 Host。
+- **保存参数映射**：交付的 `SavePng` 只有在 `crop=true` 且带 `rect` 时才裁切，WgcAgent 对带
+  `rect` 的调用自动置 `crop:true`（BitBlt 的语义是 rect 隐含裁切）；`autoCrop`（自动裁黑边）在
+  交付宿主里没有实现，WGC 下暂时无效，这类帧按原样保存。
 - **主链路**：`getAgent()` 按 `windowCaptureBackend` 选择 WgcAgent；`ensure()` 只暂存/检查，`start()`
   才 spawn 并等待 `ready` + 首个 `captureStatus`。停止时释放宿主进程；WGC 启动失败报
   `wgc_unavailable`，绝不回退 BitBlt；改后端会重启盯屏（captureSignature 已包含 backend）。
-- **当前边界（原生脚本尚未进仓库）**：Node 侧和假宿主测试齐备，但仓库里暂无 `lib/wgc-capture.ps1`
-  与投影 DLL，所以探测必然失败、第三项仍禁用，真实抓屏尚未端到端验证。帧的 `diff/rows/back` 由 Node
-  从 `mean` 网格按 BitBlt 同一套阈值派生（原生若直接给这三个字段则优先使用）；`mean` 目前按 `rrggbb`
-  解析，格式变化会报错并停用变化检测。Windows OCR（`ocrEngine: windows`）依赖 native `ocr` 命令，
-  协议里还没有，WGC 下暂不可用。
+  `window-minimized-or-hidden` / `no-frames-for-Nms` / `window-closed` 以 `captureStatus:blocked`
+  交给现有 `noteCapture`：采样暂停、输入清空，恢复时的 `frames-resumed` 自动续上，不当作致命错误；
+  窗口关闭或 stop 后宿主以 0 退出，watch 保持失败态直到玩家重新开关。
+- **实测（2026-12-07，本机）**：经 `createWgcAgent()` 真实抓记事本窗口：`ready` 绑定
+  hwnd/pid/title/proc，2.5 秒 14 帧，`save` 写出 17,068 字节 PNG（628×470），`stop` 正常退出。
+- **Windows OCR**（`ocrEngine: windows`）依赖 native `ocr` 命令，交付的协议里没有，WGC 下暂不可用；
+  默认 rapidocr 用 `saveBand` 裁图，走宿主侧服务。
 
 ## 四个工具
 
@@ -222,7 +240,7 @@ WGC 是**第三种并列选项**，不改变前两种：旧配置（没有 `wind
 - id: game-companion
   config:
     captureMode: screen        # screen | window
-    windowCaptureBackend: bitblt  # 窗口模式取帧后端：bitblt（GDI，缺省）| wgc（需 PowerShell 宿主脚本 + 投影 DLL）
+    windowCaptureBackend: bitblt  # 窗口模式取帧后端：bitblt（GDI，缺省）| wgc（内置 PowerShell 宿主脚本 + WgcPs.dll）
     windowTitle: ''
     processName: ''
     interpreterHint: ''        # 让模型用某种称呼叫玩家

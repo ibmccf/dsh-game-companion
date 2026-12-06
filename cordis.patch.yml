@@ -9,9 +9,9 @@
       config:
         captureMode: screen
         # Window-mode frame backend: bitblt keeps the existing GDI copy; wgc uses
-        # Windows Graphics Capture through a powershell.exe host that runs
-        # lib/wgc-capture.ps1 with a staged projection DLL (the settings page
-        # disables the third option until script + DLL are present).
+        # Windows Graphics Capture through a powershell.exe host that runs the
+        # bundled lib/native/wgc/wgc-capture.ps1 with a staged WgcPs.dll (the
+        # settings page disables the third option until script + DLL are present).
         windowCaptureBackend: bitblt
         windowTitle: ''
         processName: ''

@@ -326,7 +326,7 @@ bench/                    语料回放基准（漏报/误报/污染/自听），
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `captureMode` | `screen` | `screen` 全桌面 / `window` 指定窗口 |
-| `windowCaptureBackend` | `bitblt` | 窗口模式的取帧后端：`bitblt`（GDI，原路径）/ `wgc`（Windows Graphics Capture，被遮挡也能取帧；由 PowerShell 宿主 + 投影 DLL 实现，缺少脚本或组件时配置页第三项禁用） |
+| `windowCaptureBackend` | `bitblt` | 窗口模式的取帧后端：`bitblt`（GDI，原路径）/ `wgc`（Windows Graphics Capture，被遮挡也能取帧；由随插件打包的 `lib/native/wgc/` PowerShell 宿主 + WgcPs.dll 实现，组件缺失时配置页第三项禁用） |
 | `processName` / `windowTitle` | `''` | 窗口匹配（进程名支持 `*` 通配） |
 | `fps` / `intervalMs` | 8 / 1500 | 原生采样帧率 / 回退采样间隔 |
 | `changeThreshold` | 0.03 | 变化格占比，越大越安静 |
