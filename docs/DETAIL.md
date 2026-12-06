@@ -6,14 +6,24 @@
 > 本文在 2026-12-04 重写过一次：整理过程中一次编码转换把旧文档写坏了，内容按当前代码重述，
 > 结构与旧版一致，数值以代码为准。
 
-## 两个采集模式
+## 采集范围与窗口后端
 
-| 模式 | 抓什么 | 配置 |
+`captureMode` 仍是两选一（`screen` / `window`）；窗口模式另有取帧后端 `windowCaptureBackend`。
+配置页把两者合成三选一：**全屏 / 窗口区域 / 指定窗口（WGC）**。
+
+| 界面选项 | 抓什么 | 配置 |
 |---|---|---|
-| `screen` | 整个虚拟桌面（多显示器），不需要窗口名 | `captureMode: screen` |
-| `window` | 一个窗口，按标题正则和/或进程名匹配 | `captureMode: window` + `windowTitle` / `processName` |
+| 全屏 | 整个虚拟桌面（多显示器），不需要窗口名 | `captureMode: screen` |
+| 窗口区域 | 一个窗口的桌面像素，按标题正则和/或进程名匹配；被别的窗口挡住就拍不到 | `captureMode: window` + `windowCaptureBackend: bitblt`（缺省） |
+| 指定窗口（WGC） | 同一个窗口，但用 Windows Graphics Capture 按 HWND 向合成器取帧，被遮挡也能取到 | `captureMode: window` + `windowCaptureBackend: wgc` |
 
 游戏建议用**无边框窗口**：独占全屏常常只能抓到黑屏，因为 BitBlt 复制的是屏幕像素。
+
+WGC 是**第三种并列选项**，不改变前两种：旧配置（没有 `windowCaptureBackend`）按 `bitblt` 处理，
+行为与以前完全一致。它依赖 `lib/wgc-capture.js` 探测到的窗口采集组件；组件缺失或系统版本不支持时，
+配置页第三项保持禁用并显示原因（例如「未安装窗口采集组件」），可选项与提交的字段仍只有前两种。
+原生 helper 尚未接入，`createWgcCapture()` 在 helper 缺失时只会返回明确的 `unsupported` 原因，不会伪造帧；
+来源门禁（`lib/capture-provenance.js`）要求窗口样本的 `backend` 与本次盯屏一致，screen 模式不受影响。
 
 ## 四个工具
 
@@ -191,6 +201,7 @@
 - id: game-companion
   config:
     captureMode: screen        # screen | window
+    windowCaptureBackend: bitblt  # 窗口模式取帧后端：bitblt（GDI，缺省）| wgc（需窗口采集组件）
     windowTitle: ''
     processName: ''
     interpreterHint: ''        # 让模型用某种称呼叫玩家
