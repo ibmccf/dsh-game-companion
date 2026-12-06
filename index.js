@@ -39,6 +39,7 @@ import { access, appendFile, mkdir, readFile, readdir, rm, stat, writeFile } fro
 import { dirname, join } from 'node:path'
 import { CaptureAgent } from './lib/agent-client.js'
 import { createCaptureProvenance } from './lib/capture-provenance.js'
+import { createWgcAgent } from './lib/wgc-agent.js'
 import {
   DEFAULT_WINDOW_CAPTURE_BACKEND,
   isWindowCaptureBackend,
@@ -1147,40 +1148,79 @@ export function apply(ctx, rawConfig) {
   // A long-lived PowerShell agent does GDI BitBlt in-process, so one frame costs
   // milliseconds instead of the 0.6-1.5 s a fresh powershell.exe costs. It is
   // created on first use and reused for the life of the plugin instance.
-  const agentState = { agent: null, pending: null, broken: false, lastError: '', saving: false, dimension: null, offFrame: null, title: '' }
+  const agentState = { agent: null, kind: '', pending: null, broken: false, lastError: '', saving: false, dimension: null, offFrame: null, title: '' }
+
+  /** Which agent kind the next start should use; the watch freezes it. */
+  function desiredAgentKind(override) {
+    if (override === 'wgc' || override === 'bitblt') return override
+    if (watcher.running && watcher.settings !== null && (watcher.settings.backend === 'wgc' || watcher.settings.backend === 'bitblt')) {
+      return watcher.settings.backend
+    }
+    return resolveTarget(config).backend === 'wgc' ? 'wgc' : 'bitblt'
+  }
+
+  /** Swap the singleton agent when the configured backend changes. */
+  async function disposeAgent() {
+    const agent = agentState.agent
+    agentState.agent = null
+    agentState.kind = ''
+    if (agent === null) return
+    if (typeof agent.dispose === 'function') await agent.dispose().catch(() => {})
+    else if (typeof agent.stop === 'function') await agent.stop().catch(() => {})
+  }
 
   /**
-   * Get (or create) the capture agent. Concurrent callers share one creation
-   * promise: two agents polling at once made commands race and hung the caller.
+   * Get (or create) the capture agent for the active backend. Concurrent callers
+   * share one creation promise: two agents polling at once made commands race
+   * and hung the caller. The backend is frozen at 盯屏 start; a change disposes
+   * the previous agent before the other kind is created.
    */
-  async function getAgent() {
-    if (agentState.broken) throw new Error(agentState.lastError || 'capture agent unavailable')
-    if (agentState.agent !== null) {
-      await agentState.agent.ensure()
-      return agentState.agent
-    }
-    if (agentState.pending !== null) return agentState.pending
-    agentState.pending = (async () => {
-      const agent = new CaptureAgent()
-      agent.onError((message) => {
-        watcher.error = message
-        if (watcher.runningAgent && /exited|closed/i.test(message)) {
-          noteCapture({ captureStatus: 'error', captureReason: 'native_agent_exited', sourceMode: watcher.settings?.mode })
-        }
-      })
-      try {
-        await agent.ensure()
-      } catch (error) {
-        agentState.broken = true
-        agentState.lastError = error instanceof Error ? error.message : String(error)
-        throw error
-      } finally {
-        agentState.pending = null
+  async function getAgent(backendOverride) {
+    const desired = desiredAgentKind(backendOverride)
+    if (agentState.broken && desired === 'bitblt') throw new Error(agentState.lastError || 'capture agent unavailable')
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (agentState.pending !== null) {
+        await agentState.pending.catch(() => {})
+        continue
       }
-      agentState.agent = agent
-      return agent
-    })()
-    return agentState.pending
+      if (agentState.agent !== null && agentState.kind === desired) {
+        await agentState.agent.ensure()
+        return agentState.agent
+      }
+      if (agentState.agent !== null) await disposeAgent()
+      const creation = (async () => {
+        const agent = desired === 'wgc' ? createWgcAgent() : new CaptureAgent()
+        agent.onError((message) => {
+          watcher.error = message
+          if (watcher.runningAgent && /exited|closed/i.test(message)) {
+            noteCapture({
+              captureStatus: 'error',
+              captureReason: desired === 'wgc' ? 'wgc_agent_exited' : 'native_agent_exited',
+              sourceMode: watcher.settings?.mode,
+            })
+          }
+        })
+        try {
+          await agent.ensure()
+        } catch (error) {
+          if (desired === 'bitblt') {
+            agentState.broken = true
+            agentState.lastError = error instanceof Error ? error.message : String(error)
+          }
+          throw error
+        }
+        agentState.agent = agent
+        agentState.kind = desired
+        return agent
+      })()
+      agentState.pending = creation
+      try {
+        return await creation
+      } finally {
+        if (agentState.pending === creation) agentState.pending = null
+      }
+    }
+    throw new Error('could not create a capture agent')
   }
 
   /** Translate the resolved target into agent start options. */
@@ -5863,7 +5903,7 @@ export function apply(ctx, rawConfig) {
 
   /** Start native sampling for the given settings; throws when the agent fails. */
   async function startNativeWatch(settings) {
-    const agent = await getAgent()
+    const agent = await getAgent(settings.backend === 'wgc' ? 'wgc' : 'bitblt')
     const generation = watcher.generation
     if (agentState.offCaptureStatus) agentState.offCaptureStatus()
     agentState.offCaptureStatus = agent.onCaptureStatus((meta) => {
@@ -5887,7 +5927,7 @@ export function apply(ctx, rawConfig) {
     })
     agentState.dimension = { width: started.w, height: started.h }
     watcher.runningAgent = true
-    watcher.engine = 'native'
+    watcher.engine = settings.backend === 'wgc' ? 'wgc' : 'native'
     watcher.fps = settings.fps
     watcher.lastRatio = 0
     noteCapture(started)
@@ -5905,11 +5945,16 @@ export function apply(ctx, rawConfig) {
       agentState.offFrame()
       agentState.offFrame = null
     }
-    if (agentState.agent !== null && watcher.runningAgent) {
-      void agentState.agent.stop().catch(() => {})
+    const agent = agentState.agent
+    if (agent !== null) {
+      // The WGC host process is the sampler itself; dispose stops and releases
+      // it so the next start re-stages and re-spawns instead of reusing a dead
+      // protocol. The BitBlt agent is kept for the life of the plugin.
+      if (agentState.kind === 'wgc') void disposeAgent()
+      else if (watcher.runningAgent) void agent.stop().catch(() => {})
     }
     watcher.runningAgent = false
-    if (watcher.engine === 'native') watcher.engine = ''
+    if (watcher.engine === 'native' || watcher.engine === 'wgc') watcher.engine = ''
   }
 
   // Pre-warm the capture agent so the first game_look does not pay the
@@ -5921,6 +5966,7 @@ export function apply(ctx, rawConfig) {
     stopNativeWatch()
     const agent = agentState.agent
     agentState.agent = null
+    agentState.kind = ''
     if (agent !== null) void agent.dispose()
     stopOcrService()
     stopAudioService()
@@ -6543,7 +6589,13 @@ export function apply(ctx, rawConfig) {
       watcher.fps = 0
       watcher.error = error instanceof Error ? error.message : String(error)
       if (watcher.settings.mode === 'screen') armSamplerLoop()
-      else noteCapture({ captureStatus: 'error', captureReason: 'native_unavailable', sourceMode: 'window' })
+      else noteCapture({
+        captureStatus: 'error',
+        // WGC never falls back to BitBlt: a failed start is reported as the
+        // requested backend being unavailable, with the reason in watcher.error.
+        captureReason: watcher.settings.backend === 'wgc' ? 'wgc_unavailable' : 'native_unavailable',
+        sourceMode: 'window',
+      })
     }
     if (!watcher.running || generation !== watcher.generation) return watchState()
     await loadVideoHotwords()
@@ -6610,7 +6662,11 @@ export function apply(ctx, rawConfig) {
           ? `窗口${value.actualWindowTitle ? '「' + value.actualWindowTitle + '」' : ''}`
           : '全屏'
         const cutNote = value.cuts ? `（其中换镜 ${value.cuts} 次${value.lastKind ? '，最近是' + kindLabel(value.lastKind) : ''}）` : ''
-        const engineLabel = value.engine === 'native' ? `原生 ${value.fps ?? '?'}fps` : value.engine === 'powershell' ? 'PowerShell 慢速' : ''
+        const engineLabel = value.engine === 'native'
+          ? `原生 ${value.fps ?? '?'}fps`
+          : value.engine === 'wgc'
+            ? `WGC ${value.fps ?? '?'}fps`
+            : value.engine === 'powershell' ? 'PowerShell 慢速' : ''
         const textLabel = (value.textEvents ? `、文字事件 ${value.textEvents} 条` : '')
           + (value.notifies ? `、主动提醒 ${value.notifies} 条` : '')
           + (value.wakeImages ? `（附图 ${value.wakeImages} 条）` : '')
@@ -8795,7 +8851,7 @@ export function apply(ctx, rawConfig) {
   /** What the sampler was started with; a change here needs a fresh start(). */
   const captureSignature = () => {
     const target = resolveTarget(config)
-    return [target.mode, target.windowTitle, target.processName, String(target.region || ''), maskWindows().join('+'), lockWindow() ? '1' : '0'].join('|')
+    return [target.mode, target.backend, target.windowTitle, target.processName, String(target.region || ''), maskWindows().join('+'), lockWindow() ? '1' : '0'].join('|')
   }
   let appliedCaptureKey = captureSignature()
   /** The crop string the current anchor belongs to; editing it re-anchors. */
