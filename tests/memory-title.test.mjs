@@ -28,16 +28,17 @@ test('the settings page exposes the video-title memory toggle', () => {
 
 test('the capture agent reports the real window title at start and on status', () => {
   assert.match(agent, /public static string WindowText/)
-  assert.match(agent, /ev = 'started'[\s\S]*title = \[Grabber\]::WindowText/)
-  assert.match(agent, /ev = 'status'[\s\S]*title = \[Grabber\]::WindowText/)
+  assert.match(agent, /\$obj\.title\s*=/)
+  assert.match(agent, /With-Provenance\s+@\{\s*ev = 'started'/)
+  assert.match(agent, /With-Provenance\s+@\{\s*ev = 'status'/)
 })
 
 test('memory space uses the real title only in window mode and resets on change', () => {
-  assert.match(source, /memoryByVideoTitle\(\) && watcher\.settings !== null && watcher\.settings\.mode === 'window'/)
+  assert.match(source, /memoryByVideoTitle\(\) && \(watcher\.settings\?\.mode === 'window'/)
   assert.match(source, /memorySpaceFromVideoTitle\(agentState\.title\)/)
-  assert.match(source, /detach\(refreshWindowTitle\(\)\.finally\(\(\) => armTitlePoll\(\)\), 'title-poll'\)/)
+  assert.doesNotMatch(source, /refreshWindowTitle\(/)
   assert.match(source, /kind: 'memory-switch'/)
-  assert.match(source, /resetMemoryScopedState\(previous, next, source\)/)
+  assert.match(source, /resetMemoryScopedState\(oldTitle, state\.title, 'verified-target'\)/)
 })
 
 test('the memory library lists spaces and can open the root folder', () => {

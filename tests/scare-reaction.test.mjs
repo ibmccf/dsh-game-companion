@@ -1,4 +1,4 @@
-/** Structural wiring for the optional scare reaction switch. */
+/** Structural wiring for the scare candidate gate. */
 
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -25,12 +25,29 @@ test('the settings page exposes the scare reaction toggle', () => {
   assert.match(client, /update\('puzzleScareReaction', on\)/)
 })
 
-test('scare triggers schedule one detached reaction and log every outcome', () => {
-  assert.match(source, /noteScare\(watcher\.puzzle, at, \{ sec: puzzleScareMuteSec\(\), reason \}\)[\s\S]*scheduleScareReaction\(at, reason\)/)
-  assert.match(source, /detach\(deliverScareReaction\(at, reason, seq, generation\), 'scare-reaction'\)/)
-  assert.match(source, /kind: 'scare-reaction'/)
-  assert.match(source, /status: 'sent'/)
+test('a visual flash only becomes a candidate, never a scare by itself', () => {
+  assert.match(source, /function noteScareSignal\(/)
+  assert.match(source, /const decision = scareGate\.observe\(/)
+  assert.match(source, /if \(decision\.status !== 'confirmed'\) return decision/)
+  assert.match(source, /noteScareSignal\(now, 'flash'\)/)
+  assert.match(source, /noteScareSignal\(at, 'speech', \{ speechIsScare: true \}\)/)
+  assert.match(source, /noteScareSignal\(Number\(event\.t\) \|\| Date\.now\(\), 'sound', \{ soundIsScare: true \}\)/)
+  // No old direct path may remain.
+  assert.equal(source.includes('noteScareNow'), false)
+})
+
+test('only a confirmed candidate writes the mute window and schedules a line', () => {
+  assert.match(source, /if \(decision\.status !== 'confirmed'\) return decision[\s\S]*noteScare\(watcher\.puzzle, at, \{ sec: puzzleScareMuteSec\(\), reason: decision\.reason \}\)[\s\S]*scheduleScareReaction\(at, reason, decision\.reason, decision\.candidateId\)/)
+  assert.match(source, /function scheduleScareReaction\(at, trigger, reason, candidateId = ''\)/)
+  assert.match(source, /if \(!captureValid\(token\)\) return[\s\S]*detach\(deliverScareReaction\(at, trigger, seq, token, candidateId\), 'scare-reaction'\)/)
+  assert.match(source, /kind: 'scare-candidate'/)
   assert.match(source, /status: 'suppressed'/)
+  assert.match(source, /status: 'sent'/)
   assert.match(source, /if \(isScareMutedNow\(\)\) \{\s*noteSuppress\(winner\.kind, 'scare'\)/)
   assert.match(source, /function notifyPuzzleSolvable[\s\S]*isScareMutedNow\(now\)/)
+})
+
+test('a （吓） tag needs a fresh confirmed scare', () => {
+  assert.match(source, /if \(animation === TAG_ANIMATIONS\.吓 && !scareTagAllowed\(\)\)/)
+  assert.match(source, /reason: 'no-confirmed-scare'/)
 })

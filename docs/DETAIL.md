@@ -39,7 +39,7 @@
   - `flash`：下一帧又回到两帧前的画面 → 白闪/菜单闪一下。撤销上一帧的事件标注和帧记录，
     拼图里不会混进白屏。
   这就是「字幕出现」不再被当成「画面变了」的原因：事件照记，唤醒只留给换镜和真正的场景事件。
-- agent 起不来时回退到一次性 PowerShell 截图（慢 0.6–1.5 秒，但能跑）。
+- 窗口模式在复制前后验证目标、前景、窗口客户区与遮挡；失败进入暂停，不抬窗、不回退到全屏。原生守卫不可用时，只有显式全屏盯屏才走慢速回退，窗口模式的自动采集保持暂停。显式取图的备用路径使用同一原生验证规则。窗口遮挡检查不是 Windows 提供的原子采集，因此不宣称能覆盖所有极短的系统合成变化。
 
 ## 画面帧
 
@@ -123,8 +123,13 @@
 - **静音判定**（`asrVad`）：默认 `auto` → 装了 `silero_vad_v4.onnx` 就用 Silero，否则退回能量阈值。
   差别不是精度而是**对错**：能量阈值把 BGM 和轰鸣当成语音送进 Whisper，Whisper 会凭空写台词
   （本机实测：2 秒白噪声换回一句带英文字幕水印的假字幕）。退回能量阈值时 `game_speech status` 会写明原因。
-- 语音转写：`faster-whisper` 本地（默认 large-v3-turbo）或任意 OpenAI 兼容 `/audio/transcriptions`。
+- 语音转写：按 `asrEngine` 三选一——`faster-whisper` 本地（默认 large-v3-turbo）、任意 OpenAI 兼容
+  `/audio/transcriptions`、或 `dsh-speech`（用 DSH 官方「语音输入」bundle 的本地 SenseVoice）。
   按静音切句，模型加载在第一个请求时发生。本机实测 CUDA/int8_float16 约 0.6 倍实时，CPU 约 9 倍慢于实时。
+  - `dsh-speech` 的前提是启用官方 `@deepseek-ai/dsh-experimental-voice-input-bundle`（实验功能）并下载
+    约 239 MB 模型；它零 Python、零 GPU，但**不翻译**（日语填 `ja`、拿不准填 `auto`）、无热词、无置信度，
+    且与 DSH 语音输入共用一个串行 worker。插件通过 Host 的 `ctx.speechToText` 逐句调用：
+    音频侧车在 `dsh-speech` 模式下只切句、打标签、把 16 kHz PCM16 WAV 放进 `/asr/segments` 等待 Host 取走。
 - **编造过滤**（`asrArtifactFilter`）：转写结果先过一遍三条判据——已知水印句式、同一片段重复循环、
   超过 10 字/秒的不可能语速。命中就丢弃并计数，**不写进时间线、不进记忆**。
 - **听觉标签**（`asrTags`，SenseVoice int8 ONNX，CPU 约 0.3 s/句）：
@@ -151,8 +156,7 @@
 
 左侧栏「盯屏 开 / 关」，点一下切换，每 2 秒刷新状态。
 
-- **开**：按当前配置启动采样（原生 8–10fps，失败退回 PowerShell）、变化存帧、OCR、以及配置了音频源时的
-  音频与转写。
+- **开**：按当前配置启动窗口或全屏采样、变化存帧与 OCR。窗口不在前台、被覆盖或无法验证时，侧栏显示「暂停」，恢复可见后自动继续；更换已锁定的窗口需重新选择或重开。配置音源时可查看音频与转写诊断，默认不作为目标素材；确认来源后可启用 `trustAudioSource`。
 - **关**：停止采样、音频、转写，收掉两个 sidecar 进程，清掉临时对话带文件，并停止主动提醒。
 - 关闭状态下 `game_look`、`game_audio start`、`game_speech start` 一律拒绝执行；`game_watch` 没有启停动作。
 - 开关状态不持久化：插件重载后回到关闭，避免意外持续采集。
@@ -207,7 +211,7 @@
     ocrServicePort: 8765
     audioSource: ''            # '' | loopback | default | input:<n>
     audioServicePort: 8766
-    asrEngine: ''              # '' | faster-whisper | http-api
+    asrEngine: ''              # '' | faster-whisper | http-api | dsh-speech
     asrModel: ''
     asrDevice: cuda
     asrComputeType: int8_float16
@@ -772,3 +776,14 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
   - **惊吓覆盖**：新增喊叫、恐慌、害怕 + 心跳等语音惊吓触发；与白闪、碎裂声音共同进入静音和可选惊吓反应。
   - **ASR 质量**：支持按视频保存热词（`asrHotwordsByVideo` + `game_memory action=hotwords`）；faster-whisper 输出置信度，低于 `asrMinConfidence` 的转写只作上下文。
   - **证据保留**：被线索或取证调用引用的帧会钉住，不被普通滚动淘汰；最多保留 200 张钉住帧。
+- **build 45**（2026-12-06 复审落地：惊吓止损、输出契约、来源/回执、谜题授权、影子运行）：
+  - **惊吓**：`flash` 只生成候选（`scare-candidate`），不再直接写静音或播短句。只有 `trustAudioSource=true` 且同刻有帧时才确认；菜单/片尾/外部窗口直接拒绝，同信号去重。`（吓）` 标签必须落在同一分段、45 秒内的已确认事件里，否则只留文字。视觉语义确认仍未实现，首版是误报止损。
+  - **桌宠输出**：新增 `lib/pet-contract.js`。陪看硬上限 28 个可见字符、解谜 32、事实 28；按字素计数；拒绝 `user[`、`【解谜扩展`、`回复规则` 等提示词/角色头；多句取首句。队列条目带 `beatId / sourceRevision / segmentSeq / sourceAt / expiresAt / priority / animation / speak`，普通 10 秒、解谜 18 秒过期，换段或来源失效即丢弃。动画在气泡确认送达后请求；TTS 两次至少隔 8 秒，429 退避 60 秒，气泡保留。
+  - **消息与回执**：新增 `lib/session-event.js`，同时解析嵌套 `data.message` 与扁平 `data`；只有 `source.kind === 'user'` 算真人提问，上下文快照不再触发 `player-ask`。新增 `lib/delivery-ledger.js`，唤醒回执按消息 id 一次性认领。真人插话会清空待发气泡、通知批和队列中的伴看消息（`player-interrupt`）。
+  - **场景**：新增 `lib/scene-evidence.js` 与 `lib/scene-state.js`。片尾/菜单需至少两条独立证据且至少一条强证据；单条「字幕志愿者」不再压制内容。场景状态归一为 `narrative / gameplay / menu / external-ui / transition / ending-narrative / credits / unknown`；捕获被遮挡时进入 `external-ui`，ED03 结语归 `ending-narrative` 而非职员表。
+  - **来源**：`lib/clue-eligibility.js` 增加余额、重置时间、全谷价/小时增长、采集设备、好友列表等整行拒收；回声环在 OCR/ASR 进入场景、专名、记忆和线索之前生效。
+  - **谜题**：新增 `lib/puzzle-scope.js`。提示升级需玩家本人最近 2 分钟消息 id，且绑定当前谜题/房间/分段；换段/换谜题/过期即失效，默认 L2，L3–L5 才需授权。`game_puzzle read` 返回 `roomId / segmentId / target / evidenceIds / status / authorizedHintLevel`；线索首次 link 把状态从 `unsolved` 推进到 `candidate`；摘要把当前机关与已授权等级放最前。
+  - **人物与分段**：新增 `lib/speaker.js`（自报才算说话者、立绘只证明在场、别名需显式 link）与 `lib/segment.js`（GAME OVER/返回标题/开始游戏/TURE END 等分段事件）。失败或重试会关闭谜题作用域并 bump 分段，但不会清掉已证人物事实。
+  - **影子**：新增 `shadowMode`（默认关，配置页「全局影子运行」）。开启后唤醒、吐槽、事实吐槽、惊吓短句都只写 `wake-shadow / banter-shadow / scare-shadow`，自动外发为 0；`lib/visual-events.js` 另记录少量无对白视觉候选 `visual-shadow`。
+  - **采集不再因前台/遮挡暂停**：窗口模式不再要求目标窗口处于前台或被完全可见；启动时按标题/进程查找目标窗口（跳过 DSH 自己的窗口），之后按该窗口矩形抓取屏幕像素。只有目标消失、被替换、最小化、完全移出屏幕、客户区过小等“没有像素可抓”的情况才会报错。代价是：切到聊天软件时，聊天窗口会进入画面和 OCR；需要干净素材时仍应把目标窗口放在最前。
+  - **测试与回放**：`tests/scare-gate`、`pet-contract`、`pet-queue`、`session-event`、`scene-evidence`、`delivery-ledger`、`puzzle-scope`、`segment`、`speaker`、`shadow-mode` 等；`tools/replay-first-batch.mjs` 至 `replay-fourth-batch.mjs` 用 2026-12-05 数据离线回放。

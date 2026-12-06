@@ -10,21 +10,36 @@ Responsibilities:
   - keep a small ring of timestamped events for the plugin to poll
   - report loading / ready / error state without blocking capture
 
+One engine is special: `dsh-speech` does not transcribe here at all. The worker
+cuts and tags each utterance exactly as usual, then parks the 16 kHz mono PCM16
+WAV in a short ring (`segments_since`). The plugin host polls it, calls the Host's
+own SenseVoice service, and feeds the text into the same timeline. That keeps the
+model, the worker and the download shared with DSH voice input instead of a
+second copy of SenseVoice in this plugin.
+
 Tagging and filtering happen on the worker, never on the capture thread: a
 tagging pass costs ~0.4 s of CPU for a 7 s utterance, and the audio loop must not
 wait for it.
 """
 
+import base64
 import os
 import queue
 import statistics
 import threading
 import time
 
-from asr import create_backend, create_segmenter
+from asr import create_backend, create_segmenter, pcm_to_wav_bytes
 from tags import SenseVoiceTagger, is_artifact, prosody, voice_style
 
 MAX_EVENTS = 200
+# Deferred WAVs are ~32 KB/s; 32 of them is a few MB, enough for a host that
+# polls once a second and transcribes each line in well under a second.
+MAX_SEGMENTS = 32
+# One poll returns at most this many, so a stalled host cannot pull a huge body.
+SEGMENTS_PER_POLL = 6
+# Upper bound for the base64 payload of one poll response (~1 MB of text).
+SEGMENT_PAYLOAD_BUDGET = 1_400_000
 
 
 class AsrRuntime:
@@ -41,9 +56,13 @@ class AsrRuntime:
         self.vad_note = ""
         self.vad_engine = ""
         self.engine = ""
+        self.deferred = False
         self.config = {}
         self.events = []
         self.next_id = 1
+        self.segments = []
+        self.segments_next_id = 1
+        self.segmented = 0
         self.transcribed = 0
         self.artifacts = 0
         self.last_artifact = ""
@@ -62,12 +81,16 @@ class AsrRuntime:
         with self.lock:
             self.config = dict(config)
             self.engine = engine
+            self.deferred = engine == "dsh-speech"
             self.error = ""
             self.vad_note = ""
             self.loading = True
             self.running = True
             self.events = []
             self.next_id = 1
+            self.segments = []
+            self.segments_next_id = 1
+            self.segmented = 0
             self.transcribed = 0
             self.artifacts = 0
             self.last_artifact = ""
@@ -90,6 +113,8 @@ class AsrRuntime:
             self.queue = None
             self.backend = None
             self.loading = False
+            self.deferred = False
+            self.segments = []
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=2.0)
         return {"ok": True}
@@ -115,21 +140,31 @@ class AsrRuntime:
         """Load the emotion tagger when one is configured; failure is not fatal."""
         if not self.config.get("tags"):
             return None
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        model_dir = str(self.config.get("tagModel") or "").strip()
-        if model_dir == "":
-            model_dir = os.path.join(root, "asr", "models", "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17")
-        return SenseVoiceTagger(model_dir, num_threads=int(self.config.get("tagThreads") or 2))
+        # A dsh-speech profile may run in the OCR venv, which has no sherpa_onnx:
+        # the command still transcribes (the Host does it), it just carries no
+        # emotion. Report that instead of letting the worker thread die.
+        try:
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            model_dir = str(self.config.get("tagModel") or "").strip()
+            if model_dir == "":
+                model_dir = os.path.join(root, "asr", "models", "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17")
+            return SenseVoiceTagger(model_dir, num_threads=int(self.config.get("tagThreads") or 2))
+        except Exception as exc:  # noqa: BLE001 - tags are optional by design
+            self.error = f"tags: {exc}"
+            return None
 
     def _worker_loop(self):
-        try:
-            backend = create_backend(self.config)
-        except Exception as exc:  # noqa: BLE001 - surfaced through status
-            with self.lock:
-                self.error = str(exc)
-                self.running = False
-                self.loading = False
-            return
+        deferred = self.deferred
+        backend = None
+        if not deferred:
+            try:
+                backend = create_backend(self.config)
+            except Exception as exc:  # noqa: BLE001 - surfaced through status
+                with self.lock:
+                    self.error = str(exc)
+                    self.running = False
+                    self.loading = False
+                return
         tagger = self._build_tagger()
         with self.lock:
             self.backend = backend
@@ -148,6 +183,10 @@ class AsrRuntime:
             try:
                 started_at, pcm = queue_ref.get(timeout=1.0)
             except queue.Empty:
+                continue
+            if deferred:
+                # dsh-speech: no model here. Park the WAV for the plugin host.
+                self._emit_segment(started_at, pcm, tagger)
                 continue
             try:
                 result = backend.transcribe(pcm)
@@ -202,6 +241,39 @@ class AsrRuntime:
                 if len(self.events) > MAX_EVENTS:
                     self.events = self.events[-MAX_EVENTS:]
 
+    # ---- deferred (dsh-speech) -------------------------------------------
+    def _emit_segment(self, started_at, pcm, tagger):
+        """Queue one utterance as WAV + acoustic tags for the plugin host."""
+        dur_sec = round(pcm.size / 16000.0, 2)
+        features = prosody(pcm)
+        baseline = statistics.median(self.recent_db[-12:]) if len(self.recent_db) >= 3 else None
+        segment = {
+            "id": 0,
+            "t": int(started_at * 1000),
+            "durSec": dur_sec,
+            "wav": base64.b64encode(pcm_to_wav_bytes(pcm)).decode("ascii"),
+            "db": features["db"],
+            "style": voice_style(features, dur_sec, baseline),
+        }
+        self.recent_db.append(features["db"])
+        if len(self.recent_db) > 12:
+            self.recent_db = self.recent_db[-12:]
+        if tagger is not None and tagger.available() and dur_sec >= 1.0:
+            # Same rule as the text path: under a second there is no evidence
+            # for an emotion, so the segment goes out without one.
+            tags = tagger.tag(pcm)
+            if tags:
+                segment["emotion"] = tags.get("emotion", "unknown")
+                segment["emotionEvent"] = tags.get("event", "unknown")
+                segment["tagLanguage"] = tags.get("language", "")
+        with self.lock:
+            segment["id"] = self.segments_next_id
+            self.segments_next_id += 1
+            self.segmented += 1
+            self.segments.append(segment)
+            if len(self.segments) > MAX_SEGMENTS:
+                self.segments = self.segments[-MAX_SEGMENTS:]
+
     # ---- plugin side -----------------------------------------------------
     def status(self):
         with self.lock:
@@ -210,12 +282,14 @@ class AsrRuntime:
                 "running": self.running,
                 "loading": self.loading,
                 "engine": self.engine,
-                "device": self.config.get("device", ""),
-                "model": self.config.get("model", ""),
+                "deferred": self.deferred,
+                "device": "host" if self.deferred else self.config.get("device", ""),
+                "model": "sensevoice-local" if self.deferred else self.config.get("model", ""),
                 "vad": self.vad_engine,
                 "vadNote": self.vad_note,
                 "error": self.error,
-                "transcribed": self.transcribed,
+                "transcribed": self.segmented if self.deferred else self.transcribed,
+                "segments": len(self.segments),
                 "artifacts": self.artifacts,
                 "lastArtifact": self.last_artifact,
                 "lastMs": self.last_ms,
@@ -226,3 +300,21 @@ class AsrRuntime:
     def events_since(self, since):
         with self.lock:
             return [event for event in self.events if event["id"] > since]
+
+    def segments_since(self, since):
+        """Deferred WAV segments newer than `since` (oldest first, bounded)."""
+        with self.lock:
+            pending = [segment for segment in self.segments if segment["id"] > since]
+        picked = []
+        budget = SEGMENT_PAYLOAD_BUDGET
+        for segment in pending:
+            if len(picked) >= SEGMENTS_PER_POLL:
+                break
+            # Base64 WAVs are large (~0.25 MB for a 12 s line); a stalled host
+            # must not pull an unbounded body in one response.
+            size = len(segment["wav"])
+            if picked and size > budget:
+                break
+            picked.append(segment)
+            budget -= size
+        return picked

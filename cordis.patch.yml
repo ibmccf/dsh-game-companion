@@ -28,6 +28,9 @@
         ocrServicePort: 8765
         audioSource: ''
         audioServicePort: 8766
+        # '' off | faster-whisper (local GPU/CPU) | http-api (OpenAI-compatible)
+        # | dsh-speech (the Host's own SenseVoice from the voice-input bundle;
+        #   no Python/GPU needed, but no hotwords/confidence and no translation).
         asrEngine: faster-whisper
         asrModel: ''
         asrDevice: cuda
@@ -86,7 +89,12 @@
         petAnimations: true
         # Append-only decision log for debriefs (logs/decisions-YYYY-MM-DD.jsonl).
         decisionLog: true
+        # facts is opt-in: window HUD, confirmed across distinct samples.
         banterMode: off
+        hudRect: ''
+        banterShadow: false
+        # The configured loopback/microphone is not bound to a window.
+        trustAudioSource: false
         banterEverySec: 90
         banterWindowSec: 30
         # lines = chatty (two story lines is enough); events = quiet (needs salience).

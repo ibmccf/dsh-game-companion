@@ -24,6 +24,10 @@
 **盯屏是唯一入口，而且只属于你**：插件加载时不会自动采集，任何工具都**不能**替你打开它。
 开关关闭时，不截图、不录音、不转写、不唤醒，后台不留进程。
 
+**窗口来源保护**：选中游戏或播放器窗口后，请让它在前台、放在同一块显示器内，并移走覆盖画面的桌宠或置顶窗口。来源无法确认时，侧栏显示「暂停」，不会把覆盖者当成目标，也不会自动跟随前台或抢焦点。目标恢复可见后自动继续；锁定窗口已关闭时，重新选择目标或重开盯屏。旧裁剪若按外框测量，请按窗口客户区重测。显式全屏仍可用，但不会自动把记忆归到某个窗口；要写入记忆请手填空间。
+
+**无对白玩法（试验）**：用 `watch`、窗口采集、RapidOCR 环境和主动唤醒，选「按玩法事实」，填写客户区内的 `hudRect=x,y,w,h`。它只接受不同样本中重复确认的波次、目标完成、结算，不会从静音推断卡关，也不报短倒计时。先开 `banterShadow`，看决策日志的 `fact-candidate` 和 `banter-shadow`，确认识别正确后再关闭影子模式。事实模式替代普通画面唤醒，切回「按台词」或「关闭」即可恢复原来的画面提醒。系统环回和麦克风不是窗口专属，默认只用于诊断；确认音源后才开启「使用此音源作为素材」。
+
 ---
 
 ## 二、十二个工具
@@ -103,11 +107,14 @@
 视觉小说的大量信息在配音里，而画面上可能只有一个对话框甚至没有字，所以语音是独立一路：
 
 - 音频侧车用 **WASAPI 环路**抓系统输出（不占麦克风），产出粗粒度标签：响度、低频占比、节奏、沉默。
-- ASR 侧车按**静音**把音频切成一句一句，逐句送 `faster-whisper`（默认本地 large-v3-turbo）
-  或任意 OpenAI 兼容接口。模型在第一次请求时加载，不阻塞采样。
-- **热词**：`asrHotwords` 会作为 `initial_prompt`/`hotwords` 交给模型，人名、公司名、术语错得少很多
+- ASR 侧车按**静音**把音频切成一句一句，再交给 `asrEngine` 选中的引擎，模型在第一次请求时加载，不阻塞采样。三档引擎：
+  - `faster-whisper`（默认，推荐）：本地 large-v3-turbo，支持热词与置信度；**前提**是插件自带的 `asr/venv` 与权重，选 GPU 时还要 NVIDIA 驱动 + cuDNN/cuBLAS。
+  - `http-api`：任意 OpenAI 兼容的 `/v1/audio/transcriptions` 服务；**前提**是一台这样的服务，密钥只放环境变量。适合本机没 GPU、也不想装 Python 的机器。
+  - `dsh-speech`：直接用依赖内置的 **DSH 官方 SenseVoice**（需要启用官方「语音输入」bundle，并让它下载约 239 MB 模型）。**前提为零 Python、零 GPU**；纯 CPU、速度稳定，但**不做翻译**（日语台词把 `asrLanguage` 填 `ja`，拿不准填 `auto`）、没有人名热词、没有置信度，并且与 DSH 语音输入共用同一个串行 worker，同时使用会排队。
+  换引擎后要重新开关一次「盯屏」才生效；选错档位的原因（缺 venv / 缺服务 / 缺 bundle）会直接显示在环境自检里。
+- **热词**（仅 `faster-whisper`/`http-api`）：`asrHotwords` 会作为 `initial_prompt`/`hotwords` 交给模型，人名、公司名、术语错得少很多
   （「松崎」被听成「宋奇/宋起/冲击」就是没有热词的典型事故）。开启 `asrHotwordsByVideo` 后，热词按当前视频/游戏空间保存。
-- **低置信度转写**：低于 `asrMinConfidence`（默认 0.55）的句子会标记为「低置信度」，只作为上下文，不进入事实、线索或自动人物记忆。
+- **低置信度转写**（仅 `faster-whisper`/`http-api`）：低于 `asrMinConfidence`（默认 0.55）的句子会标记为「低置信度」，只作为上下文，不进入事实、线索或自动人物记忆。
 - **字幕融合**：同一时间窗里 OCR 字幕和 ASR 转写描述的是同一句时，采用 OCR 的精确文字（OCR 读的是
   画面上的字，名字不会错），ASR 原文留作对照；对不上就各留各的。
 - 每条转写除了进事件队列，还会落盘到 `logs/speech-YYYY-MM-DD.jsonl`，方便离线复盘和标注。
@@ -328,9 +335,11 @@ bench/                    语料回放基准（漏报/误报/污染/自听），
 | `ocrEngine` | `rapidocr` | `rapidocr` / `windows` / `off` |
 | `ocrBandTop` / `ocrBandBottom` | 0.55 / 0.90 | OCR 只读这一条横向带 |
 | `captureRect` | `''` | 保存帧裁剪（视频区），窗口尺寸变了会自动停用并提示 |
-| `asrHotwords` | `''` | 逗号分隔的人名/术语，提升 ASR 准确率 |
-| `asrHotwordsByVideo` | `false` | 热词保存在当前视频/游戏记忆空间 |
-| `asrMinConfidence` | `0.55` | 低于此值的转写只作上下文 |
+| `asrEngine` | `''` | `''`（关）/ `faster-whisper` / `http-api` / `dsh-speech`（DSH 内置 SenseVoice） |
+| `asrLanguage` | `zh` | `faster-whisper`/`http-api` 用 zh/ja/en；`dsh-speech` 用 `auto` / `zh` / `en` / `yue` / `ja` / `ko`（不翻译） |
+| `asrHotwords` | `''` | 逗号分隔的人名/术语，提升 ASR 准确率（`dsh-speech` 不支持） |
+| `asrHotwordsByVideo` | `false` | 热词保存在当前视频/游戏记忆空间（`dsh-speech` 不支持） |
+| `asrMinConfidence` | `0.55` | 低于此值的转写只作上下文（`dsh-speech` 不提供置信度） |
 | `wakeSpeechSec` / `wakeSpeechLines` | 15 / 4 | 唤醒里带多少秒、几句语音 |
 | `wakePromptPreset` | `''` | `buddy` / `narrator` / `custom`；空值兼容旧 `useCustomWakePrompt` |
 | `wakePrompt` | `''` | 自定义提示词，最多 1200 字；留空回落到搭子 |

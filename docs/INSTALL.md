@@ -12,6 +12,7 @@
 | Node | ≥ 20 | 插件以 ESM 加载 |
 | Python | 3.9 x64 | 两个 sidecar 的 venv 都用它；3.10+ 没测过 |
 | GPU | 可选 | 有 NVIDIA 显卡时可让 faster-whisper 跑 CUDA，否则 CPU |
+| DSH 语音输入 bundle | 仅 `asrEngine: dsh-speech` 需要 | 官方实验插件 `@deepseek-ai/dsh-experimental-voice-input-bundle`；启用并下完约 239 MB 模型后，这一档不需要 Python/GPU |
 
 ## 运行时目录约定
 

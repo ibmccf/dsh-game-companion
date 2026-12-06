@@ -7,8 +7,14 @@ is a configuration change, not a code change:
   engine "faster-whisper"  -> local CTranslate2 model (default)
   engine "qwen3-asr"       -> local Qwen3-ASR (reserved, weights not installed yet)
   engine "http-api"        -> any OpenAI-compatible /v1/audio/transcriptions endpoint
+  engine "dsh-speech"      -> deferred: the sidecar only cuts and tags the utterance,
+                              the plugin host transcribes it with the Host's own
+                              SenseVoice service (see asr_runtime.AsrRuntime)
 
 Every backend implements `transcribe(pcm_float32_16k) -> {"text", "language", "ms"}`.
+"dsh-speech" has no Python backend on purpose: its WAV is handed to the Host, and
+`create_backend()` refuses it so a misconfiguration fails loudly instead of
+silently transcribing with the wrong engine.
 The speech gate below is backend-independent: `SileroGate` decides what counts as
 speech (an ONNX model, ~2 MB), and `Segmenter` is the energy fallback for a
 profile without that model. It cuts the stream into utterances so each backend
@@ -334,5 +340,10 @@ def create_backend(config):
         raise ValueError(
             "qwen3-asr backend is reserved but its weights are not installed; "
             "install PyTorch + qwen-asr and implement Qwen3AsrBackend, or pick faster-whisper/http-api"
+        )
+    if engine == "dsh-speech":
+        raise ValueError(
+            "dsh-speech is transcribed by the plugin host (DSH SenseVoice), not by this sidecar; "
+            "the sidecar should only cut and tag utterances for it"
         )
     raise ValueError(f"unknown ASR engine: {engine}")

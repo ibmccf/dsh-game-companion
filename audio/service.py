@@ -16,6 +16,10 @@ present, otherwise the channel is pure arithmetic as before.
   POST /start {"device": "loopback"|"default"|<index>, "soundTags": bool, "soundModel": "..."}
   POST /stop                         -> {"ok": true}
   GET  /events?since=<id>            -> {"events": [...], "running", "nextId"}
+  GET  /asr/events?since=<id>        -> transcribed lines for the Python engines
+  GET  /asr/segments?since=<id>      -> deferred WAV segments for the Host's dsh-speech engine
+  POST /asr/start {"engine": ..., ...}
+  POST /asr/stop
   POST /shutdown                     -> {"ok": true}
 
 Every feature event is a compact dict:
@@ -509,6 +513,17 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError:
                         since = 0
             self._json(200, {"events": ASR.events_since(since), "status": ASR.status()})
+            return
+        if path == "/asr/segments":
+            # dsh-speech path: the Host transcriber pulls WAVs, not text.
+            since = 0
+            for part in query.split("&"):
+                if part.startswith("since="):
+                    try:
+                        since = int(part[6:])
+                    except ValueError:
+                        since = 0
+            self._json(200, {"segments": ASR.segments_since(since), "status": ASR.status()})
             return
         self._json(404, {"error": "unknown path"})
 

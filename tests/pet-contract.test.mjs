@@ -1,0 +1,76 @@
+/** Pet output contract: one glance, no prompt leakage, grapheme-safe. */
+
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import {
+  PET_LINE_CAP,
+  PET_PUZZLE_CAP,
+  PET_SPEAK_MIN_GAP_MS,
+  graphemeLength,
+  leakReason,
+  shapePetLine,
+  speechPlan,
+} from '../lib/pet-contract.js'
+
+test('a line inside the cap passes untouched', () => {
+  const shaped = shapePetLine('契约第三条等于没写上限。')
+  assert.equal(shaped.ok, true)
+  assert.equal(shaped.text, '契约第三条等于没写上限。')
+  assert.ok(shaped.chars <= PET_LINE_CAP)
+})
+
+test('a long line is shortened to the cap and keeps the ellipsis inside it', () => {
+  const raw = '这是一段反复重复始终没有句号而且明显超过桌宠显示上限的中文文本'.repeat(4)
+  const shaped = shapePetLine(raw, { limit: 28 })
+  assert.equal(shaped.ok, true)
+  assert.ok(shaped.chars <= 28, 'chars=' + shaped.chars)
+  assert.ok(shaped.text.endsWith('…'))
+})
+
+test('a complete sentence inside the budget wins over a hard cut', () => {
+  const shaped = shapePetLine('第一句很短。第二句开始讲另一件事而且拖得很长很长很长很长很长很长。', { limit: 28 })
+  assert.equal(shaped.ok, true)
+  assert.equal(shaped.text, '第一句很短。')
+})
+
+test('emoji and joined glyphs count as one visible character', () => {
+  assert.equal(graphemeLength('👨‍👩‍👧‍👦'), 1)
+  const shaped = shapePetLine('🐟'.repeat(30), { limit: 28 })
+  assert.equal(shaped.ok, true)
+  assert.ok(shaped.chars <= 28)
+})
+
+test('a reply that echoes a prompt is rejected before any truncation', () => {
+  const raw = '背包里只有地图、涂鸦画和一个空喷壶，格子左上还各标着“1”。 user[肥鱼实况] 局部变化 11.7%；你是坐在玩家旁边的实况搭子'
+  const shaped = shapePetLine(raw)
+  assert.equal(shaped.ok, false)
+  assert.equal(shaped.reason, 'role-header')
+  assert.equal(leakReason('【解谜扩展·叠加在陪看上】'), 'prompt-template')
+})
+
+test('markdown and line breaks collapse to one line', () => {
+  const shaped = shapePetLine('**好**的下场')
+  assert.equal(shaped.ok, true)
+  assert.equal(shaped.text, '好的下场')
+  assert.equal(shapePetLine('```text\n只有代码\n```').ok, false)
+})
+
+test('puzzle cap is wider than the normal cap', () => {
+  assert.ok(PET_PUZZLE_CAP > PET_LINE_CAP)
+  const raw = '黄色一列还差两格，绿色一列已经填满，红色一列只差中间那一格了'
+  const shaped = shapePetLine(raw, { limit: PET_PUZZLE_CAP })
+  assert.equal(shaped.ok, true)
+  assert.ok(shaped.chars <= PET_PUZZLE_CAP)
+})
+
+test('speech is spaced out and skipped while the provider backs off', () => {
+  assert.equal(speechPlan({ wanted: false, now: 20_000 }).speak, false)
+  assert.equal(speechPlan({ wanted: true, now: 20_000, lastSpokenAt: 0 }).speak, true)
+  const spacing = speechPlan({ wanted: true, now: 20_000, lastSpokenAt: 20_000 - PET_SPEAK_MIN_GAP_MS + 1 })
+  assert.equal(spacing.speak, false)
+  assert.equal(spacing.reason, 'spacing')
+  const backoff = speechPlan({ wanted: true, now: 20_000, backoffUntil: 30_000 })
+  assert.equal(backoff.speak, false)
+  assert.equal(backoff.reason, 'backoff')
+})

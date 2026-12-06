@@ -22,11 +22,15 @@
 #   {"ev":"saved","id":8,"ok":true,"path":"...","bytes":123,"content":0.93}
 #   {"ev":"error","id":7,"msg":"..."}
 #
-# Screen pixels only: a covered or hidden window captures what is on screen.
+# Window capture binds one target window and copies its on-screen rectangle on
+# both sides of the pixel copy. It does not require that window to be foreground:
+# whatever covers it is captured along with it.
+# Explicit desktop/region capture intentionally has no window provenance.
 param([Parameter(Mandatory = $true)][string]$StateFile)
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
+# BEGIN SHARED CAPTURE NATIVE
 Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System;
 using System.Drawing;
@@ -38,6 +42,7 @@ using System.Text.RegularExpressions;
 public static class Grabber
 {
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
     [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
     [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int w, int h);
@@ -45,7 +50,7 @@ public static class Grabber
     [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, int rop);
     [DllImport("gdi32.dll")] static extern bool StretchBlt(IntPtr dst, int dx, int dy, int dw, int dh, IntPtr src, int sx, int sy, int sw, int sh, int rop);
     [DllImport("gdi32.dll")] static extern int SetStretchBltMode(IntPtr dc, int mode);
-    [DllImport("gdi32.dll")] static extern bool GetDIBits(IntPtr dc, IntPtr bmp, uint start, uint lines, byte[] bits, ref BITMAPINFO bi, uint usage);
+    [DllImport("gdi32.dll")] static extern int GetDIBits(IntPtr dc, IntPtr bmp, uint start, uint lines, byte[] bits, ref BITMAPINFO bi, uint usage);
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
     [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
@@ -55,9 +60,22 @@ public static class Grabber
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr p);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr p, uint flags, StringBuilder name, ref int size);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetTopWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowLong(IntPtr h, int index);
+    [DllImport("user32.dll")] static extern int GetWindowRgn(IntPtr h, IntPtr region);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromRect(ref RECT r, uint flags);
+    [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT value, int size);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int value, int size);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] static extern int FillRect(IntPtr dc, ref RECT rc, IntPtr brush);
@@ -68,6 +86,22 @@ public static class Grabber
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct MONITORINFO { public int Size; public RECT Monitor, Work; public uint Flags; }
+
+    // Snapshot returned to PowerShell (and checked again around each pixel copy).
+    public sealed class WindowSample {
+        public long Hwnd, Foreground;
+        public uint Pid, Thread;
+        public string Title = "", Proc = "", Reason = "";
+        public int X, Y, W, H;
+        public bool SameTargetAndBounds(WindowSample b) {
+            return b != null && Hwnd == b.Hwnd && Pid == b.Pid && Thread == b.Thread
+                && Title == b.Title && Proc == b.Proc && X == b.X && Y == b.Y && W == b.W && H == b.H;
+        }
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct BITMAPINFOHEADER {
@@ -87,20 +121,31 @@ public static class Grabber
     static IntPtr memBmp = IntPtr.Zero;
     static int width, height;
     static int originX, originY;
+    static bool perMonitorDpi;
 
     public static void Init() {
-        SetProcessDpiAwarenessContext(new IntPtr(-4));
+        try {
+            perMonitorDpi = SetProcessDpiAwarenessContext(new IntPtr(-4));
+            if (!perMonitorDpi) perMonitorDpi = SetThreadDpiAwarenessContext(new IntPtr(-4)) != IntPtr.Zero;
+        } catch (EntryPointNotFoundException) { }
+        if (!perMonitorDpi) SetProcessDPIAware();
         screenDc = GetDC(IntPtr.Zero);
+        if (screenDc == IntPtr.Zero) throw new InvalidOperationException("desktop DC unavailable");
     }
 
     static void EnsureSurface(int w, int h) {
         if (w == width && h == height && memBmp != IntPtr.Zero) return;
         if (memDc != IntPtr.Zero) DeleteDC(memDc);
         if (memBmp != IntPtr.Zero) DeleteObject(memBmp);
-        width = w; height = h;
         memDc = CreateCompatibleDC(screenDc);
         memBmp = CreateCompatibleBitmap(screenDc, w, h);
-        SelectObject(memDc, memBmp);
+        if (memDc == IntPtr.Zero || memBmp == IntPtr.Zero || SelectObject(memDc, memBmp) == IntPtr.Zero) {
+            if (memDc != IntPtr.Zero) DeleteDC(memDc);
+            if (memBmp != IntPtr.Zero) DeleteObject(memBmp);
+            memDc = IntPtr.Zero; memBmp = IntPtr.Zero;
+            throw new InvalidOperationException("capture surface allocation failed");
+        }
+        width = w; height = h;
     }
 
     public static void SetRegion(int x, int y, int w, int h) {
@@ -110,27 +155,6 @@ public static class Grabber
 
     public static bool Grab() {
         return BitBlt(memDc, 0, 0, width, height, screenDc, originX, originY, SRCCOPY);
-    }
-
-    public static byte[] GrabGrid(int gw, int gh) {
-        IntPtr dc = CreateCompatibleDC(screenDc);
-        IntPtr bmp = CreateCompatibleBitmap(screenDc, gw, gh);
-        IntPtr old = SelectObject(dc, bmp);
-        SetStretchBltMode(dc, HALFTONE);
-        StretchBlt(dc, 0, 0, gw, gh, screenDc, originX, originY, width, height, SRCCOPY);
-        byte[] buf = new byte[gw * gh * 4];
-        BITMAPINFO bi = new BITMAPINFO();
-        bi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
-        bi.bmiHeader.biWidth = gw;
-        bi.bmiHeader.biHeight = -gh;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        bi.bmiHeader.biCompression = 0;
-        GetDIBits(dc, bmp, 0, (uint)gh, buf, ref bi, 0);
-        SelectObject(dc, old);
-        DeleteObject(bmp);
-        DeleteDC(dc);
-        return buf;
     }
 
     public static double Diff(byte[] a, byte[] b, int tolerance) {
@@ -171,7 +195,7 @@ public static class Grabber
     }
 
     public static double NonBlackShare() {
-        byte[] grid = GrabGrid(32, 18);
+        byte[] grid = GrabGridFromSurface(32, 18);
         int dark = 0, total = grid.Length / 4;
         for (int i = 0; i < grid.Length; i += 4) {
             if (grid[i] + grid[i + 1] + grid[i + 2] < 24) dark++;
@@ -185,7 +209,7 @@ public static class Grabber
         IntPtr bmp = CreateCompatibleBitmap(screenDc, gw, gh);
         IntPtr old = SelectObject(dc, bmp);
         SetStretchBltMode(dc, HALFTONE);
-        StretchBlt(dc, 0, 0, gw, gh, memDc, 0, 0, width, height, SRCCOPY);
+        bool copied = StretchBlt(dc, 0, 0, gw, gh, memDc, 0, 0, width, height, SRCCOPY);
         byte[] buf = new byte[gw * gh * 4];
         BITMAPINFO bi = new BITMAPINFO();
         bi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
@@ -194,10 +218,12 @@ public static class Grabber
         bi.bmiHeader.biPlanes = 1;
         bi.bmiHeader.biBitCount = 32;
         bi.bmiHeader.biCompression = 0;
-        GetDIBits(dc, bmp, 0, (uint)gh, buf, ref bi, 0);
+        // GetDIBits requires the bitmap not to be selected into a DC.
         SelectObject(dc, old);
+        int lines = copied ? GetDIBits(dc, bmp, 0, (uint)gh, buf, ref bi, 0) : 0;
         DeleteObject(bmp);
         DeleteDC(dc);
+        if (lines != gh) throw new InvalidOperationException("sample grid read failed");
         return buf;
     }
 
@@ -399,54 +425,6 @@ public static class Grabber
         }
     }
 
-    public static IntPtr FindWindow(string titleRegex, string processName, out int w, out int h) {
-        w = 0; h = 0;
-        IntPtr best = IntPtr.Zero;
-        int bestArea = -1;
-        int foundW = 0, foundH = 0;
-        Regex title = string.IsNullOrEmpty(titleRegex) ? null : new Regex(titleRegex, RegexOptions.IgnoreCase);
-        string proc = (processName ?? "").Trim();
-        // Resolving one process name per window cost ~600 ms (GetProcessById for
-        // every visible window). One GetProcesses() snapshot builds the whole map
-        // once instead.
-        System.Collections.Generic.Dictionary<int, string> names =
-            new System.Collections.Generic.Dictionary<int, string>();
-        if (proc.Length > 0) {
-            foreach (System.Diagnostics.Process p in System.Diagnostics.Process.GetProcesses()) {
-                try { names[p.Id] = p.ProcessName; } catch { }
-            }
-        }
-        EnumWindows((hwnd, param) => {
-            if (!IsWindowVisible(hwnd)) return true;
-            int len = GetWindowTextLength(hwnd);
-            string text = "";
-            if (len > 0) {
-                StringBuilder sb = new StringBuilder(len + 1);
-                GetWindowText(hwnd, sb, sb.Capacity);
-                text = sb.ToString();
-            }
-            if (IsExcludedTitle(text)) return true;
-            if (title != null && !title.IsMatch(text)) return true;
-            if (proc.Length > 0) {
-                uint pid;
-                GetWindowThreadProcessId(hwnd, out pid);
-                if (pid == 0) return true;
-                string name = "";
-                if (!names.TryGetValue((int)pid, out name)) return true;
-                if (!MatchesProcess(name, proc)) return true;
-            }
-            RECT r;
-            if (!GetWindowRect(hwnd, out r)) return true;
-            int ww = r.Right - r.Left, hh = r.Bottom - r.Top;
-            if (ww < 200 || hh < 150) return true;
-            int area = ww * hh;
-            if (area > bestArea) { bestArea = area; best = hwnd; foundW = ww; foundH = hh; }
-            return true;
-        }, IntPtr.Zero);
-        w = foundW; h = foundH;
-        return best;
-    }
-
     /**
      * Windows this plugin must never capture: its own chat UI and the desktop
      * pet. The companion runs inside DSH, and both windows belong to processes
@@ -486,12 +464,168 @@ public static class Grabber
         return sb.ToString();
     }
 
+    static string ProcessNameOfPid(uint pid) {
+        if (pid == 0) return "";
+        IntPtr process = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (process == IntPtr.Zero) return "";
+        try {
+            int size = 32768;
+            StringBuilder image = new StringBuilder(size);
+            if (!QueryFullProcessImageName(process, 0, image, ref size)) return "";
+            string name = System.IO.Path.GetFileName(image.ToString());
+            return name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                ? name.Substring(0, name.Length - 4) : name;
+        } finally { CloseHandle(process); }
+    }
+
     static string ProcessNameOf(IntPtr hwnd) {
         uint pid;
         GetWindowThreadProcessId(hwnd, out pid);
-        if (pid == 0) return "";
-        try { return System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; }
-        catch { return ""; }
+        return ProcessNameOfPid(pid);
+    }
+
+    static bool Intersects(RECT a, RECT b) {
+        return a.Left < b.Right && a.Right > b.Left && a.Top < b.Bottom && a.Bottom > b.Top;
+    }
+
+    static bool Contains(RECT a, RECT b) {
+        return a.Left <= b.Left && a.Right >= b.Right && a.Top <= b.Top && a.Bottom >= b.Bottom;
+    }
+
+    static RECT Intersect(RECT a, RECT b) {
+        RECT r = new RECT();
+        r.Left = Math.Max(a.Left, b.Left);
+        r.Top = Math.Max(a.Top, b.Top);
+        r.Right = Math.Min(a.Right, b.Right);
+        r.Bottom = Math.Min(a.Bottom, b.Bottom);
+        return r;
+    }
+
+    static long Area(RECT r) {
+        long w = (long)r.Right - r.Left;
+        long h = (long)r.Bottom - r.Top;
+        return w <= 0 || h <= 0 ? 0 : w * h;
+    }
+
+    static string CheckOcclusion(IntPtr target, RECT region) {
+        IntPtr h = GetTopWindow(IntPtr.Zero);
+        // Inspect every higher-z top-level window, not just foreground ownership.
+        // No same-process, WS_EX_TRANSPARENT, or own-overlay exemption: translucent
+        // or mouse-transparent windows can still paint unrelated content.
+        for (int i = 0; h != IntPtr.Zero && i < 512; i++, h = GetWindow(h, 2)) {
+            if (h == target) return "";
+            if (!IsWindowVisible(h) || IsIconic(h)) continue;
+            RECT bounds;
+            if (DwmGetWindowAttribute(h, 9, out bounds, Marshal.SizeOf(typeof(RECT))) != 0
+                && !GetWindowRect(h, out bounds)) return "visibility_unknown";
+            if (!Intersects(bounds, region)) continue;
+            int cloaked;
+            if (DwmGetWindowAttribute(h, 14, out cloaked, sizeof(int)) == 0 && cloaked != 0) continue;
+            return "target_covered";
+        }
+        return "visibility_unknown";
+    }
+
+    public static WindowSample ValidateWindow(string titleRegex, string processName, long lockedHwnd, uint lockedPid, uint lockedThread) {
+        WindowSample s = new WindowSample();
+        IntPtr foreground = GetForegroundWindow();
+        s.Foreground = foreground.ToInt64();
+        s.Hwnd = lockedHwnd;
+        if (string.IsNullOrWhiteSpace(titleRegex) && string.IsNullOrWhiteSpace(processName)) {
+            s.Reason = "selector_required"; return s;
+        }
+        IntPtr target = lockedHwnd == 0 ? foreground : new IntPtr(lockedHwnd);
+        if (target == IntPtr.Zero || !IsWindow(target)) {
+            s.Reason = lockedHwnd == 0 ? "foreground_unavailable" : "target_gone"; return s;
+        }
+        s.Thread = GetWindowThreadProcessId(target, out s.Pid);
+        s.Title = WindowText(target);
+        s.Proc = ProcessNameOfPid(s.Pid);
+        if (lockedHwnd != 0 && (s.Pid != lockedPid || s.Thread != lockedThread)) {
+            s.Pid = 0; s.Title = ""; s.Proc = "";
+            s.Reason = "target_replaced"; return s;
+        }
+        if ((!string.IsNullOrWhiteSpace(titleRegex) && !Regex.IsMatch(s.Title, titleRegex, RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(100)))
+            || (!string.IsNullOrWhiteSpace(processName) && !MatchesProcess(s.Proc, processName.Trim()))) {
+            if (lockedHwnd == 0) { s.Pid = 0; s.Title = ""; s.Proc = ""; }
+            s.Reason = "target_mismatch"; return s;
+        }
+        s.Hwnd = target.ToInt64();
+        if (s.Thread == 0 || s.Pid == 0 || s.Proc.Length == 0) { s.Reason = "identity_unknown"; return s; }
+        if (IsIconic(target)) { s.Reason = "target_minimized"; return s; }
+        if (!IsWindowVisible(target)) { s.Reason = "target_hidden"; return s; }
+        if (!perMonitorDpi) { s.Reason = "dpi_unknown"; return s; }
+        int cloak;
+        RECT visible, client;
+        POINT origin = new POINT(), end = new POINT();
+        if (DwmGetWindowAttribute(target, 14, out cloak, sizeof(int)) != 0
+            || DwmGetWindowAttribute(target, 9, out visible, Marshal.SizeOf(typeof(RECT))) != 0
+            || !GetClientRect(target, out client)) { s.Reason = "visibility_unknown"; return s; }
+        if (cloak != 0) { s.Reason = "target_hidden"; return s; }
+        // Layered, no-redirection and custom-shaped windows can expose underlying pixels.
+        if ((GetWindowLong(target, -20) & (0x80000 | 0x200000)) != 0) { s.Reason = "target_transparent"; return s; }
+        IntPtr shape = CreateRectRgn(0, 0, 0, 0);
+        if (shape == IntPtr.Zero) throw new InvalidOperationException("window region allocation failed");
+        try {
+            if (GetWindowRgn(target, shape) != 0) { s.Reason = "target_shaped"; return s; }
+        } finally { DeleteObject(shape); }
+        end.X = client.Right; end.Y = client.Bottom;
+        if (!ClientToScreen(target, ref origin) || !ClientToScreen(target, ref end)) {
+            s.Reason = "visibility_unknown"; return s;
+        }
+        // A small inset avoids composed/rounded outer edges on borderless Windows 11 windows.
+        RECT region = new RECT();
+        region.Left = Math.Max(visible.Left + 8, origin.X);
+        region.Top = Math.Max(visible.Top + 8, origin.Y);
+        region.Right = Math.Min(visible.Right - 8, end.X);
+        region.Bottom = Math.Min(visible.Bottom - 8, end.Y);
+        s.X = region.Left; s.Y = region.Top; s.W = region.Right - region.Left; s.H = region.Bottom - region.Top;
+        if (s.W < 64 || s.H < 64) { s.Reason = "target_too_small"; return s; }
+        IntPtr monitor = MonitorFromRect(ref region, 0);
+        MONITORINFO info = new MONITORINFO();
+        info.Size = Marshal.SizeOf(typeof(MONITORINFO));
+        if (monitor == IntPtr.Zero || !GetMonitorInfo(monitor, ref info)) {
+            s.Reason = "target_offscreen"; return s;
+        }
+        // A maximized borderless window can exceed the monitor by a few pixels
+        // through DPI rounding, and a window can straddle two monitors. Capture
+        // the on-screen part instead of refusing the whole frame: the downstream
+        // dialogue band still sees the visible client area. Only a window that is
+        // mostly off-screen is rejected.
+        long whole = Area(region);
+        RECT onScreen = Intersect(region, info.Monitor);
+        long visibleArea = Area(onScreen);
+        if (visibleArea < 64 * 64 || visibleArea * 10 < whole * 9) {
+            s.Reason = "target_offscreen"; return s;
+        }
+        region = onScreen;
+        s.X = region.Left; s.Y = region.Top; s.W = region.Right - region.Left; s.H = region.Bottom - region.Top;
+        return s;
+    }
+
+    // Find a matching window even when another window is in front. Returns
+    // { hwnd, pid, thread } or null. Excluded titles (the host itself) are
+    // skipped, so a selector of process=msedge finds the browser tab.
+    public static long[] FindWindow(string titleRegex, string processName) {
+        Regex title = string.IsNullOrWhiteSpace(titleRegex)
+            ? null
+            : new Regex(titleRegex, RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(100));
+        string proc = (processName ?? "").Trim();
+        long[] found = null;
+        EnumWindows((hwnd, param) => {
+            if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return true;
+            string text = WindowText(hwnd);
+            if (title != null && !title.IsMatch(text)) return true;
+            string name = CachedProcessNameOf(hwnd);
+            if (proc.Length > 0 && !MatchesProcess(name, proc)) return true;
+            if (IsExcludedTitle(text) || IsExcludedTitle(name)) return true;
+            uint pid;
+            uint thread = GetWindowThreadProcessId(hwnd, out pid);
+            if (pid == 0 || thread == 0) return true;
+            found = new long[] { hwnd.ToInt64(), pid, thread };
+            return false;
+        }, IntPtr.Zero);
+        return found;
     }
 
     // Mask lookups run once per frame, so a per-hwnd name cache keeps them from
@@ -508,30 +642,6 @@ public static class Grabber
         name = ProcessNameOf(hwnd);
         if (name.Length > 0) procByHwnd[key] = name;
         return name;
-    }
-
-    /**
-     * A cached target handle is only reused while the window still exists, still
-     * has a usable rect, is not one of our own windows, and still matches the
-     * configured title/process rules. Otherwise the agent re-resolves it, which
-     * is what keeps "the first matching msedge window wins" from flipping to the
-     * chat window a moment later.
-     */
-    public static bool StillValid(IntPtr hwnd, string titleRegex, string processName) {
-        if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return false;
-        RECT r;
-        if (!GetWindowRect(hwnd, out r)) return false;
-        if (r.Right - r.Left <= 200 || r.Bottom - r.Top <= 150) return false;
-        string text = WindowText(hwnd);
-        if (IsExcludedTitle(text)) return false;
-        if (!string.IsNullOrEmpty(titleRegex)) {
-            try {
-                if (!Regex.IsMatch(text, titleRegex, RegexOptions.IgnoreCase)) return false;
-            } catch { return false; }
-        }
-        string proc = (processName ?? "").Trim();
-        if (proc.Length > 0 && !MatchesProcess(ProcessNameOf(hwnd), proc)) return false;
-        return true;
     }
 
     /**
@@ -590,21 +700,7 @@ public static class Grabber
         return GrabGridFromSurface(gw, gh);
     }
 
-    /** Bring a hidden or minimised window forward so a screen grab can see it. */
-    public static bool Raise(IntPtr hwnd) {
-        bool changed = false;
-        if (IsIconic(hwnd)) { ShowWindow(hwnd, 9); changed = true; }
-        if (!IsWindowVisible(hwnd)) { ShowWindow(hwnd, 5); changed = true; }
-        if (GetForegroundWindow() != hwnd) { SetForegroundWindow(hwnd); changed = true; }
-        return changed;
-    }
-
     public static IntPtr Foreground() { return GetForegroundWindow(); }
-
-    /** Restore the foreground window observed before a raise. */
-    public static void RestoreForeground(IntPtr hwnd) {
-        if (hwnd != IntPtr.Zero) SetForegroundWindow(hwnd);
-    }
 
     public static bool GetVirtualScreen(out int x, out int y, out int w, out int h) {
         x = GetSystemMetrics(76);      // SM_XVIRTUALSCREEN
@@ -614,15 +710,10 @@ public static class Grabber
         return w > 0 && h > 0;
     }
 
-    public static bool GetRect(IntPtr hwnd, out int x, out int y, out int w, out int h) {
-        x = 0; y = 0; w = 0; h = 0;
-        RECT r;
-        if (!GetWindowRect(hwnd, out r)) return false;
-        x = r.Left; y = r.Top; w = r.Right - r.Left; h = r.Bottom - r.Top;
-        return true;
-    }
+
 }
 '@
+# END SHARED CAPTURE NATIVE
 
 # ---- Windows built-in OCR (Windows.Media.Ocr) ------------------------------
 # Zero install: the engine ships with Windows and the machine already carries
@@ -699,24 +790,12 @@ function Invoke-OcrFile($path) {
 $stdout = [Console]::Out
 
 $state = @{
-    running = $false
-    hwnd = [IntPtr]::Zero
-    title = ''
-    proc = ''
-    lock = $true
-    masks = @()
-    region = $null
-    fps = 8
-    gridW = 64
-    gridH = 36
-    tolerance = 12
-    frames = 0
-    startedAt = 0.0
-    previous = $null
-    previous2 = $null
-    lastDiff = 0.0
-    raised = $false
-    previousForeground = [IntPtr]::Zero
+    running = $false; once = $false; mode = 'screen'; status = 'idle'; reason = ''
+    title = ''; proc = ''; lock = $true; lockedWindow = $null; observed = $null
+    masks = @(); region = $null
+    fps = 8; gridW = 64; gridH = 36; tolerance = 12
+    frames = 0; startedAt = 0; previous = $null; previous2 = $null; lastDiff = 0.0
+    surface = $null; sampleId = 0; announced = ''
 }
 
 function Emit($obj) {
@@ -724,96 +803,160 @@ function Emit($obj) {
     $stdout.Flush()
 }
 
-function Get-WindowBounds($hwnd) {
-    $x = 0; $y = 0; $ww = 0; $hh = 0
-    [void][Grabber]::GetRect($hwnd, [ref]$x, [ref]$y, [ref]$ww, [ref]$hh)
-    return @{ x = $x; y = $y; w = $ww; h = $hh }
+function With-Provenance($obj) {
+    $observed = $state.observed
+    $surface = $state.surface
+    $obj.captureStatus = $state.status
+    $obj.captureReason = $state.reason
+    $obj.sourceMode = $state.mode
+    $obj.hwnd = if ($null -ne $observed) { $observed.Hwnd } else { 0 }
+    $obj.title = if ($null -ne $observed) { $observed.Title } else { '' }
+    $obj.proc = if ($null -ne $observed) { $observed.Proc } else { '' }
+    $obj.pid = if ($null -ne $observed) { $observed.Pid } else { 0 }
+    $obj.foreground = if ($null -ne $observed) { $observed.Foreground } else { 0 }
+    $obj.sampleId = if ($null -ne $surface) { $surface.id } else { 0 }
+    $obj.sampledAt = if ($null -ne $surface) { $surface.at } else { 0 }
+    $obj.x = if ($null -ne $observed) { $observed.X } else { 0 }
+    $obj.y = if ($null -ne $observed) { $observed.Y } else { 0 }
+    $obj.sourceW = if ($null -ne $observed) { $observed.W } else { 0 }
+    $obj.sourceH = if ($null -ne $observed) { $observed.H } else { 0 }
+    if (-not $obj.ContainsKey('w')) { $obj.w = $obj.sourceW }
+    if (-not $obj.ContainsKey('h')) { $obj.h = $obj.sourceH }
+    return $obj
+}
+
+function Publish-Transition() {
+    $message = With-Provenance @{ ev = 'captureStatus'; running = $state.running }
+    $key = "$($message.captureStatus):$($message.captureReason):$($message.hwnd):$($message.foreground)"
+    if ($state.announced -ne $key) {
+        $state.announced = $key
+        Emit $message
+    }
+}
+
+function Invalidate-Sample($reason, $status = 'blocked') {
+    $state.surface = $null
+    $state.previous = $null
+    $state.previous2 = $null
+    $state.status = $status
+    $state.reason = $reason
 }
 
 function Resolve-Target() {
-    if ($null -ne $state.region) {
-        $state.hwnd = [IntPtr]::Zero
-        return @{
-            x = [int]$state.region[0]; y = [int]$state.region[1]
-            w = [int]$state.region[2]; h = [int]$state.region[3]
+    if ($state.mode -eq 'window') {
+        $locked = $state.lockedWindow
+        if ($null -eq $locked) {
+            # Find the configured window even when another window is in front;
+            # capture never waits for a particular foreground window.
+            $found = [Grabber]::FindWindow($state.title, $state.proc)
+            if ($null -ne $found -and @($found).Count -ge 3) {
+                return [Grabber]::ValidateWindow($state.title, $state.proc, [long]$found[0], [uint32]$found[1], [uint32]$found[2])
+            }
+            return [Grabber]::ValidateWindow($state.title, $state.proc, 0, 0, 0)
         }
+        return [Grabber]::ValidateWindow($state.title, $state.proc, $locked.Hwnd, $locked.Pid, $locked.Thread)
     }
-    if ($state.title -eq '' -and $state.proc -eq '') {
-        $state.hwnd = [IntPtr]::Zero
-        $vx = 0; $vy = 0; $vw = 0; $vh = 0
-        [void][Grabber]::GetVirtualScreen([ref]$vx, [ref]$vy, [ref]$vw, [ref]$vh)
-        return @{ x = $vx; y = $vy; w = $vw; h = $vh }
+    $s = New-Object 'Grabber+WindowSample'
+    $s.Foreground = [Grabber]::Foreground().ToInt64()
+    if ($state.mode -eq 'region') {
+        $s.X = [int]$state.region[0]; $s.Y = [int]$state.region[1]
+        $s.W = [int]$state.region[2]; $s.H = [int]$state.region[3]
+    } else {
+        $x = 0; $y = 0; $w = 0; $h = 0
+        [void][Grabber]::GetVirtualScreen([ref]$x, [ref]$y, [ref]$w, [ref]$h)
+        $s.X = $x; $s.Y = $y; $s.W = $w; $s.H = $h
     }
-
-    # Locked handle first. Two windows can match the same process rule (the game
-    # in one msedge window, the DSH chat in another), and re-resolving every time
-    # means the capture follows whatever is in front. The cache is only trusted
-    # while the window still exists and still matches the rule.
-    if ($state.lock -and $state.hwnd -ne [IntPtr]::Zero) {
-        if ([Grabber]::StillValid($state.hwnd, $state.title, $state.proc)) {
-            return Get-WindowBounds $state.hwnd
-        }
-        $state.hwnd = [IntPtr]::Zero
-    }
-
-    $w = 0; $h = 0
-    $hwnd = [IntPtr][Grabber]::FindWindow($state.title, $state.proc, [ref]$w, [ref]$h)
-    if ($hwnd -eq [IntPtr]::Zero) {
-        throw "no visible window matched title='$($state.title)' process='$($state.proc)'"
-    }
-    $state.hwnd = $hwnd
-    return Get-WindowBounds $hwnd
+    if ($s.W -le 0 -or $s.H -le 0) { throw 'invalid screen capture bounds' }
+    return $s
 }
 
-# Paint the configured mask windows black on the grabbed surface. The pet opens
-# a small always-on-top window for its bubble; without this the bubble (and the
-# previous reply inside it) is part of every frame the model sees. Mask rects are
-# re-resolved per call and simply skipped when the mask window is gone.
+# Masking is a visual preference for explicit desktop/region captures; window
+# mode leaves the pixels untouched because the window rect is already chosen.
 function Apply-Masks() {
-    if ($null -eq $state.masks -or $state.masks.Count -eq 0) { return }
+    if ($state.mode -eq 'window') { return }
     foreach ($mask in $state.masks) {
         try {
             $rects = [Grabber]::FindRects([string]$mask.title, [string]$mask.proc, 8)
-            # Convenience fallback: a proc-only rule that matches no process is
-            # almost always naming the window title instead. The shipped pet runs
-            # as an electron app whose window title starts with "dsh-pet", so the
-            # default rule `{ proc = "dsh-pet" }` would otherwise mask nothing.
             if ((@($rects).Count -eq 0) -and [string]$mask.title -eq '' -and [string]$mask.proc -ne '') {
                 $rects = [Grabber]::FindRects([string]$mask.proc, '', 8)
             }
-            if ($null -eq $rects) { continue }
             foreach ($r in $rects) {
                 if ($null -eq $r -or @($r).Count -lt 4) { continue }
                 [Grabber]::MaskRect([int]$r[0], [int]$r[1], [int]$r[2], [int]$r[3])
             }
-        } catch {
-            # A moved/closed mask window must never fail a capture.
-        }
+        } catch { }
     }
 }
 
-# Parse the optional mask list: [{ "title": "..." }] or [{ "proc": "dsh-pet" }].
-function Set-Masks($value) {
-    $state.masks = @()
-    if ($null -eq $value) { return }
-    foreach ($entry in @($value)) {
-        if ($null -eq $entry) { continue }
-        $t = if ($null -ne $entry.title) { [string]$entry.title } else { '' }
-        $p = if ($null -ne $entry.proc) { [string]$entry.proc } else { '' }
-        if ($t -ne '' -or $p -ne '') { $state.masks += @{ title = $t; proc = $p } }
+function Take-Sample() {
+    $old = $state.surface
+    $state.surface = $null
+    $before = Resolve-Target
+    $state.observed = $before
+    if ($before.Reason) { Invalidate-Sample $before.Reason; return $false }
+    [Grabber]::SetRegion($before.X, $before.Y, $before.W, $before.H)
+    $sampledAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $copied = [Grabber]::Grab()
+    if ($state.mode -eq 'window') {
+        $after = Resolve-Target
+        $state.observed = $after
+        if ($after.Reason) { Invalidate-Sample $after.Reason; return $false }
+        if (-not $before.SameTargetAndBounds($after)) { Invalidate-Sample 'target_changed'; return $false }
     }
+    if (-not $copied) { throw 'BitBlt failed' }
+    Apply-Masks
+    if ($null -ne $old -and -not $old.target.SameTargetAndBounds($before)) {
+        $state.previous = $null
+        $state.previous2 = $null
+    }
+    if ($state.mode -eq 'window' -and $state.lock -and $null -eq $state.lockedWindow) { $state.lockedWindow = $before }
+    $state.sampleId += 1
+    $state.surface = @{ target = $before; id = $state.sampleId; at = $sampledAt }
+    $state.observed = $before
+    $state.status = 'ok'; $state.reason = ''
+    return $true
+}
+
+# Check whether the retained bitmap still belongs to the current capture target.
+# No live recapture here. Optional exact IDs never silently select another frame.
+function Update-SurfaceValidity() {
+    if ($null -ne $state.surface -and $state.mode -eq 'window') {
+        $target = Resolve-Target
+        $state.observed = $target
+        if ($target.Reason) { Invalidate-Sample $target.Reason }
+        elseif (-not $state.surface.target.SameTargetAndBounds($target)) { Invalidate-Sample 'target_changed' }
+    }
+}
+
+function Test-Surface($command) {
+    Update-SurfaceValidity
+    if ($null -eq $state.surface) {
+        Publish-Transition
+        $failure = With-Provenance @{ ev = 'blocked'; id = $command.id; ok = $false }
+        if ($state.status -ne 'blocked') { $failure.captureStatus = 'blocked'; $failure.captureReason = 'no_sample' }
+        Emit $failure
+        return $false
+    }
+    if ($null -ne $command.sampleId -and [long]$command.sampleId -ne $state.surface.id) {
+        $failure = With-Provenance @{ ev = 'blocked'; id = $command.id; ok = $false }
+        $failure.captureStatus = 'blocked'; $failure.captureReason = 'sample_replaced'
+        Emit $failure
+        return $false
+    }
+    return $true
 }
 
 Emit @{ ev = 'ready'; pid = $PID }
-
 $frameInterval = 1000.0 / $state.fps
+$sampleClock = [System.Diagnostics.Stopwatch]::StartNew()
+$nextSampleAt = 0
 
 while ($true) {
     $command = $null
     if (Test-Path -LiteralPath $StateFile) {
         try {
-            $raw = Get-Content -LiteralPath $StateFile -Raw -ErrorAction Stop
-            Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue
+            $raw = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 -ErrorAction Stop
+            Remove-Item -LiteralPath $StateFile -Force -ErrorAction Stop
             if ($raw -and $raw.Trim().Length -gt 0) { $command = $raw | ConvertFrom-Json }
         } catch {
             $command = @{ cmd = 'bad'; msg = $_.Exception.Message }
@@ -830,202 +973,154 @@ while ($true) {
                 }
                 'start' {
                     $state.running = $false
-                    $state.title = if ($command.title) { [string]$command.title } else { '' }
-                    $state.proc = if ($command.proc) { [string]$command.proc } else { '' }
+                    Invalidate-Sample '' 'idle'
+                    $state.title = [string]$command.title; $state.proc = [string]$command.proc
                     $state.lock = if ($null -ne $command.lock) { [bool]$command.lock } else { $true }
-                    $state.hwnd = [IntPtr]::Zero
-                    Set-Masks $command.mask
+                    $state.lockedWindow = $null; $state.observed = $null; $state.announced = ''
+                    $state.masks = @($command.mask | Where-Object { $_ -and ($_.title -or $_.proc) })
                     $state.region = $command.region
+                    $mode = if ($command.mode) { $command.mode } else { $command.sourceMode }
+                    if ($mode -and $mode -notin @('window', 'screen', 'region')) { throw 'invalid capture mode' }
+                    if ($null -ne $state.region -or $mode -eq 'region') {
+                        if (@($state.region).Count -ne 4) { throw 'region must have four coordinates' }
+                        $state.mode = 'region'
+                    } elseif ($mode) { $state.mode = $mode }
+                    elseif ($state.title -or $state.proc) { $state.mode = 'window' }
+                    else { throw 'explicit capture mode required without a window selector' }
+                    $state.once = $command.once -eq $true
                     $state.fps = if ($command.fps) { [math]::Max(1, [math]::Min(30, [int]$command.fps)) } else { 8 }
-                    if ($command.grid) {
-                        $state.gridW = [int]$command.grid[0]
-                        $state.gridH = [int]$command.grid[1]
-                    }
+                    $state.gridW = if ($command.grid) { [int]$command.grid[0] } else { 64 }
+                    $state.gridH = if ($command.grid) { [int]$command.grid[1] } else { 36 }
+                    if ($state.gridW -lt 1 -or $state.gridW -gt 512 -or $state.gridH -lt 1 -or $state.gridH -gt 512) { throw 'invalid capture grid' }
                     $state.tolerance = if ($null -ne $command.tolerance) { [int]$command.tolerance } else { 12 }
                     $frameInterval = 1000.0 / $state.fps
-                    $target = Resolve-Target
-                    if ($command.raise -and $state.hwnd -ne [IntPtr]::Zero) {
-                        $state.previousForeground = [Grabber]::Foreground()
-                        $state.raised = [Grabber]::Raise($state.hwnd)
-                        if ($state.raised) {
-                            Start-Sleep -Milliseconds 650
-                            # The rect changes when a minimised window returns.
-                            $target = Resolve-Target
-                        }
-                    }
-                    [Grabber]::SetRegion($target.x, $target.y, $target.w, $target.h)
-                    [void][Grabber]::Grab()
-                    Apply-Masks
-                    if ($state.masks.Count -gt 0) {
-                        $state.previous = [Grabber]::GridFromSurface($state.gridW, $state.gridH)
-                    } else {
-                        $state.previous = [Grabber]::GrabGrid($state.gridW, $state.gridH)
-                    }
-                    # No "two samples back" yet: the first frame cannot be a flash return.
-                    $state.previous2 = $null
-                    $state.frames = 0
+                    $state.frames = 0; $state.lastDiff = 0.0
                     $state.startedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-                    $content = [math]::Round([Grabber]::NonBlackShare(), 3)
-                    if ($content -lt 0.02) {
-                        throw 'captured region is almost entirely black — the target window may be minimised, hidden, or in exclusive fullscreen'
+                    $content = 0
+                    if (Take-Sample) {
+                        $state.previous = [Grabber]::GridFromSurface($state.gridW, $state.gridH)
+                        $content = [math]::Round([Grabber]::NonBlackShare(), 3)
                     }
                     $state.running = $true
-                    Emit @{
-                        ev = 'started'; id = $id; hwnd = $state.hwnd.ToInt64()
-                        title = [Grabber]::WindowText($state.hwnd)
-                        x = $target.x; y = $target.y; w = $target.w; h = $target.h
+                    $nextSampleAt = $sampleClock.ElapsedMilliseconds + $frameInterval
+                    Emit (With-Provenance @{
+                        ev = 'started'; id = $id; running = $true
                         grid = @($state.gridW, $state.gridH); fps = $state.fps; content = $content
-                        locked = ($state.hwnd -ne [IntPtr]::Zero)
-                        masks = @($state.masks | ForEach-Object { @{ title = $_.title; proc = $_.proc } })
-                    }
+                        locked = ($null -ne $state.lockedWindow)
+                        masks = @($state.masks)
+                    })
+                    Publish-Transition
                 }
                 'stop' {
                     $state.running = $false
-                    if ($state.raised) {
-                        [Grabber]::RestoreForeground($state.previousForeground)
-                        $state.raised = $false
-                        $state.previousForeground = [IntPtr]::Zero
-                    }
-                    Emit @{ ev = 'stopped'; id = $id; frames = $state.frames }
+                    Invalidate-Sample '' 'idle'
+                    $state.observed = $null
+                    $state.lockedWindow = $null
+                    Emit (With-Provenance @{ ev = 'stopped'; id = $id; frames = $state.frames })
                 }
-                'save' {
-                    if (-not $state.running) { [void][Grabber]::Grab() }
-                    Apply-Masks
+                { $_ -in 'save', 'saveband', 'ocr', 'profile' } {
+                    if (-not (Test-Surface $command)) { break }
                     $path = [string]$command.path
                     $maxWidth = if ($command.maxWidth) { [int]$command.maxWidth } else { 0 }
-                    $crop = $command.crop -eq $true
-                    $outW = 0
-                    $outH = 0
+                    $outW = 0; $outH = 0
                     $rect = @($command.rect)
-                    if ($null -ne $command.rect -and $rect.Count -eq 4) {
-                        # Explicit pixel rect wins over the letterbox auto-crop.
-                        $ok = [Grabber]::SavePngRect(
-                            $path,
-                            [int]$rect[0], [int]$rect[1], [int]$rect[2], [int]$rect[3],
-                            $maxWidth, [ref]$outW, [ref]$outH)
-                        $mode = 'rect'
-                    } else {
-                        $ok = [Grabber]::SavePng($path, $maxWidth, $crop, [ref]$outW, [ref]$outH)
-                        $mode = 'full'
-                    }
-                    $bytes = 0
-                    if ($ok -and (Test-Path -LiteralPath $path)) { $bytes = (Get-Item -LiteralPath $path).Length }
-                    Emit @{
-                        ev = 'saved'; id = $id; ok = $ok; path = $path; bytes = $bytes
-                        w = $outW; h = $outH; cropped = $crop; mode = $mode
-                        content = [math]::Round([Grabber]::NonBlackShare(), 3)
+                    $crop = $command.crop -eq $true
+                    switch ($command.cmd) {
+                        { $_ -in 'save', 'saveband' } {
+                            if ($null -ne $command.rect -and $rect.Count -eq 4) {
+                                $ok = [Grabber]::SavePngRect($path, [int]$rect[0], [int]$rect[1], [int]$rect[2], [int]$rect[3], $maxWidth, [ref]$outW, [ref]$outH)
+                                $saveMode = 'rect'
+                            } elseif ($command.cmd -eq 'saveband') {
+                                $top = if ($null -ne $command.top) { [double]$command.top } else { 0.55 }
+                                $bottom = if ($null -ne $command.bottom) { [double]$command.bottom } else { 1.0 }
+                                $ok = [Grabber]::SavePngBand($path, $top, $bottom, $maxWidth, [ref]$outW, [ref]$outH)
+                                $saveMode = 'band'
+                            } else {
+                                $ok = [Grabber]::SavePng($path, $maxWidth, $crop, [ref]$outW, [ref]$outH)
+                                $saveMode = 'full'
+                            }
+                            if (-not $ok) { throw 'cannot copy sampled surface to output PNG' }
+                            Emit (With-Provenance @{
+                                ev = if ($command.cmd -eq 'save') { 'saved' } else { 'saveband' }
+                                id = $id; ok = $true; path = $path; bytes = (Get-Item -LiteralPath $path).Length
+                                w = $outW; h = $outH; cropped = $crop; mode = $saveMode
+                                content = [math]::Round([Grabber]::NonBlackShare(), 3)
+                            })
+                        }
+                        'ocr' {
+                            $tempPath = Join-Path $env:TEMP ("dsh-gc-ocr-" + $PID + ".png")
+                            try {
+                                if (-not [Grabber]::SavePng($tempPath, 0, $false, [ref]$outW, [ref]$outH)) { throw 'cannot copy sampled surface for OCR' }
+                                $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+                                $ocr = Invoke-OcrFile $tempPath
+                                Emit (With-Provenance @{ ev = 'ocr'; id = $id; ok = $true; ms = $stopwatch.ElapsedMilliseconds; w = $outW; h = $outH; lines = $ocr.lines })
+                            } finally {
+                                Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+                            }
+                        }
+                        'profile' {
+                            $bx = 0; $by = 0; $bw = 0; $bh = 0
+                            $ok = [Grabber]::ContentBounds([ref]$bx, [ref]$by, [ref]$bw, [ref]$bh)
+                            $response = With-Provenance @{
+                                ev = 'profile'; id = $id; row = @([Grabber]::RowLit()); col = @([Grabber]::ColLit())
+                                ok = $ok; w = $bw; h = $bh
+                            }
+                            $response.x = $bx; $response.y = $by
+                            Emit $response
+                        }
                     }
                 }
-                'saveband' {
-                    if (-not $state.running) { [void][Grabber]::Grab() }
-                    Apply-Masks
-                    $maxWidth = if ($command.maxWidth) { [int]$command.maxWidth } else { 0 }
-                    $outW = 0
-                    $outH = 0
-                    $rect = @($command.rect)
-                    if ($null -ne $command.rect -and $rect.Count -eq 4) {
-                        $ok = [Grabber]::SavePngRect(
-                            [string]$command.path,
-                            [int]$rect[0], [int]$rect[1], [int]$rect[2], [int]$rect[3],
-                            $maxWidth, [ref]$outW, [ref]$outH)
-                        $mode = 'rect'
-                    } else {
-                        $top = if ($null -ne $command.top) { [double]$command.top } else { 0.55 }
-                        $bottom = if ($null -ne $command.bottom) { [double]$command.bottom } else { 1.0 }
-                        $ok = [Grabber]::SavePngBand([string]$command.path, $top, $bottom, $maxWidth, [ref]$outW, [ref]$outH)
-                        $mode = 'band'
-                    }
-                    Emit @{ ev = 'saveband'; id = $id; ok = $ok; path = [string]$command.path; w = $outW; h = $outH; mode = $mode }
-                }                'ocr' {
-                    if (-not $state.running) { [void][Grabber]::Grab() }
-                    Apply-Masks
-                    $tempPath = Join-Path $env:TEMP ("dsh-gc-ocr-" + $PID + ".png")
-                    $outW = 0
-                    $outH = 0
-                    $ok = [Grabber]::SavePng($tempPath, 0, $false, [ref]$outW, [ref]$outH)
-                    $lines = @()
-                    $ms = 0
-                    if ($ok) {
-                        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-                        $ocr = Invoke-OcrFile $tempPath
-                        $ms = $stopwatch.ElapsedMilliseconds
-                        $lines = $ocr.lines
-                        Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
-                    }
-                    Emit @{ ev = 'ocr'; id = $id; ok = $ok; ms = $ms; w = $outW; h = $outH; lines = $lines }
-                }                'profile' {
-                    $bx = 0; $by = 0; $bw = 0; $bh = 0
-                    $ok = [Grabber]::ContentBounds([ref]$bx, [ref]$by, [ref]$bw, [ref]$bh)
-                    Emit @{
-                        ev = 'profile'; id = $id
-                        row = @([Grabber]::RowLit()); col = @([Grabber]::ColLit())
-                        ok = $ok; x = $bx; y = $by; w = $bw; h = $bh
-                    }
-                }                'status' {
-                    Emit @{
+                'status' {
+                    Update-SurfaceValidity
+                    if ($state.running) { Publish-Transition }
+                    Emit (With-Provenance @{
                         ev = 'status'; id = $id; running = $state.running; frames = $state.frames
-                        title = [Grabber]::WindowText($state.hwnd)
-                        fps = $state.fps; hwnd = $state.hwnd.ToInt64(); diff = $state.lastDiff
-                        locked = ($state.lock -and $state.hwnd -ne [IntPtr]::Zero)
+                        fps = $state.fps; diff = $state.lastDiff; locked = ($null -ne $state.lockedWindow)
                         masks = @($state.masks.Count)
                         secs = if ($state.startedAt -eq 0) { 0 } else { [math]::Round(([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $state.startedAt) / 1000, 1) }
-                    }
+                    })
                 }
-                default {
-                    Emit @{ ev = 'error'; id = $id; msg = "unknown command: $($command.cmd) $($command.msg)" }
-                }
+                default { throw "unknown command: $($command.cmd) $($command.msg)" }
             }
         } catch {
-            Emit @{ ev = 'error'; id = $id; msg = $_.Exception.Message }
+            if ($command.cmd -eq 'start') { Invalidate-Sample 'capture_failed' 'error' }
+            $failure = With-Provenance @{ ev = 'error'; id = $id; msg = $_.Exception.Message; ok = $false }
+            $failure.captureStatus = 'error'; $failure.captureReason = 'command_failed'
+            Emit $failure
         }
     }
 
-    if ($state.running) {
+    if ($state.running -and -not $state.once) {
+        # Poll the mailbox without taking a fresh sample for every command.
+        # In particular a save followed by saveband/OCR can use the same surface.
+        $wait = $nextSampleAt - $sampleClock.ElapsedMilliseconds
+        if ($wait -gt 0) {
+            if (-not (Test-Path -LiteralPath $StateFile)) { Start-Sleep -Milliseconds ([int][math]::Ceiling([math]::Min(15, $wait))) }
+            continue
+        }
         try {
+            $nextSampleAt = $sampleClock.ElapsedMilliseconds + $frameInterval
             $startedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-            if ([Grabber]::Grab()) {
-                Apply-Masks
-                if ($state.masks.Count -gt 0) {
-                    $grid = [Grabber]::GridFromSurface($state.gridW, $state.gridH)
-                } else {
-                    $grid = [Grabber]::GrabGrid($state.gridW, $state.gridH)
-                }
+            if (Take-Sample) {
+                $grid = [Grabber]::GridFromSurface($state.gridW, $state.gridH)
                 $state.lastDiff = [Grabber]::Diff($state.previous, $grid, $state.tolerance)
-                # Two extra numbers per frame, both nearly free while the grid is
-                # already in hand: the vertical shape of the change (so the host
-                # can tell a subtitle from a cut) and the distance to the sample
-                # two steps back (so a one-frame flash can be named as such).
                 $rows = [Grabber]::RowCounts($state.previous, $grid, $state.gridW, $state.gridH, $state.tolerance)
                 $back = if ($null -eq $state.previous2) { 1.0 } else { [Grabber]::Diff($state.previous2, $grid, $state.tolerance) }
                 $state.previous2 = $state.previous
                 $state.previous = $grid
                 $state.frames += 1
-                Emit @{
-                    ev = 'frame'; i = $state.frames
-                    diff = [math]::Round($state.lastDiff, 4)
-                    rows = @($rows); cols = $state.gridW
-                    back = [math]::Round($back, 4)
+                Publish-Transition
+                Emit (With-Provenance @{
+                    ev = 'frame'; i = $state.frames; diff = [math]::Round($state.lastDiff, 4)
+                    rows = @($rows); cols = $state.gridW; back = [math]::Round($back, 4)
                     ms = [int]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $startedAt)
-                }
-            } else {
-                $state.running = $false
-                Emit @{ ev = 'error'; id = 0; msg = 'BitBlt failed' }
-            }
-            $busy = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $startedAt
-            $sleep = [int]($frameInterval - $busy)
-            # Sleep in small slices and wake as soon as a command file appears:
-            # a plain Start-Sleep would make every save/stop wait up to one frame
-            # interval (half a second at 2 fps), which is most of a look's latency.
-            $slept = 0
-            while ($slept -lt $sleep -and -not (Test-Path -LiteralPath $StateFile)) {
-                Start-Sleep -Milliseconds 15
-                $slept += 15
-            }
+                })
+            } else { Publish-Transition }
         } catch {
             $state.running = $false
-            Emit @{ ev = 'error'; id = 0; msg = $_.Exception.Message }
+            Invalidate-Sample 'capture_failed' 'error'
+            Publish-Transition
+            Emit (With-Provenance @{ ev = 'error'; id = 0; msg = $_.Exception.Message })
         }
-    } else {
-        Start-Sleep -Milliseconds 40
-    }
+    } else { Start-Sleep -Milliseconds 40 }
 }

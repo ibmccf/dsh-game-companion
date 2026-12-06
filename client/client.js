@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min']
+    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min']
 
     const WAKE_PROMPT_PRESETS = {
       buddy: {
@@ -52,6 +52,33 @@ window.__ModuleLoader__.load({
 6. 不要剧透后续，不要列举整张场景布局，不要使用“画面/字幕/旁白显示”作为复述开头；可以用角色名、“你”或“他/她”自然指代。
 7. 惊吓段短促、认真，不开玩笑；职员表、菜单和纯过场默认回「无」。
 8. 值得说就以🐟开头；解谜线索以🧩开头；没什么值得说就只回「无」。`,
+      },
+    }
+
+    /**
+     * ASR 引擎选项与逐档说明。
+     *
+     * 这三档的失败原因完全不同（缺 Python venv / 缺远端服务 / 缺官方 bundle
+     * 或模型），说明放在「转写引擎」行的小问号里，不占版面；选错引擎是这条
+     * 通道最常见的问题，所以三档一次写全。
+     */
+    const ASR_ENGINE_OPTIONS = [
+      { value: 'faster-whisper', label: '本地 faster-whisper（有 GPU 时最准）' },
+      { value: 'http-api', label: '远端 HTTP API（OpenAI 兼容）' },
+      { value: 'dsh-speech', label: 'DSH 内置 SenseVoice（本机 CPU，零 Python）' },
+    ]
+    const ASR_ENGINE_NOTES = {
+      'faster-whisper': {
+        need: '要插件自带的 asr/venv 与 large-v3-turbo 权重，GPU 档另需 NVIDIA 驱动/cuDNN。',
+        advice: '有 N 卡首选：最准、支持热词；显存紧用 int8_float16。',
+      },
+      'http-api': {
+        need: '要一台 OpenAI 兼容 /v1/audio/transcriptions 服务，Key 只放环境变量。',
+        advice: '没 GPU、不想装 Python 时用；走网络，延迟与隐私看服务方。',
+      },
+      'dsh-speech': {
+        need: '要启用 DSH 官方「语音输入」bundle 并下完约 239 MB SenseVoice 模型；零 Python、零 GPU。',
+        advice: '零依赖备用：纯 CPU、不翻译（日语填 ja，拿不准 auto）、无热词/无置信度，与语音输入共用串行 worker。',
       },
     }
 
@@ -312,15 +339,27 @@ window.__ModuleLoader__.load({
       }
 
       const on = state.running === true
+      const paused = on && state.capture && state.capture.status !== 'ok'
+      const pauseReason = state.capture?.reason || ''
+      const reasonHints = {
+        own_window: '点完开关后切回视频窗口即可；若一直停在 DSH 自己，请把 DSH 移开或最小化。',
+        target_offscreen: '窗口有一部分在屏幕外；把它拖回同一显示器内，验证后会自动恢复。',
+        target_not_foreground: '请切回选中的窗口，验证后会自动恢复。',
+        target_covered: '有窗口盖住了目标；移开覆盖窗口后会自动恢复。',
+      }
+      const resumeHint = state.capture?.status === 'error' ? '采集不可用，请检查采集配置后重开盯屏。'
+        : reasonHints[pauseReason] || '请切回选中的窗口并移开覆盖，验证后将自动恢复。'
+      const targetLabel = state.capture?.title || state.capture?.proc || ''
       return h('button', {
         type: 'button',
         role: 'switch',
         'aria-checked': on,
-        'aria-label': on ? '关闭盯屏' : '开启盯屏',
+        'aria-label': paused ? '关闭盯屏（采集已暂停）' : on ? '关闭盯屏' : '开启盯屏',
         disabled: busy,
         title: state.error
           ? '盯屏状态读取失败：' + state.error
-          : (on ? '盯屏已开启 · 点击关闭' : '盯屏已关闭 · 点击开启陪玩'),
+          : paused ? '采集已暂停。' + resumeHint + (targetLabel ? ' 目标：' + targetLabel : '')
+            : (on ? '盯屏已开启' + (targetLabel ? ' · ' + targetLabel : '') + ' · 点击关闭' : '盯屏已关闭 · 点击开启陪玩'),
         onClick: toggle,
         style: {
           width: '100%',
@@ -340,19 +379,19 @@ window.__ModuleLoader__.load({
         },
       },
         h('span', {
-          style: { width: '8px', height: '8px', borderRadius: '50%', flex: 'none', background: on ? '#30a46c' : 'var(--dsw-alias-text-3, #9aa0a6)' },
+          style: { width: '8px', height: '8px', borderRadius: '50%', flex: 'none', background: on && !paused ? '#30a46c' : 'var(--dsw-alias-text-3, #9aa0a6)' },
         }),
         h('span', { style: { flex: 1 } }, '盯屏'),
         h('span', {
           style: {
             fontSize: '11px',
             fontWeight: 600,
-            color: on ? '#2f9e68' : text.secondary,
+            color: on && !paused ? '#2f9e68' : text.secondary,
             padding: '1px 6px',
             borderRadius: '999px',
-            background: on ? 'rgba(48,164,108,0.12)' : 'transparent',
+            background: on && !paused ? 'rgba(48,164,108,0.12)' : 'transparent',
           },
-        }, on ? '开' : '关'),
+        }, paused ? '暂停' : on ? '开' : '关'),
       )
     }
 
@@ -1042,7 +1081,7 @@ window.__ModuleLoader__.load({
                 onChange: (on) => update('puzzleOcrEnhance', on),
               })),
 
-            h(Row, { label: '回复字数上限', hint: '解谜要讲清一步推理，比陪看的一句话长；默认 120 字。' },
+            h(Row, { label: '回复字数上限', hint: '聊天里的解谜回复上限；桌宠仍按陪看硬上限 28 / 解谜 32 字显示。默认 120 字。' },
               h('input', {
                 type: 'number',
                 min: 40,
@@ -1487,26 +1526,35 @@ window.__ModuleLoader__.load({
             (draft.values.audioSource || '') !== '' ? h(AudioMeter) : null,
           )),
 
-        h(Row, { label: '语音转写（ASR）', hint: '把音频里的人声切成句子再转成文字。本地 faster-whisper 在 GPU 上约 0.6–1.4 秒/句；也可以接 OpenAI 兼容接口。' },
+        h(Row, { label: '使用此音源作为素材', hint: '窗口采集不会自动隔离声音；仅在确认音源属于目标时开启。关闭仍可看转写诊断。' },
+          h(Toggle, { label: '信任当前音源', checked: draft.values.trustAudioSource === true, disabled, onChange: (on) => update('trustAudioSource', on) })),
+
+        h(Row, { label: '语音转写（ASR）', hint: '把音频里的人声切成句子再转成文字。三档引擎：本地 faster-whisper（最准，要 Python/GPU）、远端 OpenAI 兼容接口、DSH 内置 SenseVoice（零依赖 CPU 备用）。' },
           h(Toggle, {
             label: '把语音转成文字',
             checked: (draft.values.asrEngine || '') !== '',
             disabled,
-            onChange: (on) => update('asrEngine', on ? (draft.values.asrEngine === 'http-api' ? 'http-api' : 'faster-whisper') : ''),
+            onChange: (on) => update('asrEngine', on
+              ? (['http-api', 'dsh-speech'].includes(draft.values.asrEngine) ? draft.values.asrEngine : 'faster-whisper')
+              : ''),
           })),
 
         (draft.values.asrEngine || '') !== ''
           ? h(Card, null,
-            h(Row, { label: '转写引擎', hint: '本地引擎离线可用，首次要加载模型；远端接口适合没 GPU 的机器。' },
+            h(Row, {
+              label: '转写引擎',
+              hint: '换引擎后要重新开关一次「盯屏」。'
+                + ASR_ENGINE_OPTIONS.map((option) => {
+                  const note = ASR_ENGINE_NOTES[option.value]
+                  return option.label + '：' + note.need + note.advice
+                }).join('　'),
+            },
               h('select', {
                 value: draft.values.asrEngine || 'faster-whisper',
                 disabled,
                 onChange: (event) => update('asrEngine', event.target.value),
                 style: inputStyle(disabled),
-              }, [
-                { value: 'faster-whisper', label: '本地 faster-whisper' },
-                { value: 'http-api', label: '远端 HTTP API' },
-              ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+              }, ASR_ENGINE_OPTIONS.map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
 
             (draft.values.asrEngine || '') === 'faster-whisper'
               ? h(Row, { label: '运行设备', hint: 'GPU 更快；显存不够或没装 CUDA 就用 CPU。int8 最省显存，float16 更准。' },
@@ -1568,48 +1616,59 @@ window.__ModuleLoader__.load({
                 }))
               : null,
 
-            h(Row, { label: '语言', hint: 'zh / ja / en，留空自动检测。' },
-              h('input', {
-                type: 'text',
-                value: String(draft.values.asrLanguage || ''),
-                placeholder: 'zh / ja / en，留空自动',
-                disabled,
-                onChange: (event) => update('asrLanguage', event.target.value),
-                style: inputStyle(disabled),
-              })))
+            h(Row, {
+              label: '语言',
+              hint: draft.values.asrEngine === 'dsh-speech'
+                ? 'dsh-speech 只认 auto / zh / en / yue / ja / ko，其他值会退回 auto；它不做翻译，日语台词请填 ja。'
+                : 'zh / ja / en，留空自动检测。',
+            },
+            h('input', {
+              type: 'text',
+              value: String(draft.values.asrLanguage || ''),
+              placeholder: draft.values.asrEngine === 'dsh-speech' ? 'auto / zh / ja / en / yue / ko' : 'zh / ja / en，留空自动',
+              disabled,
+              onChange: (event) => update('asrLanguage', event.target.value),
+              style: inputStyle(disabled),
+            })))
           : null,
 
-        (draft.values.asrEngine === 'faster-whisper' || draft.values.asrEngine === 'http-api')
+        ['faster-whisper', 'http-api', 'dsh-speech'].includes(draft.values.asrEngine)
           ? h(Card, null,
-            h(Row, { label: '热词', hint: '角色名和专有名词，逗号分隔。填了会被当成转写的初始提示，人名最不容易听错；也是自动记人物的线索。最多 20 个，每个至少 2 个字。' },
-              h('input', {
-                type: 'text',
-                value: String(draft.values.asrHotwords || ''),
-                placeholder: '例如：松崎小百合，唐天香',
-                disabled,
-                onChange: (event) => update('asrHotwords', event.target.value),
-                style: inputStyle(disabled),
-              })),
+            (draft.values.asrEngine === 'faster-whisper' || draft.values.asrEngine === 'http-api')
+              ? h(Row, { label: '热词', hint: '角色名和专有名词，逗号分隔。填了会被当成转写的初始提示，人名最不容易听错；也是自动记人物的线索。最多 20 个，每个至少 2 个字。（dsh-speech 不支持热词）' },
+                h('input', {
+                  type: 'text',
+                  value: String(draft.values.asrHotwords || ''),
+                  placeholder: '例如：松崎小百合，唐天香',
+                  disabled,
+                  onChange: (event) => update('asrHotwords', event.target.value),
+                  style: inputStyle(disabled),
+                }))
+              : null,
 
-            h(Row, { label: '按视频保存热词', hint: '开启后，热词保存在当前视频/游戏的记忆空间里，可用 game_memory action=hotwords 查看或修改；适合不同实况人名不同的场景。' },
-              h(Toggle, {
-                label: '当前视频独立热词',
-                checked: draft.values.asrHotwordsByVideo === true,
-                disabled,
-                onChange: (on) => update('asrHotwordsByVideo', on),
-              })),
+            (draft.values.asrEngine === 'faster-whisper' || draft.values.asrEngine === 'http-api')
+              ? h(Row, { label: '按视频保存热词', hint: '开启后，热词保存在当前视频/游戏的记忆空间里，可用 game_memory action=hotwords 查看或修改；适合不同实况人名不同的场景。' },
+                h(Toggle, {
+                  label: '当前视频独立热词',
+                  checked: draft.values.asrHotwordsByVideo === true,
+                  disabled,
+                  onChange: (on) => update('asrHotwordsByVideo', on),
+                }))
+              : null,
 
-            h(Row, { label: '转写置信度', hint: '低于此值的转写只作为上下文，标记为低置信度，不进入事实、线索或自动人物记忆。范围 0–1，默认 0.55。' },
-              h('input', {
-                type: 'number',
-                min: 0,
-                max: 1,
-                step: 0.05,
-                value: String(draft.values.asrMinConfidence ?? 0.55),
-                disabled,
-                onChange: (event) => update('asrMinConfidence', Number(event.target.value)),
-                style: inputStyle(disabled),
-              })),
+            (draft.values.asrEngine === 'faster-whisper' || draft.values.asrEngine === 'http-api')
+              ? h(Row, { label: '转写置信度', hint: '低于此值的转写只作为上下文，标记为低置信度，不进入事实、线索或自动人物记忆。范围 0–1，默认 0.55。（dsh-speech 不提供置信度）' },
+                h('input', {
+                  type: 'number',
+                  min: 0,
+                  max: 1,
+                  step: 0.05,
+                  value: String(draft.values.asrMinConfidence ?? 0.55),
+                  disabled,
+                  onChange: (event) => update('asrMinConfidence', Number(event.target.value)),
+                  style: inputStyle(disabled),
+                }))
+              : null,
 
             h(Row, { label: '静音判定', hint: 'auto 在装了 Silero 时用它（按人声切句，抗音乐和噪声）；energy 是旧的响度阈值。' },
               h('select', {
@@ -1653,13 +1712,15 @@ window.__ModuleLoader__.load({
                 onChange: (on) => update('asrSounds', on),
               })),
 
-            h(Row, { label: '编造过滤', hint: 'Whisper 遇到音乐和噪声会凭空写出句子（水印、循环音节）。打开后这类转写会被丢掉，不会伪装成台词。' },
-              h(Toggle, {
-                label: '丢掉像是编出来的转写',
-                checked: draft.values.asrArtifactFilter !== false,
-                disabled,
-                onChange: (on) => update('asrArtifactFilter', on),
-              })))
+            (draft.values.asrEngine === 'faster-whisper' || draft.values.asrEngine === 'http-api')
+              ? h(Row, { label: '编造过滤', hint: 'Whisper 遇到音乐和噪声会凭空写出句子（水印、循环音节）。打开后这类转写会被丢掉，不会伪装成台词。（dsh-speech 的文本由官方服务产出，这一档不经过此处过滤）' },
+                h(Toggle, {
+                  label: '丢掉像是编出来的转写',
+                  checked: draft.values.asrArtifactFilter !== false,
+                  disabled,
+                  onChange: (on) => update('asrArtifactFilter', on),
+                }))
+              : null)
 
           : null,
 
@@ -1872,13 +1933,13 @@ window.__ModuleLoader__.load({
                 style: inputStyle(disabled),
               })),
 
-            h(Row, { label: '气泡字数上限', hint: '一句话最多显示多少字，超出按句子断点裁掉，默认 120。' },
+            h(Row, { label: '气泡字数上限', hint: '一句话最多显示多少可见字符（16–28），超出按句子断点裁掉；陪看硬上限 28，解谜硬上限 32。' },
               h('input', {
                 type: 'number',
-                min: 20,
-                max: 300,
-                step: 10,
-                value: String(draft.values.petMaxChars ?? 120),
+                min: 16,
+                max: 28,
+                step: 1,
+                value: String(draft.values.petMaxChars ?? 28),
                 disabled,
                 onChange: (event) => update('petMaxChars', Number(event.target.value)),
                 style: inputStyle(disabled),
@@ -1900,16 +1961,35 @@ window.__ModuleLoader__.load({
                 onChange: (on) => update('petSpeak', on),
               })),
 
-            h(Row, { label: '吐槽模式', hint: '按台词主动吐槽：每攒够几句新台词就让我说一句，不受“只发有料的”限制。关闭则只在值得说时开口。' },
+            h(Row, { label: '全局影子运行', hint: '开启后，唤醒与吐槽都会照常组装并写入 wake-shadow / banter-shadow 决策日志，但不发送给模型、不播报；用于第一批调参后的无副作用对照。' },
+              h(Toggle, {
+                label: '只记录，不发送',
+                checked: draft.values.shadowMode === true,
+                disabled,
+                onChange: (on) => update('shadowMode', on),
+              })),
+
+            h(Row, { label: '吐槽模式', hint: '按台词：有对白才吐槽；按玩法事实：只对 HUD 中确认的事件开口，替代普通画面唤醒；关闭只停独立吐槽。' },
               h('select', {
-                value: draft.values.banterMode === 'lines' ? 'lines' : 'off',
+                value: ['lines', 'facts'].includes(draft.values.banterMode) ? draft.values.banterMode : 'off',
                 disabled,
                 onChange: (event) => update('banterMode', event.target.value),
                 style: inputStyle(disabled),
               }, [
                 { value: 'off', label: '关闭' },
                 { value: 'lines', label: '按台词吐槽' },
+                { value: 'facts', label: '按玩法事实（试验）' },
               ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+
+            draft.values.banterMode === 'facts' ? h(Card, null,
+              h(Row, { label: 'HUD 区域', hint: '填 x,y,w,h，相对于目标窗口客户区；框住波次、目标或结算文字。须用窗口模式、启用 OCR 和主动唤醒；事实模式替代普通画面唤醒。' },
+                h('input', { value: String(draft.values.hudRect || ''), placeholder: '0,0,800,180', disabled,
+                  onChange: (event) => update('hudRect', event.target.value), style: inputStyle(disabled) })),
+              h(Row, { label: '影子验证', hint: '只在决策日志的 fact-candidate / banter-shadow 记录识别结果与拟发送内容，不唤醒模型、不播报。' },
+                h(Toggle, { label: '影子验证', checked: draft.values.banterShadow === true, disabled, onChange: (on) => update('banterShadow', on) })),
+              h(Row, { label: '事实吐槽间隔（秒）' }, h('input', { type: 'number', min: 30, max: 600, step: 10,
+                value: String(draft.values.banterEverySec ?? 90), disabled,
+                onChange: (event) => update('banterEverySec', Number(event.target.value)), style: inputStyle(disabled) }))) : null,
 
             draft.values.banterMode === 'lines'
               ? h(Card, null,
@@ -2123,7 +2203,7 @@ window.__ModuleLoader__.load({
       if (next.ocrEngine !== 'windows' && next.ocrEngine !== 'off') next.ocrEngine = 'rapidocr'
       if (next.ocrLanguage === undefined) next.ocrLanguage = ''
       if (next.audioSource === undefined) next.audioSource = ''
-      if (next.asrEngine !== 'faster-whisper' && next.asrEngine !== 'http-api') next.asrEngine = ''
+      if (!['faster-whisper', 'http-api', 'dsh-speech'].includes(next.asrEngine)) next.asrEngine = ''
       if (next.asrModel === undefined) next.asrModel = ''
       if (next.asrDevice !== 'cpu') next.asrDevice = 'cuda'
       if (next.asrComputeType === undefined) next.asrComputeType = 'int8_float16'
@@ -2162,7 +2242,7 @@ window.__ModuleLoader__.load({
       if (next.petBackend === undefined) next.petBackend = 'off'
       if (next.petName === undefined) next.petName = 'main'
       if (!Number.isFinite(next.petDurationMs)) next.petDurationMs = 8000
-      if (!Number.isFinite(next.petMaxChars)) next.petMaxChars = 120
+      if (!Number.isFinite(next.petMaxChars)) next.petMaxChars = 28
       if (next.petOnlyMarked === undefined) next.petOnlyMarked = true
       if (next.petSpeak === undefined) next.petSpeak = true
       if (next.petAnimations === undefined) next.petAnimations = true
@@ -2263,14 +2343,16 @@ window.__ModuleLoader__.load({
         if (key === 'petBackend') value = ['dsh-pet', 'webhook'].includes(value) ? value : 'off'
         if (key === 'petName') value = String(value ?? '').trim() || 'main'
         if (key === 'petDurationMs') value = clamp(Number(value), 1000, 60000, 8000)
-        if (key === 'petMaxChars') value = clamp(Number(value), 20, 300, 120)
+        if (key === 'petMaxChars') value = clamp(Number(value), 16, 28, 28)
         if (key === 'petOnlyMarked') value = value !== false
         if (key === 'petSpeak') value = value !== false
         if (key === 'petAnimations') value = value !== false
         if (key === 'decisionLog') value = value !== false
         if (key === 'petWithFrame') value = value === true
         if (key === 'petEndpoint') value = String(value ?? '').trim()
-        if (key === 'banterMode') value = value === 'lines' ? 'lines' : 'off'
+        if (key === 'banterMode') value = ['lines', 'facts'].includes(value) ? value : 'off'
+        if (key === 'banterShadow' || key === 'shadowMode' || key === 'trustAudioSource') value = value === true
+        if (key === 'hudRect') value = String(value ?? '').trim()
         if (key === 'banterEverySec') value = clamp(Number(value), 30, 600, 90)
         if (key === 'banterWindowSec') value = clamp(Number(value), 10, 120, 30)
         if (key === 'banterTrigger') value = value === 'events' ? 'events' : 'lines'

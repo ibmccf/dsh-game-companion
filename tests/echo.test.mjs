@@ -2,7 +2,7 @@
  * Self-echo detection: the pet bubble is inside the captured window, and the pet
  * can also speak its line, so the model's own sentence comes back through OCR or
  * ASR. These cases are taken from what a real session produced (round 5,
- * `debrief-2026-12-05-synthesis/自听回声泄漏证据.csv`).
+ * `复盘与计划/debrief-2026-12-05-synthesis/自听回声泄漏证据.csv`).
  */
 
 import assert from 'node:assert/strict'

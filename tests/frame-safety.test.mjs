@@ -40,9 +40,9 @@ function bodyOf(name) {
 test('the flash branch declares `now` before it uses it', () => {
   const body = bodyOf('onAgentFrame')
   const decl = body.indexOf('const now = Date.now()')
-  const use = body.indexOf("noteScareNow(now, 'flash')")
+  const use = body.indexOf("noteScareSignal(now, 'flash')")
   assert.notEqual(decl, -1, 'onAgentFrame lost its `const now`')
-  assert.notEqual(use, -1, 'flash branch lost its scare call')
+  assert.notEqual(use, -1, 'flash branch lost its scare candidate call')
   assert.ok(decl < use, '`now` is used before its declaration — TDZ crash on white flash')
 })
 
@@ -69,6 +69,6 @@ test('background helpers are detached, not voided', () => {
   assert.match(source, /function detach\(task, label\) \{/)
   assert.match(source, /detach\(maybeNotify\(/)
   assert.match(source, /detach\(maybeBanter\(\)/)
-  assert.match(source, /detach\(petSay\(value\)/)
+  assert.match(source, /detach\(petSay\(value, receipt/)
   assert.match(source, /detach\(deliverScareReaction\(/)
 })

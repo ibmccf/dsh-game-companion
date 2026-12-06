@@ -38,9 +38,12 @@ import { spawn } from 'node:child_process'
 import { access, appendFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { CaptureAgent } from './lib/agent-client.js'
+import { createCaptureProvenance } from './lib/capture-provenance.js'
+import { composeFactMessage, createFactTracker } from './lib/banter-facts.js'
 import { composeBanterMessage } from './lib/banter.js'
 import { isNoiseLine as isChromeLine, scoreBeat } from './lib/banter-trigger.js'
 import { createPetQueue } from './lib/pet-queue.js'
+import { PET_FACT_CAP, PET_LINE_CAP, PET_PUZZLE_CAP, shapePetLine, speechPlan } from './lib/pet-contract.js'
 import { IDLE_ANIMATIONS, PET_MARKER, PUZZLE_MARKER, TAG_ANIMATIONS, TAG_HINT, splitMarker, splitTag } from './lib/pet-tag.js'
 import {
   appendEvent,
@@ -53,7 +56,8 @@ import {
   upsertCharacter,
   upsertThread,
 } from './lib/memory.js'
-import { isSelfEcho } from './lib/echo.js'
+import { createSelfEchoRing, isSelfEcho } from './lib/echo.js'
+import { clueEligibility, hasClueHostChrome } from './lib/clue-eligibility.js'
 import { cleanMemorySpace, memorySpaceFromVideoTitle } from './lib/memory-space.js'
 import { isClueLine, isFormatNoise, isHostUi } from './lib/text-filters.js'
 import { createCandidateTracker } from './lib/proper-noun.js'
@@ -69,9 +73,16 @@ import {
   resolveWakePolicy,
   wakeAllowed,
 } from './lib/overlay.js'
-import { extractClues } from './lib/clue-extract.js'
 import { extractNarrativeClues } from './lib/narrative-clue.js'
 import { classifyScene, isCreditsText, isMenuText } from './lib/scene-style.js'
+import { createSceneEvidence } from './lib/scene-evidence.js'
+import { isBoundaryState, sceneStateOf } from './lib/scene-state.js'
+import { createVisualEvents } from './lib/visual-events.js'
+import { createDeliveryLedger } from './lib/delivery-ledger.js'
+import { HINT_AUTH_TTL_MS, createPuzzleScope } from './lib/puzzle-scope.js'
+import { createSegmentTracker } from './lib/segment.js'
+import { createCast, speakerEvidence } from './lib/speaker.js'
+import { messageSourceKind, sessionMessageOf, userMessageOf } from './lib/session-event.js'
 import { createEvidenceStore } from './lib/evidence.js'
 import { isScanDue, scanIntervalMs } from './lib/scan.js'
 import { solve as solvePuzzleSpec, statusLabel as solverStatusLabel, validateSpec as validateSolverSpec, verify as verifyPuzzleSpec } from './lib/solver/index.mjs'
@@ -104,7 +115,8 @@ import {
   upsertPuzzle,
 } from './lib/puzzle-state.js'
 import { isScareMuted, isScareSound, isScareVoice, noteScare, pickScareReactionLine, scareReactionAllowed, tensionFromAudio } from './lib/scare.js'
-import { clampLine, deliveryTag, formatSpeechBlock, normalizeWakeReply } from './lib/wake-input.js'
+import { SCARE_FRAME_WINDOW_MS, createScareGate } from './lib/scare-gate.js'
+import { deliveryTag, formatSpeechBlock, normalizeWakeReply } from './lib/wake-input.js'
 import { WAKE_PROMPT_PRESETS, resolveWakePrompt, resolveWakePromptPreset } from './lib/wake-prompts.js'
 import { resolveCaptureRect } from './lib/capture-rect.js'
 import {
@@ -142,7 +154,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 44
+export const BUILD = 45
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -226,6 +238,7 @@ export const Config = z === undefined
     ocrServicePort: z.number().default(8765).volatile(),
     audioSource: z.string().default('').volatile(),
     audioServicePort: z.number().default(8766).volatile(),
+    /** '' off | 'faster-whisper' | 'http-api' | 'dsh-speech' (the Host's SenseVoice). */
     asrEngine: z.string().default('').volatile(),
     asrModel: z.string().default('').volatile(),
     asrDevice: z.string().default('cuda').volatile(),
@@ -285,7 +298,7 @@ export const Config = z === undefined
     petEndpoint: z.string().default('').volatile(),
     petName: z.string().default('main').volatile(),
     petDurationMs: z.number().default(8000).volatile(),
-    petMaxChars: z.number().default(120).volatile(),
+    petMaxChars: z.number().default(28).volatile(),
     petOnlyMarked: z.boolean().default(true).volatile(),
     petSpeak: z.boolean().default(true).volatile(),
     /** Let the pet act: trailing （吓）/（困）/… tags become dsh-pet animations. */
@@ -295,6 +308,11 @@ export const Config = z === undefined
     petWithFrame: z.boolean().default(false).volatile(),
     /** Banter mode: off, or 'lines' to react to the dialogue itself. */
     banterMode: z.string().default('off').volatile(),
+    hudRect: z.string().default('').volatile(),
+    banterShadow: z.boolean().default(false).volatile(),
+    /** Record would-send wakes/banter without delivering them (offline review). */
+    shadowMode: z.boolean().default(false).volatile(),
+    trustAudioSource: z.boolean().default(false).volatile(),
     banterEverySec: z.number().default(90).volatile(),
     banterWindowSec: z.number().default(30).volatile(),
     /** Beat rhythm: 'lines' (chatty) or 'events' (only when the moment scores). */
@@ -471,6 +489,8 @@ const WATCH_OUTPUT = {
     running: { type: 'boolean' },
     mode: { type: 'string' },
     actualWindowTitle: { type: 'string' },
+    capture: { type: 'object', additionalProperties: true },
+    memoryIdentity: { type: 'object', additionalProperties: true },
     samples: { type: 'integer' },
     changes: { type: 'integer' },
     cuts: { type: 'integer' },
@@ -607,12 +627,17 @@ const CONFIG_PARAMETERS = {
     petEndpoint: { type: 'string', description: 'Base URL for the pet backend. Empty means the local dsh-pet at http://127.0.0.1:<host port>.' },
     petName: { type: 'string', description: 'dsh-pet: which pet to address (default main).' },
     petDurationMs: { type: 'number', description: 'How long the pet keeps the line on screen, in milliseconds (1000–60000).' },
-    petMaxChars: { type: 'number', description: 'Longest line shown in the pet bubble, in characters (20–300). Longer replies are cut at a sentence boundary.' },
+    petMaxChars: { type: 'number', description: 'Longest line shown in the pet bubble, in visible characters (16–28). Longer replies are cut at a sentence boundary; the hard cap is 28 for watch lines and 32 for puzzle lines.' },
     petOnlyMarked: { type: 'boolean', description: 'Only show a wake reply on the pet when the model marked it worth telling (starts with 🐟). Off shows every reply.' },
     petSpeak: { type: 'boolean', description: 'Let the pet read the line aloud with its own TTS (dsh-pet supports `speak`).' },
     petAnimations: { type: 'boolean', description: 'Let the pet act: a trailing （吓）（困）（吃）（乐）（尬）（疑） on a line plays the matching dsh-pet animation, and an occasional 「无」 reply earns a thinking beat.' },
     petWithFrame: { type: 'boolean', description: 'Attach the newest frame to the pet line. Off by default: the player is already looking at that frame.' },
-    banterMode: { type: 'string', enum: ['off', 'lines'], description: 'Banter mode: off, or lines to react to the dialogue itself one beat at a time (independent of the worth-telling gate).' },
+    banterMode: { type: 'string', enum: ['off', 'lines', 'facts'], description: 'Off, dialogue lines, or confirmed HUD facts (replaces generic background reactions; use hudRect).' },
+    hudRect: { type: 'string', description: 'x,y,w,h of the facts HUD, relative to the window client area.' },
+    banterShadow: { type: 'boolean', description: 'Log facts and would-send decisions without sending.' },
+    shadowMode: { type: 'boolean', description: 'Shadow run: compose wakes and banter, log what would have been said, but never send it. Use for a first pass after tuning.' },
+    shadowMode: { type: 'boolean', description: 'Shadow run: compose wakes and banter, log what would have been said, but never send it. Use for a first pass after tuning.' },
+    trustAudioSource: { type: 'boolean', description: 'Use configured audio as story material only if you have verified it belongs to the capture target.' },
     banterEverySec: { type: 'number', description: 'Minimum gap between two banter beats, in seconds (30–600).' },
     banterWindowSec: { type: 'number', description: 'How much recent dialogue a beat is built from, in seconds (10–120).' },
     banterTrigger: { type: 'string', enum: ['lines', 'events'], description: 'Beat rhythm. lines = chatty: two lines of real dialogue is enough. events = quiet: the moment must clear banterMinScore (dialogue volume + picture change + a spike in the audio).' },
@@ -761,11 +786,16 @@ const watcher = {
   banterBusy: false,
   /** Identity of the beat whose answer will arrive next, so input and output pair up in the log. */
   beatSeq: 0,
-  activeBeatId: '',
   /** The last few lines the model actually said (banter or wake reply). */
   recentBanter: [],
   /** Current scene policy for reply style and auto-silence. */
-  scene: { kind: 'dialogue', until: 0, reason: '' },
+  scene: { kind: 'dialogue', state: 'narrative', until: 0, reason: '' },
+  /** Bumped on a real segment boundary (menu/credits/transition/external); queued pet lines from an older segment are dropped. */
+  segmentSeq: 0,
+  /** TTS is rate-limited/failing; skip speech but keep the bubble until this passes. */
+  petSpeakBackoffUntil: 0,
+  /** Last line actually sent to TTS; prevents a burst from tripping a provider 429. */
+  lastPetSpeakAt: 0,
   /**
    * Horror-puzzle state. Only touched while `puzzleMode()` is on; a watch-mode
    * session leaves it empty, which is what keeps the two products separate.
@@ -784,6 +814,9 @@ const watcher = {
     lastScareReactionAt: 0,
     scareReactionPending: false,
     scareReactionSeq: 0,
+    /** Last confirmed scare (the gate rejects visual-only candidates). */
+    lastConfirmedScareAt: 0,
+    lastConfirmedScareReason: '',
     lastNarrativeClueAt: 0,
     /** Coarse 0..1 tension, used to slow notices down instead of muting them. */
     tension: 0,
@@ -796,6 +829,8 @@ const watcher = {
     pendingNotice: null,
     lastNoticeSentAt: 0,
     lastPlayerAskAt: 0,
+    /** Message id of the latest real player ask; hint authorization needs it. */
+    lastPlayerAskId: '',
     lastPuzzleChangeAt: 0,
     /** Clue-line de-dupe, independent from the subtitle channel's seenLines. */
     seenClues: new Map(),
@@ -819,6 +854,11 @@ const watcher = {
   soundError: '',
   /** Last ASR status payload (vad engine, artifact count, tagger state). */
   asrInfo: null,
+  /**
+   * Last lines transcribed by the Host (dsh-speech). The sidecar's own event
+   * ring stays empty in that mode, so `game_speech status` reads this instead.
+   */
+  dshSpeechRecent: [],
   notifyAgent: null,
   notifyAt: 0,
   /** Last notice that actually carried data; the "did it look?" baseline. */
@@ -1102,7 +1142,12 @@ export function apply(ctx, rawConfig) {
     if (agentState.pending !== null) return agentState.pending
     agentState.pending = (async () => {
       const agent = new CaptureAgent()
-      agent.onError((message) => { watcher.error = message })
+      agent.onError((message) => {
+        watcher.error = message
+        if (watcher.runningAgent && /exited|closed/i.test(message)) {
+          noteCapture({ captureStatus: 'error', captureReason: 'native_agent_exited', sourceMode: watcher.settings?.mode })
+        }
+      })
       try {
         await agent.ensure()
       } catch (error) {
@@ -1125,6 +1170,7 @@ export function apply(ctx, rawConfig) {
       : null
     const masks = maskWindows().map((proc) => ({ proc }))
     return {
+      mode: target.mode,
       title: target.windowTitle,
       proc: target.processName,
       region: Array.isArray(region) && region.length === 4 && region.every(Number.isFinite) ? region : null,
@@ -1148,6 +1194,160 @@ export function apply(ctx, rawConfig) {
    * lib/capture-rect.js drops it and records why. `status`/`note` surface in
    * `game_watch status`.
    */
+  const captureScope = createCaptureProvenance()
+  const factTracker = createFactTracker()
+  const scareGate = createScareGate()
+  const sceneEvidence = createSceneEvidence()
+  const puzzleScope = createPuzzleScope()
+  const segmentTracker = createSegmentTracker()
+  const visualEvents = createVisualEvents()
+  const cast = createCast()
+  const selfSaid = createSelfEchoRing()
+  const suppressLog = new Map()
+  let captureLogKey = ''
+  let factsReadyAt = 0
+  let factsBusy = false
+  let hudAnchor = null
+  let activeDelivery = null
+  let companionTurnToken = null
+  const pendingDeliveries = createDeliveryLedger({ limit: 24 })
+  const captureToken = () => captureScope.token()
+  const captureValid = (token = captureToken()) => watcher.running && captureScope.valid(token)
+  const captureAccepted = (meta, token) => watcher.running && captureScope.accepts(meta, token)
+
+  /** Remove companion-authored messages that are still waiting in the inbox. */
+  function removeQueuedCompanionMessages() {
+    const inbox = watcher.notifyAgent?.inbox
+    if (typeof inbox?.remove !== 'function' || !Array.isArray(inbox.nextTurn)) return 0
+    let removed = 0
+    for (const message of [...inbox.nextTurn]) {
+      if (message?.source?.kind !== 'game-companion') continue
+      try {
+        inbox.remove(message.id)
+        pendingDeliveries.drop(message.id)
+        removed += 1
+      } catch {
+        /* already claimed by the driver */
+      }
+    }
+    return removed
+  }
+
+  /**
+   * A real player message wins over any automatic output that has not been
+   * delivered yet: drop the waiting bubble, the notice batch and the queued
+   * companion turns. Otherwise the player's answer competes with a stale wake
+   * (2026-12-05: auto lines and player turns interleaved by up to a minute).
+   */
+  function dropPendingAutoWork(reason = 'player-message') {
+    const dropped = petQueueFor().clear()
+    const queued = removeQueuedCompanionMessages()
+    stopNoticeQueue()
+    pendingDeliveries.clear()
+    activeDelivery = null
+    if (dropped !== null || queued > 0) {
+      void appendDecision({
+        t: Date.now(),
+        kind: 'player-interrupt',
+        reason,
+        droppedPet: dropped === null ? '' : String(dropped.text || '').slice(0, 60),
+        droppedQueued: queued,
+      })
+    }
+  }
+
+  function clearCaptureInputs() {
+    watcher.queue?.clear()
+    watcher.frames = []
+    watcher.lastSheet = null
+    watcher.lastPath = ''
+    watcher.lastFrameAt = 0
+    watcher.lastText = ''
+    watcher.textEvents = []
+    watcher.seenLines.clear()
+    watcher.mutedRepeats.clear()
+    watcher.repeatCounts.clear()
+    watcher.lastMotion = null
+    watcher.lastAudioTag = ''
+    watcher.audioEvents = []
+    watcher.dshSpeechRecent = []
+    watcher.linesSinceBanter = 0
+    watcher.peakMotion = 0
+    watcher.lastWakeAt = 0
+    activeDelivery = null
+    removeQueuedCompanionMessages()
+    pendingDeliveries.clear()
+    watcher.recentBanter = []
+    setScene('dialogue', 0)
+    watcher.segmentSeq = 0
+    watcher.petSpeakBackoffUntil = 0
+    watcher.lastPetSpeakAt = 0
+    scareGate.reset()
+    sceneEvidence.reset()
+    puzzleScope.reset()
+    segmentTracker.reset()
+    visualEvents.reset()
+    cast.reset()
+    nounTracker.reset()
+    autoCharacterHits.clear()
+    watcher.puzzle.lastPuzzleChangeAt = 0
+    watcher.puzzle.lastPuzzleChangeSource = null
+    watcher.puzzle.lastPlayerAskAt = 0
+    watcher.puzzle.lastPlayerAskId = ''
+    watcher.puzzle.scareReactionPending = false
+    watcher.puzzle.lastConfirmedScareAt = 0
+    watcher.puzzle.lastConfirmedScareReason = ''
+    watcher.puzzle.lastNarrativeClueAt = 0
+    watcher.puzzle.lastNoticeAt = 0
+    watcher.puzzle.scareUntil = 0
+    watcher.puzzle.tension = 0
+    stopNoticeQueue()
+    petQueueFor().clear()
+    factTracker.clear({ newRun: false })
+  }
+
+  function noteCapture(meta) {
+    if (!watcher.running) return
+    const before = captureScope.snapshot()
+    const { changed, state } = captureScope.update(meta)
+    if (state.status === 'ok') {
+      if (state.w > 0 && state.h > 0) agentState.dimension = { width: state.w, height: state.h }
+      if (before.status !== 'ok') watcher.error = ''
+    }
+    if (!changed) return
+    clearCaptureInputs()
+    if (state.status !== 'ok') {
+      // The window is covered, minimized or otherwise unverifiable: treat it as
+      // external UI so automatic lines stay quiet until capture is verified again.
+      setScene('external-ui', Date.now() + 5_000, state.reason || 'capture-blocked')
+    }
+    const logKey = [state.status, state.reason, state.hwnd, state.pid, state.title].join('|')
+    if (logKey !== captureLogKey) {
+      captureLogKey = logKey
+      void appendDecision({ t: Date.now(), kind: 'capture-source', gate: 'capture-provenance', ...state })
+    }
+    if (state.status === 'ok' && state.mode === 'window') {
+      const changedTarget = agentState.hwnd !== state.hwnd || agentState.pid !== state.pid
+        || (memoryByVideoTitle() && memorySpaceFromVideoTitle(agentState.title) !== memorySpaceFromVideoTitle(state.title))
+      agentState.hwnd = state.hwnd
+      agentState.pid = state.pid
+      if (changedTarget) {
+        factTracker.clear()
+        resetCaptureRectAnchor()
+        hudAnchor = null
+        const oldTitle = agentState.title
+        agentState.title = state.title
+        evidence.clear()
+        resetMemoryScopedState(oldTitle, state.title, 'verified-target')
+      } else {
+        agentState.title = state.title
+        if (!puzzleLoaded) queuePuzzleLoad()
+      }
+    } else if (state.status === 'ok' && before.status !== 'ok' && !puzzleLoaded) {
+      queuePuzzleLoad()
+    }
+  }
+
   const captureRectState = { anchor: null, status: 'off', note: '' }
 
   /** Re-anchor after a fresh start: the window may have moved or resized. */
@@ -1158,28 +1358,30 @@ export function apply(ctx, rawConfig) {
   }
 
   /** Save the agent's newest frame into the frames directory. */
-  async function saveFromAgent(agent, maxWidth) {
+  async function saveFromAgent(agent, maxWidth, sampleId, local = null) {
     const dir = framesDir()
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-    const path = join(dir, `frame-${stamp}.png`)
+    const path = join(dir, `frame-${stamp}-${randomUUID().slice(0, 8)}.png`)
     await mkdir(dir, { recursive: true })
-    const dimension = agentState.dimension
+    const dimension = local ? local.dimension : agentState.dimension
     const size = dimension && dimension.width > 0 && dimension.height > 0
       ? { width: dimension.width, height: dimension.height }
       : null
     const resolved = resolveCaptureRect({
-      rectString: String(readOption(config, 'captureRect', '')).trim(),
+      rectString: local ? '' : String(readOption(config, 'captureRect', '')).trim(),
       size,
-      anchor: captureRectState.anchor,
+      anchor: local ? null : captureRectState.anchor,
     })
-    captureRectState.anchor = resolved.anchor
-    captureRectState.status = resolved.status
-    captureRectState.note = resolved.note
+    if (!local) {
+      captureRectState.anchor = resolved.anchor
+      captureRectState.status = resolved.status
+      captureRectState.note = resolved.note
+    }
     const saved = resolved.rect === null
-      ? await agent.save(path, maxWidth, autoCropOption())
-      : await agent.save(path, maxWidth, false, { rect: resolved.rect })
+      ? await agent.save(path, maxWidth, autoCropOption(), { sampleId })
+      : await agent.save(path, maxWidth, false, { rect: resolved.rect, sampleId })
     if (!saved || saved.ok !== true) throw new Error('capture agent could not save the frame')
-    return { path, bytes: saved.bytes, content: saved.content, width: saved.w, height: saved.h }
+    return { path, bytes: saved.bytes, content: saved.content, width: saved.w, height: saved.h, capture: saved }
   }
 
   /** Compare text ignoring punctuation, spaces, and symbols. */
@@ -1271,17 +1473,24 @@ export function apply(ctx, rawConfig) {
    *
    * @returns {string[]} the lines actually accepted, oldest first
    */
-  function recordOcrLines(lines, at, label = 'band') {
+  function recordOcrLines(lines, at, label = 'band', frame = '') {
+    if (!captureValid()) return []
+    if (hasClueHostChrome(lines)) {
+      if (puzzleMode()) noteSuppress('ocr', 'host-chrome')
+      return []
+    }
     const accepted = []
     for (const raw of lines) {
       const text = normalizeText(String(raw && raw.text !== undefined ? raw.text : '')).trim().slice(0, 200)
-      if (text.length < 2) continue
+      if (text.length < 2 || dropSelfEcho(text, at, 'ocr')) continue
+      const eligibility = clueEligibility(text, { source: 'ocr', region: label, captureMode: watcher.settings?.mode, windowTitle: agentState.title })
+      if (['host-chrome', 'window-title', 'player-chrome'].includes(eligibility.reason)) continue
       // Puzzle overlay: a pure clue line is *copied* to the clue channel and then
       // falls through to the historical filters untouched. `2413` is still
       // format noise for the subtitle channel, exactly as before; it is only the
       // copy that survives, so the watch input stays byte-identical.
-      if (puzzleMode() && isClueLine(text)) {
-        recordClueLine(text, at, label, typeof raw.score === 'number' ? raw.score : 0)
+      if (puzzleMode() && (isClueLine(text) || eligibility.clues.some((clue) => clue.kind === 'date' && clue.value === text))) {
+        recordClueLine(text, at, label, typeof raw.score === 'number' ? raw.score : 0, { frame, eligibility })
       }
       // World model: a known room name in the line is evidence for "here". This
       // is additive and gated; it never changes the subtitle verdict.
@@ -1322,17 +1531,18 @@ export function apply(ctx, rawConfig) {
       const event = { text, at, band: label, hits: state.hits }
       // In puzzle mode a subtitle line is evidence too: "the game said X at
       // 14:02" must be checkable against a frame, exactly like a clue.
-      const lineEvidence = noteEvidence({
+      const lineEvidence = frame ? noteEvidence({
         t: at,
         source: 'ocr',
-        frame: watcher.lastPath,
+        frame,
         region: label,
         text,
         score: typeof raw.score === 'number' ? raw.score : 0,
         kind: 'line',
-      })
+      }) : ''
       if (lineEvidence !== '') {
         event.evId = lineEvidence
+        cast.observe({ text, at, evId: lineEvidence })
         maybeRecordNarrativeClue(text, lineEvidence, at, 'ocr')
       }
       if (watcher.queue !== null) watcher.queue.add('ocr', event)
@@ -1355,18 +1565,61 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
-   * Note a scare; only puzzle mode has a mute window.
+   * Note a possible scare as a candidate.
    *
-   * Watch mode keeps its old behaviour (a white flash is simply not an event), so
-   * this is a no-op there.
+   * 2026-12-05 review: a visual `flash` used to write the mute window and fire a
+   * scared line immediately. The retained frames show black narration, save
+   * menus and ordinary dialogue behind those flashes, while a real face cut was
+   * suppressed. The gate below decides whether the signal is allowed to become a
+   * scare; a candidate that is merely `insufficient` has no side effect at all.
    *
    * @param {number} at epoch ms
-   * @param {string} reason 'flash' | 'sound'
+   * @param {string} reason 'flash' | 'sound' | 'speech' | 'scene'
+   * @param {object} [options]
+   * @returns {object|null} the gate decision
    */
-  function noteScareNow(at, reason) {
-    if (!puzzleMode()) return
-    noteScare(watcher.puzzle, at, { sec: puzzleScareMuteSec(), reason })
-    scheduleScareReaction(at, reason)
+  function noteScareSignal(at, reason, options = {}) {
+    if (!puzzleMode()) return null
+    const frameAt = Number(watcher.lastFrameAt) || 0
+    const frameAge = frameAt > 0 ? Math.abs(Number(at) - frameAt) : null
+    // An expired scene policy is just narrative again: a stale "menu" must not
+    // reject scares for the rest of the session.
+    const sceneKind = watcher.scene.until > Number(at) ? watcher.scene.kind : 'narrative'
+    const decision = scareGate.observe({
+      at,
+      kind: reason,
+      sceneKind,
+      trustedAudio: observedAudioTrusted(),
+      soundIsScare: options.soundIsScare === true,
+      speechIsScare: options.speechIsScare === true,
+      hasFrame: frameAge !== null && frameAge <= SCARE_FRAME_WINDOW_MS,
+      frameAgeMs: frameAge,
+      segmentSeq: watcher.segmentSeq,
+    })
+    void appendDecision({
+      t: Date.now(),
+      kind: 'scare-candidate',
+      candidateId: decision.candidateId,
+      status: decision.status,
+      trigger: reason,
+      reason: decision.reason,
+      observedAt: at,
+      scene: sceneKind,
+      hasFrame: decision.hasFrame,
+      trustedAudio: decision.trustedAudio,
+      frameAgeMs: decision.frameAgeMs,
+    })
+    if (decision.status !== 'confirmed') return decision
+    noteScare(watcher.puzzle, at, { sec: puzzleScareMuteSec(), reason: decision.reason })
+    watcher.puzzle.lastConfirmedScareAt = at
+    watcher.puzzle.lastConfirmedScareReason = decision.reason
+    scheduleScareReaction(at, reason, decision.reason, decision.candidateId)
+    return decision
+  }
+
+  /** May a model `（吓）` tag play an animation right now (a confirmed scare)? */
+  function scareTagAllowed(at = Date.now()) {
+    return scareGate.tagAllowed(at, undefined, { segmentSeq: watcher.segmentSeq })
   }
 
   /** Is the companion inside a scare window right now (puzzle mode only)? */
@@ -1374,8 +1627,8 @@ export function apply(ctx, rawConfig) {
     return puzzleMode() && isScareMuted(watcher.puzzle, at)
   }
 
-  /** Schedule the one optional scared line + action after a jump scare. */
-  function scheduleScareReaction(at, reason) {
+  /** Schedule the one optional scared line + action after a confirmed scare. */
+  function scheduleScareReaction(at, trigger, reason, candidateId = '') {
     if (!puzzleScareReaction()) return
     const decision = scareReactionAllowed({
       enabled: true,
@@ -1385,72 +1638,80 @@ export function apply(ctx, rawConfig) {
     })
     if (!decision.allowed) {
       if (decision.reason !== 'disabled') {
-        void appendDecision({ t: Date.now(), kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: decision.reason })
+        void appendDecision({ t: Date.now(), kind: 'scare-reaction', candidateId, status: 'suppressed', trigger, reason: decision.reason })
       }
       return
     }
     if (petBackendKind() === 'off') {
-      void appendDecision({ t: Date.now(), kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: 'pet-off' })
+      void appendDecision({ t: Date.now(), kind: 'scare-reaction', candidateId, status: 'suppressed', trigger, reason: 'pet-off' })
       return
     }
     watcher.puzzle.lastScareReactionAt = at
     watcher.puzzle.scareReactionPending = true
     watcher.puzzle.scareReactionSeq += 1
     const seq = watcher.puzzle.scareReactionSeq
-    const generation = watcher.generation
+    const token = captureToken()
     const handle = setTimeout(() => {
       loopTimers.delete(handle)
+      if (!captureValid(token)) return
       watcher.puzzle.scareReactionPending = false
-      detach(deliverScareReaction(at, reason, seq, generation), 'scare-reaction')
+      detach(deliverScareReaction(at, trigger, seq, token, candidateId), 'scare-reaction')
     }, decision.delayMs)
     if (typeof handle.unref === 'function') handle.unref()
     loopTimers.add(handle)
   }
 
   /** Deliver one immediate scare reaction; normal scare mute still owns every other outlet. */
-  async function deliverScareReaction(at, reason, seq, generation) {
+  async function deliverScareReaction(at, trigger, seq, token, candidateId = '') {
     const now = Date.now()
-    if (!watcher.running || generation !== watcher.generation) return
+    if (!captureValid(token) || (banterMode() === 'facts' && banterShadow())) return
     if (!puzzleMode()) {
-      void appendDecision({ t: now, kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: 'mode-off' })
+      void appendDecision({ t: now, kind: 'scare-reaction', candidateId, status: 'suppressed', trigger, reason: 'mode-off' })
       return
     }
     if (!puzzleScareReaction()) {
-      void appendDecision({ t: now, kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: 'disabled' })
+      void appendDecision({ t: now, kind: 'scare-reaction', candidateId, status: 'suppressed', trigger, reason: 'disabled' })
       return
     }
     if (petBackendKind() === 'off') {
-      void appendDecision({ t: now, kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: 'pet-off' })
+      void appendDecision({ t: now, kind: 'scare-reaction', candidateId, status: 'suppressed', trigger, reason: 'pet-off' })
       return
     }
     if (watcher.puzzle.lastPlayerAskAt > 0 && now - watcher.puzzle.lastPlayerAskAt < 5_000) {
-      void appendDecision({ t: now, kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: 'player-ask' })
+      void appendDecision({ t: now, kind: 'scare-reaction', candidateId, status: 'suppressed', trigger, reason: 'player-ask' })
       return
     }
     const queue = petQueueFor().state(now)
     if (queue.showing || queue.pending !== null) {
-      void appendDecision({ t: now, kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: 'pet-busy' })
+      void appendDecision({ t: now, kind: 'scare-reaction', candidateId, status: 'suppressed', trigger, reason: 'pet-busy' })
       return
     }
-    const line = pickScareReactionLine(reason, seq, watcher.petLastText)
+    const line = pickScareReactionLine(trigger, seq, watcher.petLastText)
+    if (shadowMode()) {
+      void appendDecision({ t: now, kind: 'scare-shadow', candidateId, trigger, text: line })
+      return
+    }
     if (puzzleSpoilerGuard() && vault.size() > 0 && vault.leaks(line).leak) {
-      void appendDecision({ t: now, kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: 'spoiler' })
+      void appendDecision({ t: now, kind: 'scare-reaction', candidateId, status: 'suppressed', trigger, reason: 'spoiler' })
       return
     }
     const anim = petAnimations() && petBackendKind() === 'dsh-pet' ? TAG_ANIMATIONS.吓 : null
-    const sent = await petSay(line)
+    // The line and the action travel together: the action is requested only
+    // after the bubble has been accepted, and a scare line is disposable after a
+    // few seconds.
+    const sent = await petSay(line, null, { animation: anim, limit: PET_LINE_CAP, priority: 4, ttlMs: 4_000 })
     if (!sent) {
-      void appendDecision({ t: now, kind: 'scare-reaction', status: 'suppressed', trigger: reason, reason: 'pet-send-failed' })
+      void appendDecision({ t: now, kind: 'scare-reaction', candidateId, status: 'suppressed', trigger, reason: 'pet-send-failed' })
       return
     }
     watcher.recentBanter.push(line)
     while (watcher.recentBanter.length > 5) watcher.recentBanter.shift()
-    if (anim) detach(sendPetAnim(anim), 'scare-reaction-anim')
     void appendDecision({
       t: Date.now(),
       kind: 'scare-reaction',
+      candidateId,
       status: 'sent',
-      trigger: reason,
+      trigger,
       text: line,
       marker: 'fish',
       anim,
@@ -1473,19 +1734,27 @@ export function apply(ctx, rawConfig) {
    * @param {string} [options.frame] frame path to cite (defaults to the newest frame)
    */
   function recordClueLine(text, at, label = 'band', score = 0, options = {}) {
-    const extracted = extractClues(text)
+    if (!captureValid() || !puzzleLoaded || !canUseObservedMemory() || !options.frame) return
+    const verdict = options.eligibility || clueEligibility(text, {
+      source: 'scan', region: label, captureMode: watcher.settings?.mode, windowTitle: agentState.title,
+    })
+    if (!verdict.eligible) return
+    const extracted = verdict.clues
     // One evidence entry per line: the clue values share the same moment and the
     // same frame, and an id per value would triple the log for one observation.
     const evidenceEntry = evidence.add({
       t: at,
       source: 'ocr',
-      frame: String(options.frame || watcher.lastPath || ''),
+      frame: options.frame,
       region: label,
       text,
       score,
       kind: 'clue',
     })
     void appendEvidenceLog(evidenceEntry)
+    if (extracted.length === 0 && verdict.reason === 'narrative') {
+      maybeRecordNarrativeClue(text, evidenceEntry.evId, at, 'ocr')
+    }
     const clues = []
     for (const clue of extracted) {
       watcher.puzzle.clueSeq += 1
@@ -1534,6 +1803,7 @@ export function apply(ctx, rawConfig) {
       // Only a fresh observation counts as a puzzle event for `defer`; otherwise
       // a clue that stays on screen would keep banter muted indefinitely.
       watcher.puzzle.lastPuzzleChangeAt = at
+      watcher.puzzle.lastPuzzleChangeSource = { kind: 'structured', evId: evidenceEntry.evId }
       if (watcher.puzzle.seenClues.size > 200) {
         for (const [key, stamp] of watcher.puzzle.seenClues) {
           if (at - stamp > CLUE_REPEAT_WINDOW_MS * 4) watcher.puzzle.seenClues.delete(key)
@@ -1579,7 +1849,10 @@ export function apply(ctx, rawConfig) {
 
   /** Capture strong story facts as text clues without turning every line into one. */
   function maybeRecordNarrativeClue(text, evId, at, source) {
-    if (!puzzleMode() || evId === '' || isHostUi(text) || isChromeLine(text) || isCreditsText(text) || isMenuText(text)) return
+    if (!puzzleMode() || !puzzleLoaded || !captureValid() || !canUseObservedMemory() || evId === '' || isHostUi(text) || isChromeLine(text) || isCreditsText(text) || isMenuText(text)) return
+    if (source === 'asr' && !observedAudioTrusted()) return
+    const verdict = clueEligibility(text, { source, captureMode: watcher.settings?.mode, windowTitle: agentState.title })
+    if (['host-chrome', 'window-title', 'player-chrome'].includes(verdict.reason)) return
     if (at - watcher.puzzle.lastNarrativeClueAt < NARRATIVE_CLUE_GAP_MS) return
     const found = extractNarrativeClues(text)
     if (found.length === 0) return
@@ -1600,6 +1873,7 @@ export function apply(ctx, rawConfig) {
     if (created.length === 0) return
     watcher.puzzle.lastNarrativeClueAt = at
     watcher.puzzle.lastPuzzleChangeAt = at
+    watcher.puzzle.lastPuzzleChangeSource = { kind: 'narrative', evId }
     void savePuzzleState('narrative-clue')
     void appendDecision({
       t: Date.now(),
@@ -1614,11 +1888,18 @@ export function apply(ctx, rawConfig) {
   /** Record one suppressed watch action; nothing is ever dropped silently. */
   function noteSuppress(kind, reason) {
     watcher.puzzle.suppressed += 1
+    const now = Date.now()
+    const trigger = reason === 'policy:defer-puzzle' ? watcher.puzzle.lastPuzzleChangeSource : null
+    const key = [captureToken(), kind, reason, trigger?.evId || ''].join(':')
+    if (now - (suppressLog.get(key) ?? -Infinity) < 60_000) return
+    if (suppressLog.size >= 80) suppressLog.delete(suppressLog.keys().next().value)
+    suppressLog.set(key, now)
     void appendDecision({
       t: Date.now(),
       kind: 'puzzle-suppress',
       suppressed: String(kind || ''),
       reason: String(reason || ''),
+      ...(trigger ? { trigger } : {}),
       wakePolicy: puzzleWakePolicy(),
       banterPolicy: puzzleBanterPolicy(),
     })
@@ -1634,9 +1915,11 @@ export function apply(ctx, rawConfig) {
    * @param {string} text the player's message, when available
    * @param {number} [at]
    */
-  function notePlayerAsk(text, at = Date.now()) {
+  function notePlayerAsk(text, at = Date.now(), messageId = '') {
     watcher.puzzle.lastPlayerAskAt = at
-    void appendDecision({ t: at, kind: 'player-ask', chars: String(text || '').length })
+    watcher.puzzle.lastPlayerAskId = String(messageId || '')
+    puzzleScope.noteAsk({ messageId: watcher.puzzle.lastPlayerAskId, text: String(text || ''), at })
+    void appendDecision({ t: at, kind: 'player-ask', chars: String(text || '').length, hasMessageId: watcher.puzzle.lastPlayerAskId !== '' })
   }
 
   /**
@@ -1650,8 +1933,8 @@ export function apply(ctx, rawConfig) {
    * @param {{kind: string, text: string, options?: object, onSent?: Function, meta?: object}} candidate
    */
   function requestNotice(candidate) {
-    if (!puzzleMode()) return false
-    const entry = { ...candidate, at: Number(candidate.at) || Date.now() }
+    if (!puzzleMode() || !captureValid() || (banterMode() === 'facts' && banterShadow())) return false
+    const entry = { ...candidate, options: { token: captureToken(), ...candidate.options }, at: Number(candidate.at) || Date.now() }
     watcher.puzzle.pendingNotice = entry
     pendingNotices.push(entry)
     if (noticeTimer === null) {
@@ -1758,7 +2041,8 @@ export function apply(ctx, rawConfig) {
     requestNotice({
       kind: 'puzzle-notice',
       text: textOut,
-      meta: { values, evidenceIds },
+      ...(frameIsFresh ? { options: { withImage: true, textWithImage } } : {}),
+      meta: { values, evidenceIds, frameAttached: frameIsFresh, frameAgeMs: frameAge },
       onSent: () => {
         watcher.puzzle.lastNoticeAt = Date.now()
         void appendDecision({
@@ -1766,6 +2050,8 @@ export function apply(ctx, rawConfig) {
           kind: 'puzzle-notice',
           values,
           chars: textOut.length,
+          frameAttached: frameIsFresh,
+          frameAgeMs: frameAge,
         })
       },
     })
@@ -1832,6 +2118,12 @@ export function apply(ctx, rawConfig) {
         ...(event.emotion ? { emotion: event.emotion } : {}),
         ...(event.style ? { style: event.style } : {}),
         ...(Number.isFinite(Number(event.durSec)) ? { durSec: Number(event.durSec) } : {}),
+        // The wake gate needs to know how sure the transcriber was. Dropping
+        // these here made every line look equally trustworthy, so a 0.17
+        // fragment and a 0.92 line were injected the same way.
+        ...(Number.isFinite(Number(event.confidence)) ? { confidence: Number(event.confidence) } : {}),
+        ...(event.lowConfidence ? { lowConfidence: true } : {}),
+        ...(event.evId ? { evId: event.evId } : {}),
       })),
       // Text appearing is a motion event too, but counting it as "the picture
       // changed" is what made a quiet dialogue scene look busy.
@@ -1848,18 +2140,22 @@ export function apply(ctx, rawConfig) {
    * subtitle lives for ~2.6 s; stacking three moments into one call is the only
    * way to read all of them without paying three times.
    */
-  async function captureBand(agent, at) {
+  async function captureBand(agent, token) {
     const dir = framesDir()
     await mkdir(dir, { recursive: true })
     const path = join(dir, `ocr-band-${Date.now()}-${Math.random().toString(16).slice(2, 6)}.png`)
     const band = await agent.saveBand(path, bandOptions())
-    if (!band || band.ok !== true) throw new Error('could not save the OCR band')
-    watcher.ocrBands.push({ path, at })
+    if (!captureAccepted(band, token) || band.ok !== true) {
+      if (band?.ok) await rm(path, { force: true }).catch(() => {})
+      return null
+    }
+    const captured = { path, at: band.sampledAt, capture: band }
+    watcher.ocrBands.push(captured)
     while (watcher.ocrBands.length > keepOcrBands()) {
       const dropped = watcher.ocrBands.shift()
-      await rm(dropped.path, { force: true }).catch(() => {})
+      if (!watcher.pinnedFrames.has(dropped.path)) await rm(dropped.path, { force: true }).catch(() => {})
     }
-    return path
+    return captured
   }
 
   /** Delete the temporary OCR band images this instance wrote to the frames dir. */
@@ -1869,7 +2165,7 @@ export function apply(ctx, rawConfig) {
     try {
       const names = await readdir(dir)
       for (const name of names) {
-        if (!name.startsWith('ocr-band-')) continue
+        if (!name.startsWith('ocr-band-') || watcher.pinnedFrames.has(join(dir, name))) continue
         await rm(join(dir, name), { force: true }).catch(() => {})
       }
     } catch {
@@ -1878,15 +2174,21 @@ export function apply(ctx, rawConfig) {
   }
 
   /** OCR the newest band plus the recent ones, and record whatever survived. */
-  async function ocrAndRecord(agent, at) {
-    if (ocrEngine() === 'off') return []
+  async function ocrAndRecord(agent, token) {
+    if (ocrEngine() === 'off' || !captureValid(token)) return []
     if (ocrEngine() === 'windows') {
-      const ocr = await ocrFromAgent(agent)
-      return recordOcrLines(windowsDialogueLines(ocr.lines), at, 'windows')
+      const saved = puzzleMode() ? await saveFromAgent(agent, watcher.settings.maxWidth) : null
+      if (saved && !captureAccepted(saved.capture, token)) return []
+      const ocr = await ocrFromAgent(agent, saved?.capture.sampleId)
+      if (!captureAccepted(ocr.capture, token) || hasClueHostChrome(ocr.lines)) return []
+      const frame = saved?.capture.sampleId === ocr.capture.sampleId ? saved.path : ''
+      return recordOcrLines(windowsDialogueLines(ocr.lines), ocr.capture.sampledAt, 'windows', frame)
     }
-    await captureBand(agent, at)
+    const current = await captureBand(agent, token)
+    if (!current) return []
+    const at = current.at
     const batchSize = Math.max(1, Math.min(6, ocrBatchSize()))
-    const recent = watcher.ocrBands.filter((band) => at - band.at <= 3000).slice(-batchSize)
+    const recent = watcher.ocrBands.filter((band) => captureAccepted(band.capture, token) && at - band.at <= 3000).slice(-batchSize)
     const chosen = recent.length > 0 ? recent : watcher.ocrBands.slice(-1)
     let lines = []
     let batched = false
@@ -1907,16 +2209,18 @@ export function apply(ctx, rawConfig) {
         return {
           text: normalizeText(line && line.text !== undefined ? line.text : ''),
           score: line && typeof line.score === 'number' ? line.score : 0,
-          bandAt: chosen[index].at,
+          bandAt: chosen[index].at, bandPath: chosen[index].path,
         }
       })
       batched = true
     } catch (error) {
       // A batch that fails must not cost us the frame: fall back to one image.
       watcher.error = error instanceof Error ? error.message : String(error)
-      const ocr = await ocrWithRapid(agent)
-      lines = ocr.lines.map((line) => ({ ...line, bandAt: at }))
+      if (!captureValid(token)) return []
+      const ocr = await ocrSavedRegion(current.path)
+      lines = ocr.map((line) => ({ ...line, bandAt: at, bandPath: current.path }))
     }
+    if (!captureValid(token)) return []
     const usable = lines.filter((line) => line.text.length > 0 && (line.score === undefined || line.score >= 0.5))
     const groups = new Map()
     for (const line of usable) {
@@ -1926,7 +2230,8 @@ export function apply(ctx, rawConfig) {
     }
     const accepted = []
     for (const when of [...groups.keys()].sort((left, right) => left - right)) {
-      accepted.push(...recordOcrLines(groups.get(when), when, batched ? 'band' : 'band-single'))
+      const group = groups.get(when)
+      accepted.push(...recordOcrLines(group, when, batched ? 'band' : 'band-single', group[0].bandPath))
     }
     return accepted
   }
@@ -2112,11 +2417,11 @@ export function apply(ctx, rawConfig) {
   }
 
   /** OCR the current frame with the configured engine. */
-  async function ocrFrameText(agent) {
+  async function ocrFrameText(agent, sampleId) {
     const engine = ocrEngine()
     if (engine === 'off') return { ms: 0, lines: [] }
-    if (engine === 'rapidocr') return ocrWithRapid(agent)
-    return ocrFromAgent(agent)
+    if (engine === 'rapidocr') return ocrWithRapid(agent, sampleId)
+    return ocrFromAgent(agent, sampleId)
   }
 
   /** Strip the spaces Windows OCR inserts between CJK characters. */
@@ -2199,8 +2504,68 @@ export function apply(ctx, rawConfig) {
   const audioServicePort = () => Math.round(numberOption(readOption(config, 'audioServicePort', 8766), 1024, 65535, 8766))
   const audioUrl = () => `http://127.0.0.1:${audioServicePort()}`
 
-  /** Speech-to-text engine: '' (off), 'faster-whisper', or 'http-api'. */
-  const asrEngine = () => String(readOption(config, 'asrEngine', '')).toLowerCase()
+  /**
+   * Speech-to-text engine: '' (off), 'faster-whisper' (local CTranslate2),
+   * 'http-api' (OpenAI-compatible endpoint), or 'dsh-speech' (the Host's own
+   * SenseVoice service, shipped with the experimental voice-input bundle).
+   *
+   * 'dsh-speech' is the only engine whose transcription runs in this process:
+   * the Python sidecar still captures, cuts utterances and tags emotion, but it
+   * hands the WAV to us instead of transcribing it, and we call
+   * `ctx.speechToText.transcribe()` — the same local CPU worker the DSH voice
+   * input uses. Unknown values degrade to '' so a typo cannot start a channel
+   * whose engine nothing implements.
+   */
+  const ASR_ENGINE_WHISPER = 'faster-whisper'
+  const ASR_ENGINE_HTTP = 'http-api'
+  const ASR_ENGINE_DSH = 'dsh-speech'
+  const ASR_ENGINES = new Set([ASR_ENGINE_WHISPER, ASR_ENGINE_HTTP, ASR_ENGINE_DSH])
+  const asrEngine = () => {
+    const value = String(readOption(config, 'asrEngine', '')).trim().toLowerCase()
+    return ASR_ENGINES.has(value) ? value : ''
+  }
+  /**
+   * The Host's official SenseVoice service, when the voice-input bundle is mounted.
+   *
+   * `ctx.inject([...], cb)` is the optional-dependency form: the callback runs
+   * only while `speechToText` exists, and its disposer clears our handle when the
+   * bundle unloads, so a profile without voice input simply keeps this null
+   * instead of failing to load. The direct read is a fallback for the first
+   * moments before the injected fiber activates.
+   */
+  let dshSpeechServiceRef = null
+  function bindDshSpeechService() {
+    if (typeof ctx.inject !== 'function') return
+    try {
+      ctx.inject(['speechToText'], (child) => {
+        const service = child.speechToText
+        dshSpeechServiceRef = service && typeof service.resolve === 'function' && typeof service.transcribe === 'function'
+          ? service
+          : null
+        return () => { dshSpeechServiceRef = null }
+      })
+    } catch {
+      dshSpeechServiceRef = null
+    }
+  }
+  function speechToTextService() {
+    if (dshSpeechServiceRef !== null) return dshSpeechServiceRef
+    try {
+      const service = ctx.speechToText
+      return service && typeof service.resolve === 'function' && typeof service.transcribe === 'function'
+        ? service
+        : null
+    } catch {
+      return null
+    }
+  }
+  bindDshSpeechService()
+  /** DSH voice input advertises auto/zh/en/yue/ja/ko; anything else falls back to auto. */
+  const DSH_SPEECH_LANGUAGES = new Set(['auto', 'zh', 'en', 'yue', 'ja', 'ko'])
+  function dshSpeechLanguage() {
+    const value = String(readOption(config, 'asrLanguage', '')).trim().toLowerCase()
+    return DSH_SPEECH_LANGUAGES.has(value) ? value : 'auto'
+  }
   /**
    * Is the puzzle overlay enabled?
    *
@@ -2258,6 +2623,13 @@ export function apply(ctx, rawConfig) {
   let puzzleScanTimer = null
   /** Notice arbitration: a short batch window instead of two messages in one second. */
   const NOTICE_BATCH_MS = 250
+  /**
+   * How old the newest frame may be and still count as "the scene this clue
+   * appeared in". Frames are saved on change, so a quiet dialogue can leave the
+   * last one several seconds old; past this the picture is a different moment
+   * and attaching it would show the model the wrong room.
+   */
+  const PUZZLE_NOTICE_FRAME_MAX_AGE_MS = 15_000
   /** How long the same clue value is treated as still on screen (clue channel only). */
   const CLUE_REPEAT_WINDOW_MS = 3_000
   const pendingNotices = []
@@ -2327,9 +2699,9 @@ export function apply(ctx, rawConfig) {
   const vaultFile = () => join(puzzleDir(), 'answer-vault.json')
 
   /** Read the on-disk vault metadata, tolerating a missing file. */
-  async function readVaultMeta() {
+  async function readVaultMeta(dir = puzzleDir()) {
     try {
-      const parsed = JSON.parse(await readFile(vaultFile(), 'utf8'))
+      const parsed = JSON.parse(await readFile(join(dir, 'answer-vault.json'), 'utf8'))
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
     } catch {
       // missing / hand-edited: fall through to empty
@@ -2367,9 +2739,9 @@ export function apply(ctx, rawConfig) {
   let contentTypes = []
 
   /** Read rooms.json, which stores `{rooms, here}`; tolerate old/corrupt files. */
-  async function readWorldFile() {
+  async function readWorldFile(dir = puzzleDir()) {
     try {
-      const parsed = JSON.parse(await readFile(join(puzzleDir(), 'rooms.json'), 'utf8'))
+      const parsed = JSON.parse(await readFile(join(dir, 'rooms.json'), 'utf8'))
       if (parsed && Array.isArray(parsed.rooms)) {
         return {
           rooms: parsed.rooms.filter((room) => room && typeof room === 'object'),
@@ -2382,26 +2754,16 @@ export function apply(ctx, rawConfig) {
     return { rooms: [], here: '' }
   }
 
-  /** Load the world model + content records from disk. */
-  async function loadWorldState() {
-    const dir = puzzleDir()
-    const world = await readWorldFile()
-    worldState = {
-      rooms: world.rooms,
-      here: world.here,
-      items: await readPuzzleFile(dir, 'items.json'),
-    }
-    contentTypes = await readPuzzleFile(dir, 'content-types.json')
-  }
-
   /** Persist the world model + content records. */
   async function saveWorldState(reason = 'update') {
     try {
+      if (!canUseObservedMemory() || !puzzleLoaded) return
       const dir = puzzleDir()
+      const snapshot = [{ rooms: worldState.rooms, here: worldState.here }, worldState.items, contentTypes].map((value) => JSON.stringify(value, null, 2))
       await mkdir(dir, { recursive: true })
-      await writeFile(join(dir, 'rooms.json'), JSON.stringify({ rooms: worldState.rooms, here: worldState.here }, null, 2), 'utf8')
-      await writeFile(join(dir, 'items.json'), JSON.stringify(worldState.items, null, 2), 'utf8')
-      await writeFile(join(dir, 'content-types.json'), JSON.stringify(contentTypes, null, 2), 'utf8')
+      await writeFile(join(dir, 'rooms.json'), snapshot[0], 'utf8')
+      await writeFile(join(dir, 'items.json'), snapshot[1], 'utf8')
+      await writeFile(join(dir, 'content-types.json'), snapshot[2], 'utf8')
       void appendDecision({
         t: Date.now(),
         kind: 'world-save',
@@ -2436,6 +2798,7 @@ export function apply(ctx, rawConfig) {
       worldState.here = inferred.roomId
       void saveWorldState('here-observed')
       void appendDecision({ t: at, kind: 'world-here', roomId: inferred.roomId, confidence: inferred.confidence })
+      noteVisualCandidate('room', inferred.roomId, at)
     }
   }
 
@@ -2585,23 +2948,28 @@ export function apply(ctx, rawConfig) {
   /** Load the clue/puzzle tables and refresh the digest cache. */
   async function loadPuzzleState() {
     const dir = puzzleDir()
+    const legacy = legacyPuzzleDir()
+    const token = watcher.running ? captureToken() : null
     let clues = await readPuzzleFile(dir, 'clues.json')
     let puzzles = await readPuzzleFile(dir, 'puzzles.json')
     // Migration: builds before the overlay split stored both files directly under
     // <space>/puzzle/. Read them if the nested directory has nothing yet; the next
     // save writes the nested path and the old file is left untouched.
     if (clues.length === 0 && puzzles.length === 0) {
-      const legacy = legacyPuzzleDir()
       clues = await readPuzzleFile(legacy, 'clues.json')
       puzzles = await readPuzzleFile(legacy, 'puzzles.json')
     }
+    const [meta, world, items, types] = await Promise.all([
+      readVaultMeta(dir), readWorldFile(dir), readPuzzleFile(dir, 'items.json'), readPuzzleFile(dir, 'content-types.json'),
+    ])
+    if (dir !== puzzleDir() || (token !== null && !captureValid(token))) return puzzleState
     puzzleState = { clues, puzzles }
-    // Vault metadata follows the puzzle tables; the plaintext stays in memory only.
-    puzzleVaultMeta = await readVaultMeta()
+    puzzleVaultMeta = meta
     for (const puzzle of puzzleState.puzzles) {
       if (puzzle && puzzle.vault && puzzle.puzzleId) puzzleVaultMeta[puzzle.puzzleId] = puzzle.vault
     }
-    await loadWorldState()
+    worldState = { ...world, items }
+    contentTypes = types
     puzzleLoaded = true
     refreshPuzzleDigest()
     return puzzleState
@@ -2615,19 +2983,26 @@ export function apply(ctx, rawConfig) {
    * about the puzzle while the switch is off" from destroying the file.
    */
   async function ensurePuzzleLoaded() {
+    if (companionTurnToken !== null && !captureValid(companionTurnToken)) throw new Error('这个陪伴回合的采集目标已失效，请重试。')
+    if (!canUseObservedMemory()) throw new Error('采集来源或记忆空间未确认，请确认目标或手填屏幕模式的记忆空间。')
+    const token = captureToken()
     if (!puzzleLoaded) await loadPuzzleState()
+    if (watcher.running && (!captureValid(token) || !puzzleLoaded)) throw new Error('采集目标已切换，请重试。')
   }
 
   /** Persist the tables, refresh the digest cache, and keep one decision-log line. */
   async function savePuzzleState(reason = 'update') {
+    if (!canUseObservedMemory() || !puzzleLoaded) return
     refreshPuzzleDigest()
     watcher.puzzle.lastPuzzleChangeAt = Date.now()
+    if (reason !== 'clue-observed' && reason !== 'narrative-clue') watcher.puzzle.lastPuzzleChangeSource = { kind: reason }
     try {
       const dir = puzzleDir()
+      const snapshot = [puzzleState.clues, puzzleState.puzzles, puzzleVaultMeta].map((value) => JSON.stringify(value, null, 2))
       await mkdir(dir, { recursive: true })
-      await writeFile(join(dir, 'clues.json'), JSON.stringify(puzzleState.clues, null, 2), 'utf8')
-      await writeFile(join(dir, 'puzzles.json'), JSON.stringify(puzzleState.puzzles, null, 2), 'utf8')
-      await saveVaultMeta()
+      await writeFile(join(dir, 'clues.json'), snapshot[0], 'utf8')
+      await writeFile(join(dir, 'puzzles.json'), snapshot[1], 'utf8')
+      await writeFile(join(dir, 'answer-vault.json'), snapshot[2], 'utf8')
       void appendDecision({
         t: Date.now(),
         kind: 'puzzle-save',
@@ -2640,10 +3015,31 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  /** The puzzle currently in scope, with the level actually authorized. */
+  function currentPuzzleFocus() {
+    const scope = puzzleScope.snapshot().scope
+    if (!scope || !scope.puzzleId) return null
+    const puzzle = puzzleState.puzzles.find((row) => row.puzzleId === scope.puzzleId)
+    if (!puzzle) return null
+    const hint = puzzleScope.hintLevel({
+      puzzleId: puzzle.puzzleId,
+      segmentSeq: watcher.segmentSeq,
+      room: puzzle.location || '',
+      at: Date.now(),
+    })
+    return {
+      puzzleId: puzzle.puzzleId,
+      description: puzzle.description,
+      target: puzzle.target || '',
+      level: hint.level,
+      authorized: hint.authorized,
+    }
+  }
+
   /** Rebuild the cached `[谜题]` block. */
   function refreshPuzzleDigest() {
     try {
-      puzzleDigestCache = puzzleMode() ? formatPuzzleDigest(puzzleState) : ''
+      puzzleDigestCache = puzzleMode() ? formatPuzzleDigest(puzzleState, { focus: currentPuzzleFocus() }) : ''
     } catch {
       puzzleDigestCache = ''
     }
@@ -2749,7 +3145,7 @@ export function apply(ctx, rawConfig) {
   const petName = () => String(readOption(config, 'petName', 'main')).trim() || 'main'
   const petDurationMs = () => Math.round(numberOption(readOption(config, 'petDurationMs', 8000), 1000, 60000, 8000))
     /** Bubble length cap; a pet bubble is one glance, not a paragraph. */
-  const petMaxChars = () => Math.round(numberOption(readOption(config, 'petMaxChars', 120), 20, 300, 120))
+  const petMaxChars = () => Math.round(numberOption(readOption(config, 'petMaxChars', 28), 16, 28, 28))
   /** Only lines the model explicitly marked as worth telling reach the pet. */
   const petOnlyMarked = () => readOption(config, 'petOnlyMarked', true) !== false
   /** Let the pet read the line aloud through its own TTS. */
@@ -2760,7 +3156,14 @@ export function apply(ctx, rawConfig) {
   // ---- banter mode -------------------------------------------------------
   // "有料判断" keeps the pet quiet; banter is the opposite: it reacts to the
   // dialogue itself, one beat at a time. Off by default.
-  const banterMode = () => (String(readOption(config, 'banterMode', 'off')).toLowerCase() === 'lines' ? 'lines' : 'off')
+  const banterMode = () => {
+    const mode = String(readOption(config, 'banterMode', 'off')).toLowerCase()
+    return mode === 'lines' || mode === 'facts' ? mode : 'off'
+  }
+  const hudRect = () => String(readOption(config, 'hudRect', '')).trim()
+  const banterShadow = () => readOption(config, 'banterShadow', false) === true
+  /** Shadow run: compose, log, never deliver. */
+  const shadowMode = () => readOption(config, 'shadowMode', false) === true
   const banterEverySec = () => Math.round(numberOption(readOption(config, 'banterEverySec', 90), 30, 600, 90))
   const banterWindowSec = () => Math.round(numberOption(readOption(config, 'banterWindowSec', 30), 10, 120, 30))
   /** Beat rhythm: 'events' only when the moment scores high enough. */
@@ -2780,11 +3183,12 @@ export function apply(ctx, rawConfig) {
     // title; the puzzle layer nests under whatever story space is active here.
     const raw = String(readOption(config, 'memorySpace', '')).trim()
     if (raw !== '') return cleanMemorySpace(raw)
-    if (memoryByVideoTitle() && watcher.settings !== null && watcher.settings.mode === 'window' && agentState.title !== '') {
+    if (memoryByVideoTitle() && (watcher.settings?.mode === 'window' || (!watcher.running && agentState.title))) {
       const byTitle = memorySpaceFromVideoTitle(agentState.title)
       if (byTitle !== '') return byTitle
     }
-    const source = String(readOption(config, 'processName', '')).trim()
+    const source = (watcher.running && captureValid() ? captureScope.snapshot().proc : '')
+      || String(readOption(config, 'processName', '')).trim()
       || String(readOption(config, 'windowTitle', '')).trim()
       || 'default'
     return cleanMemorySpace(source)
@@ -2797,7 +3201,28 @@ export function apply(ctx, rawConfig) {
   /** Base directory: one subfolder per game or video. */
   const memoryDir = () => join(memoryRootDir(), memorySpace())
 
+  function memoryIdentity() {
+    const hand = String(readOption(config, 'memorySpace', '')).trim()
+    const source = captureScope.snapshot()
+    if (watcher.running && !captureValid()) return { space: '', basis: 'target-unconfirmed' }
+    if (hand) return { space: cleanMemorySpace(hand), basis: 'manual' }
+    if (watcher.running && source.mode !== 'window') return { space: '', basis: 'screen-needs-manual-space' }
+    if (watcher.running && !memoryByVideoTitle() && /^(?:msedge|chrome|firefox|chromium|brave|opera|vivaldi)(?:\.exe)?$/i.test(source.proc)) {
+      return { space: '', basis: 'browser-needs-title-or-manual-space' }
+    }
+    if (watcher.running && memoryByVideoTitle() && !source.title.trim()) return { space: '', basis: 'title-unconfirmed' }
+    return { space: memorySpace(), basis: memoryByVideoTitle() && agentState.title ? 'title' : source.proc ? 'process' : 'configured-target' }
+  }
+  const canUseObservedMemory = () => (!watcher.running || captureValid()) && memoryIdentity().space !== ''
   let memorySwitchChain = Promise.resolve()
+  function queuePuzzleLoad() {
+    if (!puzzleMode() || !canUseObservedMemory()) return Promise.resolve()
+    const token = captureToken()
+    memorySwitchChain = memorySwitchChain.then(() => {
+      if (captureValid(token) && !puzzleLoaded && canUseObservedMemory()) return loadPuzzleState()
+    }).catch((error) => { watcher.error = error instanceof Error ? error.message : String(error) })
+    return memorySwitchChain
+  }
 
   function stopTitlePoll() {
     if (titlePollTimer !== null) {
@@ -2806,48 +3231,6 @@ export function apply(ctx, rawConfig) {
       clearTimeout(handle)
       loopTimers.delete(handle)
     }
-  }
-
-  function armTitlePoll(delayMs = 3000) {
-    stopTitlePoll()
-    if (!memoryByVideoTitle() || !watcher.running || !watcher.runningAgent) return
-    const generation = watcher.generation
-    const handle = setTimeout(() => {
-      titlePollTimer = null
-      loopTimers.delete(handle)
-      if (!watcher.running || !memoryByVideoTitle() || generation !== watcher.generation || !watcher.runningAgent) return
-      detach(refreshWindowTitle().finally(() => armTitlePoll()), 'title-poll')
-    }, Math.max(500, Math.round(Number(delayMs) || 3000)))
-    if (typeof handle.unref === 'function') handle.unref()
-    titlePollTimer = handle
-    loopTimers.add(handle)
-  }
-
-  async function refreshWindowTitle(force = false) {
-    const agent = agentState.agent
-    if (agent === null || !watcher.runningAgent) return
-    try {
-      const status = await agent.status()
-      if (status && typeof status.title === 'string') noteWindowTitle(status.title, 'poll', force)
-    } catch {
-      /* title polling is best-effort; capture itself keeps running */
-    }
-  }
-
-  function noteWindowTitle(title, source = 'poll', force = false) {
-    const next = String(title === undefined || title === null ? '' : title).trim()
-    if (next === '' || (!force && next === agentState.title)) return
-    const previous = agentState.title
-    agentState.title = next
-    if (!memoryByVideoTitle()) return
-    if (String(readOption(config, 'memorySpace', '')).trim() !== '') return
-    if (previous === '' && !force) {
-      void appendDecision({ t: Date.now(), kind: 'memory-title', source, title: next, space: memorySpace() })
-      if (puzzleLoaded) resetMemoryScopedState('', next, source)
-      return
-    }
-    if (!force && memorySpaceFromVideoTitle(previous) === memorySpaceFromVideoTitle(next)) return
-    resetMemoryScopedState(previous, next, source)
   }
 
   function resetMemoryScopedState(previousTitle, nextTitle, reason = 'title-change') {
@@ -2861,7 +3244,16 @@ export function apply(ctx, rawConfig) {
       space,
     })
     nounTracker.reset()
-    watcher.scene = { kind: 'dialogue', until: 0, reason: '' }
+    setScene('dialogue', 0)
+    watcher.segmentSeq += 1
+    scareGate.reset()
+    sceneEvidence.reset()
+    puzzleScope.reset()
+    segmentTracker.reset()
+    visualEvents.reset()
+    watcher.puzzle.lastConfirmedScareAt = 0
+    watcher.puzzle.lastPlayerAskAt = 0
+    watcher.puzzle.lastPlayerAskId = ''
     autoCharacterSeen.clear()
     autoCharacterHits.clear()
     memoryWriteLog.length = 0
@@ -2887,9 +3279,7 @@ export function apply(ctx, rawConfig) {
       watcher.puzzle.lastPuzzleChangeAt = 0
       watcher.puzzle.pendingNotice = null
     }
-    memorySwitchChain = memorySwitchChain
-      .then(() => loadPuzzleState())
-      .catch((error) => { watcher.error = error instanceof Error ? error.message : String(error) })
+    if (watcher.running) void queuePuzzleLoad()
   }
 
   async function readMemoryFile(dir, name) {
@@ -2902,8 +3292,7 @@ export function apply(ctx, rawConfig) {
   }
 
   /** The whole space. Small by construction: caps live in lib/memory.js. */
-  async function loadMemory() {
-    const dir = memoryDir()
+  async function loadMemory(dir = memoryDir()) {
     let summary = null
     try {
       const parsed = JSON.parse(await readFile(join(dir, 'summary.json'), 'utf8'))
@@ -2938,9 +3327,12 @@ export function apply(ctx, rawConfig) {
 
   async function loadVideoHotwords() {
     activeVideoHotwords = ''
-    if (!asrHotwordsByVideo()) return
+    if (!asrHotwordsByVideo() || !canUseObservedMemory()) return
+    const dir = memoryDir()
+    const token = captureToken()
     try {
-      activeVideoHotwords = (await readFile(join(memoryDir(), 'hotwords.txt'), 'utf8')).trim().slice(0, 400)
+      const text = (await readFile(join(dir, 'hotwords.txt'), 'utf8')).trim().slice(0, 400)
+      if (dir === memoryDir() && (!watcher.running || captureValid(token))) activeVideoHotwords = text
     } catch {
       activeVideoHotwords = ''
     }
@@ -2964,8 +3356,7 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  async function saveMemory(state) {
-    const dir = memoryDir()
+  async function saveMemory(state, dir = memoryDir()) {
     await mkdir(dir, { recursive: true })
     await writeFile(join(dir, 'characters.json'), JSON.stringify(state.characters, null, 2), 'utf8')
     await writeFile(join(dir, 'threads.json'), JSON.stringify(state.threads, null, 2), 'utf8')
@@ -2975,9 +3366,12 @@ export function apply(ctx, rawConfig) {
 
   /** The digest that rides in front of every wake and banter message. */
   async function memoryDigest() {
-    if (!memoryEnabled()) return ''
+    if (!memoryEnabled() || !canUseObservedMemory()) return ''
+    const token = captureToken()
+    const dir = memoryDir()
     try {
-      return formatDigest(await loadMemory())
+      const state = await loadMemory(dir)
+      return captureValid(token) && dir === memoryDir() ? formatDigest(state) : ''
     } catch {
       return ''
     }
@@ -3141,6 +3535,7 @@ export function apply(ctx, rawConfig) {
       notifyUnlimited: key('notifyUnlimited') === true,
       notifyMaxPer10Min: key('notifyMaxPer10Min'),
       banterMode: String(key('banterMode') || 'off'),
+      hudRect: hudRect(), banterShadow: banterShadow(), shadowMode: shadowMode(), trustAudioSource: observedAudioTrusted(),
       banterTrigger: String(key('banterTrigger') || ''),
       banterEverySec: key('banterEverySec'),
       banterWindowSec: key('banterWindowSec'),
@@ -3194,8 +3589,7 @@ export function apply(ctx, rawConfig) {
   /** A short id per wake/banter beat, so an input and its answer share one. */
   function nextBeatId() {
     watcher.beatSeq += 1
-    watcher.activeBeatId = 'b-' + String(watcher.beatSeq).padStart(4, '0')
-    return watcher.activeBeatId
+    return 'b-' + String(watcher.beatSeq).padStart(4, '0')
   }
 
   /**
@@ -3218,25 +3612,6 @@ export function apply(ctx, rawConfig) {
       return '未设置 captureRect：桌宠气泡会被拍进画面，并可能在下一轮被 OCR 当成台词。'
     }
     return ''
-  }
-
-  // Configuration drift is invisible after the fact: round 5 lost window capture
-  // and the ASR hotwords between rounds and nothing recorded when or why. The
-  // configuration page re-applies the plugin rather than calling a tool, so the
-  // comparison has to live here. This runs after the accessors above are bound.
-  try {
-    const applied = configSnapshot()
-    if (lastAppliedSnapshot === null) {
-      void appendDecision({ t: Date.now(), kind: 'config', source: 'load', values: applied })
-    } else {
-      const drift = diffSnapshot(lastAppliedSnapshot, applied)
-      if (drift.changed.length > 0) {
-        void appendDecision({ t: Date.now(), kind: 'config-change', source: 'apply', ...drift })
-      }
-    }
-    lastAppliedSnapshot = applied
-  } catch {
-    /* logging is best-effort */
   }
 
   /**
@@ -3268,11 +3643,15 @@ export function apply(ctx, rawConfig) {
    *
    * @returns {Promise<{ok: boolean, reason?: string, created?: boolean, suspected?: string, closed?: boolean}>}
    */
-  async function applyMemoryWrite(input, expectedSpace = '') {
+  async function applyMemoryWrite(input, expectedSpace = '', token = null) {
     if (!memoryEnabled()) return { ok: false, reason: 'memory is off' }
-    if (expectedSpace !== '' && expectedSpace !== memorySpace()) return { ok: false, reason: 'memory space switched' }
-    const state = await loadMemory()
-    if (expectedSpace !== '' && expectedSpace !== memorySpace()) return { ok: false, reason: 'memory space switched' }
+    if (!canUseObservedMemory()) return { ok: false, reason: '采集来源或记忆空间未确认，暂停写入' }
+    if (token === null && watcher.running) token = captureToken()
+    const current = () => (token === null || captureValid(token)) && (expectedSpace === '' || expectedSpace === memorySpace())
+    if (!current()) return { ok: false, reason: 'memory space switched' }
+    const dir = memoryDir()
+    const state = await loadMemory(dir)
+    if (!current()) return { ok: false, reason: 'memory space switched' }
     const now = Date.now()
     const kind = String((input && input.kind) || 'event')
     let created = false
@@ -3290,8 +3669,8 @@ export function apply(ctx, rawConfig) {
       const next = nextSummary(state.summary, { text: input.text !== undefined ? input.text : input.summary }, now, state.events.length)
       if (!next || next === state.summary) return { ok: false, reason: 'summary needs text' }
       state.summary = next
-      if (expectedSpace !== '' && expectedSpace !== memorySpace()) return { ok: false, reason: 'memory space switched' }
-      await saveMemory(state)
+      if (!current()) return { ok: false, reason: 'memory space switched' }
+      await saveMemory(state, dir)
       return { ok: true, created: false, summary: next }
     }
 
@@ -3338,8 +3717,8 @@ export function apply(ctx, rawConfig) {
       memoryWriteLog.push(now)
     }
 
-    if (expectedSpace !== '' && expectedSpace !== memorySpace()) return { ok: false, reason: 'memory space switched' }
-    await saveMemory(state)
+    if (!current()) return { ok: false, reason: 'memory space switched' }
+    await saveMemory(state, dir)
     return { ok: true, created, suspected, closed }
   }
   /**
@@ -3367,7 +3746,10 @@ export function apply(ctx, rawConfig) {
   // Memory is read-modify-write; two names seen in the same second would lose
   // one write, so passes run one after another.
   function maybeAutoCharacters(text) {
-    autoCharacterChain = autoCharacterChain.then(() => autoCharacterPass(text)).catch(() => {})
+    const token = captureToken()
+    autoCharacterChain = autoCharacterChain.then(() => {
+      if (captureValid(token) && canUseObservedMemory()) return autoCharacterPass(text, token)
+    }).catch(() => {})
     return autoCharacterChain
   }
   /**
@@ -3385,13 +3767,19 @@ export function apply(ctx, rawConfig) {
     autoCharacterHits.set(name, hits)
     return hits >= 2
   }
-  async function autoCharacterPass(text) {
+  async function autoCharacterPass(text, token) {
     if (memoryEnabled() === false || autoCharacter() === false) return
     const space = memorySpace()
     const line = String(text || '')
-    const names = hotwordList().filter((name) => line.includes(name))
+    const hotwords = hotwordList().filter((name) => line.includes(name))
+    // A self-introduction is explicit evidence even without a declared hotword;
+    // a portrait alone is not. The name still needs a second sighting guard.
+    const intro = speakerEvidence({ text: line })
+    const introNames = intro.level === 'self' ? intro.names : []
+    const names = [...new Set([...hotwords, ...introNames])]
     for (const raw of names) {
       const name = String(raw).trim()
+      if (!captureValid(token)) return
       if (name === '' || autoCharacterSeen.has(name)) continue
       if (!autoCharacterCandidate(name)) continue
       autoCharacterSeen.add(name)
@@ -3399,9 +3787,10 @@ export function apply(ctx, rawConfig) {
         const state = await loadMemory()
         const known = state.characters.some((entry) => String(entry && entry.name ? entry.name : '') === name)
         if (known) continue
-        const result = await applyMemoryWrite({ kind: 'character', name, role: '（首次出现，待补）' }, space)
+        const role = introNames.includes(name) ? '（自称，待补）' : '（首次出现，待补）'
+        const result = await applyMemoryWrite({ kind: 'character', name, role }, space, token)
         if (result.ok) {
-          void appendDecision({ t: Date.now(), kind: 'auto-character', name })
+          void appendDecision({ t: Date.now(), kind: 'auto-character', name, selfIntroduced: introNames.includes(name) })
         } else {
           // Budget hit: forget the marker so a later line can try again.
           autoCharacterSeen.delete(name)
@@ -3440,15 +3829,12 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
-   * Turn a model reply into something a pet bubble can actually show: no code
-   * fences, no markdown marks, one line, cut at a sentence boundary.
+   * A reply may not be shown as-is: `lib/pet-contract.js` strips markdown,
+   * rejects prompt/role leakage and cuts to the grapheme budget. Kept here as a
+   * thin seam so the rest of the plugin reads one name.
    */
-  function clampText(raw, limit) {
-    return clampLine(raw, limit)
-  }
-
-  function petBubbleText(raw) {
-    return clampText(raw, petMaxChars())
+  function shapeForPet(raw, limit = PET_LINE_CAP) {
+    return shapePetLine(raw, { limit: Math.min(Number(limit) || PET_LINE_CAP, PET_PUZZLE_CAP) })
   }
 
   // The model prefixes a wake reply with a marker when it is worth showing on the
@@ -3470,6 +3856,12 @@ export function apply(ctx, rawConfig) {
    * makes the model react to itself; it has been observed roasting its own
    * previous line. The matching itself lives in lib/echo.js so it stays testable.
    */
+  function dropSelfEcho(text, at, source) {
+    if (!selfSaid.matches(text, at, { source })) return false
+    void appendDecision({ t: Date.now(), kind: 'echo-drop', gate: 'self-echo', source, at, chars: text.length })
+    return true
+  }
+
   function isEchoOfSelf(text) {
     return isSelfEcho(text, [watcher.petLastText, ...watcher.recentBanter])
   }
@@ -3486,15 +3878,34 @@ export function apply(ctx, rawConfig) {
   function recentSpeechLines() {
     if (watcher.queue === null) return []
     const recent = recentSummary(wakeSpeechSec())
-    if (recent.speech.length === 0) return []
+    if (!observedAudioTrusted() || recent.speech.length === 0) return []
     const fused = fuseSpeechWithSubtitles(
-      recent.speech.map((item) => ({ t: Number(item.at) || 0, durSec: 0, text: item.text })),
+      // durSec decides how far ahead a subtitle may sit and still belong to this
+      // line. Writing 0 here collapsed that window to the 1.5s lookahead, so a
+      // long utterance lost its own subtitle and kept the raw transcript.
+      recent.speech.map((item) => ({
+        t: Number(item.at) || 0,
+        durSec: Number(item.durSec) || 0,
+        text: item.text,
+        ...(Number.isFinite(Number(item.confidence)) ? { confidence: Number(item.confidence) } : {}),
+        ...(item.lowConfidence ? { lowConfidence: true } : {}),
+      })),
       recent.ocr.map((item) => ({ at: Number(item.at) || 0, text: item.text })),
     )
+    const floor = asrMinConfidence()
     return fused
       .filter((item) => {
         const text = String(item.text || '').trim()
-        return text !== '' && !isNoiseLine(text) && !isChromeLine(text) && !isEchoOfSelf(text) && !isHostUi(text)
+        if (text === '' || isNoiseLine(text) || isChromeLine(text) || isEchoOfSelf(text) || isHostUi(text)) return false
+        // A transcript the transcriber was unsure about is not dialogue yet.
+        // Before this gate the 2026-12-05 session injected 16 of 40 lines below
+        // the 0.55 floor (down to 0.17) and marked none of them, so a fragment
+        // and a clean line reached the model looking identical. A line that
+        // matched an on-screen subtitle already had its marker cleared by
+        // fusion, which is what makes it safe to keep.
+        if (item.lowConfidence === true) return false
+        if (typeof item.confidence === 'number' && item.confidence < floor) return false
+        return true
       })
       .slice(-wakeSpeechLines())
       .map((item) => ({
@@ -3540,7 +3951,8 @@ export function apply(ctx, rawConfig) {
    * before anything is awaited, and one beat at a time is enforced by a flag.
    */
   async function maybeBanter() {
-    if (banterMode() === 'off' || !watcher.running || petBackendKind() === 'off') return
+    if (banterMode() !== 'lines' || !captureValid() || petBackendKind() === 'off') return
+    const token = captureToken()
     // A scare is not a punchline; the same window that silences a wake silences a
     // banter beat.
     if (isScareMutedNow()) {
@@ -3578,7 +3990,7 @@ export function apply(ctx, rawConfig) {
       const beat = scoreBeat({
         contentLines: watcher.linesSinceBanter,
         motionRatio: watcher.peakMotion,
-        audioTag: watcher.lastAudioTag,
+        audioTag: observedAudioTrusted() ? watcher.lastAudioTag : '',
       })
       if (beat.score * 100 < banterMinScore()) return
     } else if (watcher.linesSinceBanter < 2) {
@@ -3610,13 +4022,30 @@ export function apply(ctx, rawConfig) {
     watcher.linesSinceBanter = 0
     const beatId = nextBeatId()
     let sent = false
+    if (shadowMode()) {
+      const digest = await memoryDigest()
+      watcher.banterBusy = false
+      watcher.banterCount += 1
+      watcher.peakMotion = 0
+      void appendDecision({
+        t: now,
+        kind: 'banter-shadow',
+        beatId,
+        trigger: banterTrigger(),
+        lines: lines.length,
+        digest: digest.length,
+        promptChars: text.length,
+        preview: text.slice(0, 160),
+      })
+      return
+    }
     try {
       // Same memory digest the wakes carry: a joke that ignores the cast is the
       // most visible way for the companion to look like it has not been watching.
       const digest = await memoryDigest()
       if (digest !== '') text = '[记忆]\n' + digest + '\n' + text
-      sent = await sendNotice(text)
-      if (sent) {
+      sent = await sendNotice(text, { token, beatId })
+      if (sent && captureValid(token)) {
         // A beat consumes the motion it reacted to; otherwise one big cut would
         // keep qualifying the next three beats.
         watcher.peakMotion = 0
@@ -3654,19 +4083,69 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  function noteSceneText(text, at = Date.now()) {
-    const scene = classifyScene({
-      text,
-      audio: watcher.lastAudioTag,
-      scare: isScareMutedNow(at),
-      tension: watcher.puzzle.tension,
-    })
+  /** Write the scene policy and its normalized state. A real boundary state bumps
+   * the segment revision (queued pet lines are dropped); an extension of the same
+   * state only renews the window. */
+  function setScene(kind, until, reason = '') {
+    const state = sceneStateOf(kind)
+    const now = Date.now()
+    const same = watcher.scene.kind === kind && watcher.scene.until > now
+    watcher.scene = { kind, state, until, reason }
+    if (!same && isBoundaryState(state)) watcher.segmentSeq += 1
+  }
+
+  /**
+   * @param {string} text
+   * @param {number} [at]
+   * @param {{source?: 'ocr'|'asr'}} [options] an audio line cannot confirm a scene alone
+   */
+  function noteSceneText(text, at = Date.now(), options = {}) {
+    // A failure, title or ending card is a run boundary even when the classifier
+    // would call it dialogue. It resets the puzzle scope and invalidates queued
+    // pet lines; story memory is not wiped here (cast facts stay true).
+    const segment = segmentTracker.observe(text, at)
+    if (segment.changed) {
+      puzzleScope.close()
+      const reason = String(text || '').slice(0, 80)
+      // An ending is narrative, not a staff roll: it may be commented on, while a
+      // real credits list still goes quiet (and is confirmed by scene evidence).
+      if (segment.boundary === 'ending') setScene('ending-narrative', 0, reason)
+      else setScene('transition', at + 15_000, reason)
+      void appendDecision({ t: Date.now(), kind: 'segment', boundary: segment.boundary, seq: segment.seq, reason })
+      noteVisualCandidate('segment', segment.boundary, at)
+      return
+    }
+    // `scare` is decided by the candidate gate, not by this classifier: an audio
+    // tag or a line of narration must not suppress wakes or set a mute window on
+    // its own. Credits and menus need corroboration too: the last session had a
+    // caption watermark alone suppress 63 wake checks, including the face cut at
+    // 22:47:53. A single line stays a candidate; two distinct lines (at least one
+    // strong) are what make the scene sticky.
+    const scene = classifyScene({ text, audio: '', scare: false, tension: 0 })
     if (scene.kind === 'dialogue') return
-    if (scene.kind === 'scare' && !isScareMutedNow(at)) noteScareNow(at, 'scene')
-    const duration = scene.kind === 'credits' || scene.kind === 'menu'
-      ? 30_000
-      : scene.kind === 'revelation' ? 20_000 : 6_000
-    watcher.scene = { kind: scene.kind, until: at + duration, reason: String(text || '').slice(0, 80) }
+    if (scene.kind === 'credits' || scene.kind === 'menu') {
+      const evidence = sceneEvidence.observe(text, at, { source: options.source })
+      if (!evidence.confirmed) return
+      const reason = String(text || '').slice(0, 80)
+      const same = watcher.scene.kind === scene.kind && watcher.scene.until > at
+      if (!same) {
+        void appendDecision({
+          t: Date.now(),
+          kind: 'scene-evidence',
+          scene: scene.kind,
+          state: sceneStateOf(scene.kind),
+          confirmed: true,
+          distinct: evidence.distinct,
+          strong: evidence.strong,
+          reason,
+        })
+      }
+      setScene(scene.kind, at + 30_000, reason)
+      noteVisualCandidate('scene', scene.kind + ':' + text, at)
+      return
+    }
+    const duration = scene.kind === 'revelation' ? 20_000 : 6_000
+    setScene(scene.kind, at + duration, String(text || '').slice(0, 80))
   }
 
   function currentScene(at = Date.now()) {
@@ -3683,8 +4162,23 @@ export function apply(ctx, rawConfig) {
    */
   function noteDialogueLine(text) {
     if (isNoiseLine(text) || isChromeLine(text) || isCreditsText(text) || isMenuText(text)) return
+    visualEvents.noteDialogue(Date.now())
     watcher.linesSinceBanter += 1
     if (watcher.linesSinceBanter >= 2) detach(maybeBanter(), 'banter')
+  }
+
+  /** Shadow-only record of a no-dialogue visual moment that might deserve a word. */
+  function noteVisualCandidate(type, detail, at = Date.now()) {
+    const visual = visualEvents.observe({ type, detail, at })
+    if (!visual.candidate || !shadowMode()) return
+    void appendDecision({
+      t: at,
+      kind: 'visual-shadow',
+      type,
+      detail: String(detail || '').slice(0, 120),
+      quietForMs: Number.isFinite(visual.quietForMs) ? visual.quietForMs : null,
+      reason: visual.reason,
+    })
   }
 
   /**
@@ -3712,27 +4206,79 @@ export function apply(ctx, rawConfig) {
     return petQueue
   }
 
-  /** Push one line to the pet backend. Never throws. */
-  async function deliverPetLine(clean) {
+  /** A normal companion line stops being useful quickly. */
+  const PET_LINE_TTL_MS = 10_000
+  /** A puzzle hint may stay valid while the same puzzle is still on screen. */
+  const PET_HINT_TTL_MS = 18_000
+
+  /** Push one entry to the pet backend. Never throws. */
+  async function deliverPetLine(entry) {
+    const now = Date.now()
+    const beatId = entry.beatId || ''
+    const log = (status, extra = {}) => appendDecision({
+      t: Date.now(),
+      kind: 'pet-delivery',
+      beatId,
+      status,
+      chars: entry.text.length,
+      segmentSeq: entry.segmentSeq,
+      ...extra,
+    })
+    if (!watcher.running || !captureValid(entry.sourceRevision)) {
+      void log('source-changed')
+      return false
+    }
+    if (entry.segmentSeq !== watcher.segmentSeq) {
+      void log('segment-changed')
+      return false
+    }
+    if (entry.expiresAt > 0 && now >= entry.expiresAt) {
+      void log('expired', { ageMs: now - entry.sourceAt })
+      return false
+    }
     const backend = createPetBackend({
       kind: petBackendKind(),
       endpoint: petBase(),
       petName: petName(),
       durationMs: petDurationMs(),
     })
-    const result = await backend.say({
-      text: clean,
-      imageUrl: frameUrl(),
-      speak: petSpeak(),
-      meta: { source: 'game-companion', kind: 'reply' },
+    // A failing/rate-limited TTS should not cost the bubble: speech is skipped
+    // while the provider is backing off, and a burst of bubbles is spaced out so
+    // the provider is not asked five times in ten seconds (28 of 139 synthesis
+    // calls in the 2026-12-05 review returned HTTP 429).
+    const plan = speechPlan({
+      wanted: entry.speak !== false && petSpeak(),
+      now,
+      lastSpokenAt: watcher.lastPetSpeakAt,
+      backoffUntil: watcher.petSpeakBackoffUntil,
     })
-    if (result.ok) {
-      watcher.petSaid += 1
-      watcher.petError = ''
-      return true
+    const wanted = entry.speak !== false && petSpeak()
+    const spoken = plan.speak
+    const sentAt = Date.now()
+    const result = await backend.say({
+      text: entry.text,
+      imageUrl: frameUrl(),
+      speak: spoken,
+      meta: { source: 'game-companion', kind: entry.marker === 'puzzle' ? 'puzzle' : 'reply' },
+    })
+    if (!result.ok) {
+      if (/429|rate.?limit|too many/i.test(String(result.error || ''))) {
+        watcher.petSpeakBackoffUntil = Date.now() + 60_000
+      }
+      if (result.error !== 'off') watcher.petError = result.error
+      void log('failed', { error: String(result.error || '').slice(0, 120), spoke: spoken })
+      return false
     }
-    if (result.error !== 'off') watcher.petError = result.error
-    return false
+    if (wanted && !spoken) void log('tts-degraded', { reason: plan.reason })
+    selfSaid.remember(entry.text, sentAt, { spoken })
+    if (spoken) watcher.lastPetSpeakAt = sentAt
+    watcher.petSaid += 1
+    watcher.petError = ''
+    void log('accepted', { spoke: spoken, delayMs: Math.max(0, Date.now() - entry.sourceAt) })
+    // The action belongs to the bubble that was actually accepted; it is not
+    // requested before the text is on screen.
+    if (entry.animation) detach(sendPetAnim(entry.animation), 'pet-line-anim')
+    return true
   }
 
   /** Arm the timer that releases the queued bubble once the current one is due. */
@@ -3744,6 +4290,9 @@ export function apply(ctx, rawConfig) {
       petTimer = null
       if (!watcher.running) return
       const next = petQueueFor().flush(Date.now())
+      if (next.dropped) {
+        void appendDecision({ t: Date.now(), kind: 'pet-delivery', beatId: next.dropped.beatId || '', status: 'dropped-' + next.status })
+      }
       if (next.send !== null) detach(deliverPetLine(next.send), 'pet-line')
       schedulePetFlush(next.nextAt)
     }, delay)
@@ -3784,6 +4333,7 @@ export function apply(ctx, rawConfig) {
   const PET_IDLE_GAP_MS = 60_000
 
   function maybeIdleAnim() {
+    if (shadowMode()) return
     if (!petAnimations() || petBackendKind() !== 'dsh-pet') return
     const now = Date.now()
     if (now - watcher.lastIdleAnimAt < PET_IDLE_GAP_MS) return
@@ -3793,13 +4343,69 @@ export function apply(ctx, rawConfig) {
     void sendPetAnim(pool[Math.floor(Math.random() * pool.length)])
   }
 
-  /** Show one short line on the configured pet backend, one bubble at a time. */
-  async function petSay(text) {
+  /**
+   * Show one short line on the configured pet backend, one bubble at a time.
+   *
+   * Every automatic line passes through the output contract: prompt/role leaks
+   * are rejected, the visible text is cut to a grapheme budget, and the queue
+   * entry keeps the beat, capture revision, scene and expiry. The action rides
+   * on the entry and is requested only after the bubble is accepted.
+   *
+   * @param {string} text
+   * @param {object|null} receipt activeDelivery receipt
+   * @param {object} [options] `{ animation, limit, priority, ttlMs, marker, speak }`
+   */
+  async function petSay(text, receipt = null, options = {}) {
     if (petBackendKind() === 'off') return false
-    const clean = petBubbleText(text)
+    const marker = options.marker || (receipt?.kind === 'fact' ? 'fact' : 'fish')
+    const cap = marker === 'puzzle'
+      ? PET_PUZZLE_CAP
+      : marker === 'fact' ? Math.min(PET_FACT_CAP, petMaxChars()) : Math.min(PET_LINE_CAP, petMaxChars())
+    const limit = Math.min(Number(options.limit) || cap, cap)
+    const shaped = shapeForPet(text, limit)
+    if (!shaped.ok) {
+      void appendDecision({
+        t: Date.now(),
+        kind: 'pet-outcome',
+        beatId: receipt?.beatId || '',
+        status: 'filtered',
+        reason: shaped.reason,
+        chars: 0,
+      })
+      return false
+    }
+    const clean = shaped.text
     if (clean === '' || clean === watcher.petLastText) return false
     watcher.petLastText = clean
-    const outcome = petQueueFor().push(clean, Date.now())
+    const sourceAt = Number(receipt?.sourceAt) || Date.now()
+    const ttlMs = Number(options.ttlMs) || (marker === 'puzzle' ? PET_HINT_TTL_MS : PET_LINE_TTL_MS)
+    const entry = {
+      text: clean,
+      beatId: receipt?.beatId || '',
+      sourceRevision: receipt?.token ?? captureToken(),
+      segmentSeq: watcher.segmentSeq,
+      sourceAt,
+      expiresAt: sourceAt + ttlMs,
+      priority: Number(options.priority) || (marker === 'puzzle' || marker === 'fact' ? 2 : 1),
+      marker,
+      animation: options.animation || null,
+      speak: options.speak !== false,
+      shortened: shaped.shortened,
+    }
+    const outcome = petQueueFor().push(entry, Date.now())
+    if (outcome.dropped) {
+      void appendDecision({
+        t: Date.now(),
+        kind: 'pet-delivery',
+        beatId: outcome.dropped.beatId || '',
+        status: 'replaced',
+        reason: outcome.status,
+      })
+    }
+    if (outcome.status === 'expired' || outcome.status === 'lower-priority') {
+      void appendDecision({ t: Date.now(), kind: 'pet-outcome', beatId: entry.beatId, status: outcome.status })
+      return false
+    }
     if (outcome.send !== null) return deliverPetLine(outcome.send)
     schedulePetFlush(outcome.nextAt)
     return true
@@ -3861,13 +4467,13 @@ export function apply(ctx, rawConfig) {
    *
    * @returns {{ parts: object[], attached: boolean }}
    */
-  async function wakeContent(text, textWithImage) {
+  async function wakeContent(text, textWithImage, framePath) {
     const fallback = { parts: [{ type: 'text', text }], attached: false }
     if (!wakeWithImage()) return fallback
     const attachments = ctx.get('attachments')
     if (!attachments || typeof attachments.admitPromptContent !== 'function') return fallback
     const frame = watcher.frames.length > 0 ? watcher.frames[watcher.frames.length - 1] : null
-    const path = frame ? frame.path : watcher.lastPath
+    const path = framePath || (frame ? frame.path : watcher.lastPath)
     if (!path) return fallback
     try {
       const data = (await readFile(path)).toString('base64')
@@ -3898,7 +4504,9 @@ export function apply(ctx, rawConfig) {
   /** Send one notice into the owning session. Returns true when it went out. */
   async function sendNotice(text, options = {}) {
     const agent = watcher.notifyAgent
-    if (!agent) return false
+    const token = options.token ?? captureToken()
+    const valid = () => captureValid(token) && (!options.expiresAt || Date.now() < options.expiresAt)
+    if (!agent || !valid()) return false
     try {
       // A session that is already backed up must not get yet another turn
       // queued behind it; the next change will try again once it drains.
@@ -3915,28 +4523,39 @@ export function apply(ctx, rawConfig) {
           if (!message || !message.source || message.source.kind !== 'game-companion') continue
           try {
             inbox.remove(message.id)
+            pendingDeliveries.drop(message.id)
           } catch {
             /* already claimed by the driver */
           }
         }
       }
       const built = options.withImage === true
-        ? await wakeContent(text, options.textWithImage)
+        ? await wakeContent(text, options.textWithImage, options.framePath)
         : { parts: [{ type: 'text', text }], attached: false }
       // The agent API stores this object verbatim as the surface `user/message`
       // event, and the persistence reader refuses a message without a stable
       // identity. Always pass a complete user message, never a bare content bag.
-      await agent.followup({
-        id: randomUUID(),
-        role: 'user',
-        content: built.parts.map((part) => {
-          // The prompt-admission result is a Host value; the message stores the
-          // plain block shape the LLM reads.
-          if (part.type === 'image') return { type: 'image', attachment: part.attachment }
-          return { type: 'text', text: part.text }
-        }),
-        source: { kind: 'game-companion' },
-      })
+      if (!valid()) return false
+      const messageId = randomUUID()
+      const notice = { messageId, token, beatId: options.beatId || '', expiresAt: options.expiresAt || 0,
+        sourceAt: options.sourceAt || Date.now(), kind: options.fact ? 'fact' : 'notice' }
+      pendingDeliveries.stage(messageId, notice)
+      try {
+        await agent.followup({
+          id: messageId,
+          role: 'user',
+          content: built.parts.map((part) => {
+            // The prompt-admission result is a Host value; persist plain blocks.
+            if (part.type === 'image') return { type: 'image', attachment: part.attachment }
+            return { type: 'text', text: part.text }
+          }),
+          source: { kind: 'game-companion' },
+        })
+      } catch (error) {
+        pendingDeliveries.drop(messageId)
+        throw error
+      }
+      if (!valid()) return false
       if (built.attached) {
         // The frame travelled with the message, so the model already saw it:
         // this wake must not be followed by a "you did not look" nudge.
@@ -3959,8 +4578,9 @@ export function apply(ctx, rawConfig) {
    * five silent wakes the watching session stops being woken at all.
    */
   async function maybeNotify(info) {
-    if (!autoNotify() || watcher.notifyExhausted) return
-    if (!watcher.notifyAgent || !watcher.running) return
+    if (!autoNotify() || watcher.notifyExhausted || banterMode() === 'facts') return
+    if (!watcher.notifyAgent || !captureValid()) return
+    const token = captureToken()
     if (isScareMutedNow()) {
       if (puzzleMode()) noteSuppress('wake', 'scare')
       return
@@ -4023,10 +4643,10 @@ export function apply(ctx, rawConfig) {
       if (info.kind === 'cut' && Number(info.cuts) > 0) bits.push('本段第 ' + Number(info.cuts) + ' 次换镜')
     }
     if (uiText) bits.push('屏幕文字：' + uiText.slice(0, 60))
-    if (watcher.lastAudioTag) bits.push('音频：' + watcher.lastAudioTag)
+    if (observedAudioTrusted() && watcher.lastAudioTag) bits.push('音频：' + watcher.lastAudioTag)
     // Named sound events are the difference between "something happened" and
     // "someone knocked". They arrive as their own timeline kind.
-    if (watcher.queue !== null) {
+    if (observedAudioTrusted() && watcher.queue !== null) {
       const heard = watcher.queue.read({ lastSec: Math.max(5, wakeSpeechSec()), limit: 40 }).events
         .filter((event) => event.kind === 'sound')
         .map((event) => String(event.text || '').trim())
@@ -4053,7 +4673,7 @@ export function apply(ctx, rawConfig) {
       const nudge = '[肥鱼实况] 上一轮没有看图。请先调用 game_look 看当前画面，再用一句话说值得注意的地方；没有异常就回「无异常」。'
       // Rate-limit only: dataNoticeAt stays put so the next check still compares
       // against the last real notice.
-      if (await sendNotice(nudge)) watcher.notifyAt = now
+      if (await sendNotice(nudge, { token })) watcher.notifyAt = now
       return
     }
 
@@ -4062,7 +4682,7 @@ export function apply(ctx, rawConfig) {
     // 事件标题，第二段补细节") produced picture-observation reports instead of a
     // companion sitting next to the player; the few-shot pair anchors the tone.
     const defaultInstruction = '你是坐在玩家旁边的看剧搭子，不是解说员，也不是复盘作者。'
-      + '只说当下这一下的反应：一句话，15~45字，最多45字；'
+      + '只说当下这一下的反应：一句话，16~24字，硬上限28字；'
       + '禁止复述台词或画面内容、禁止解释人物心理和剧情作用、禁止列举外观和场景布局、禁止使用「画面/旁白/字幕/主播/主角」这类词；'
       + '台词后面括号里的「害怕·喊」是听出来的语气，用来决定你怎么说，不要把括号念出来；'
       + '优先吐槽、玩梗、短问句、轻微拆台；没把握就只回「无」。'
@@ -4087,10 +4707,11 @@ export function apply(ctx, rawConfig) {
     // Story memory rides in front: who is who, what is unresolved, what just
     // happened. Without it every wake re-derives the cast from one frame.
     const digest = await memoryDigest()
+    if (!captureValid(token)) return
     const memo = digest === '' ? '' : '[记忆]\n' + digest + '\n'
     // The digest is useless if nobody writes to it: the wake says when to write,
     // once, independent of the (customisable) instruction.
-    const memoryHint = memoryEnabled()
+    const memoryHint = memoryEnabled() && canUseObservedMemory()
       ? '（遇到新人物或剧情推进，用 game_memory 记一条；剧情告一段落时用 kind=summary 写一段前情，旧的逐条事件就不再占位置。只记游戏明说过的。）'
       : ''
     // Repeated strings that could be a name or a place, introduced once each.
@@ -4125,6 +4746,7 @@ export function apply(ctx, rawConfig) {
     const composedWithImage = composePrompt({ base: textWithImage, appendix: puzzleAppendix, budget: puzzlePromptBudget() })
     const beatId = nextBeatId()
     const wakeBookkeeping = () => {
+      if (!captureValid(token)) return
       watcher.notifyAt = now
       watcher.dataNoticeAt = now
       watcher.lastWakeAt = now
@@ -4140,10 +4762,34 @@ export function apply(ctx, rawConfig) {
         screen: uiText.slice(0, 200),
         speech: speechLines.map((line) => line.clock + ' ' + line.text).join(' | ').slice(0, 400),
         image: wakeWithImage(),
+        ...(info.frame ? { frame: info.frame } : {}),
+        ...(info.sampledAt ? { observedAt: info.sampledAt } : {}),
         digest: digest.length,
         promptChars: composed.text.length,
         ...(puzzleMode() ? { wakePolicy: puzzleWakePolicy(), appendixChars: composed.appendixChars } : {}),
       })
+    }
+    if (shadowMode()) {
+      // Shadow run: compose exactly what would have been sent, record it, and
+      // advance the same cadence counters so the next decision sees realistic
+      // gaps. Nothing leaves the plugin.
+      watcher.notifyAt = now
+      watcher.dataNoticeAt = now
+      watcher.lastWakeAt = now
+      watcher.notifyCount += 1
+      nounTracker.markAnnounced(freshNouns.map((candidate) => candidate.term))
+      void appendDecision({
+        t: now,
+        kind: 'wake-shadow',
+        beatId,
+        reason: bits.join('；'),
+        screen: uiText.slice(0, 200),
+        image: wakeWithImage(),
+        digest: digest.length,
+        promptChars: composed.text.length,
+        preview: composed.text.slice(0, 160),
+      })
+      return
     }
     if (puzzleMode()) {
       // Coexist: the wake is still a candidate, but the puzzle notice can win the
@@ -4151,12 +4797,12 @@ export function apply(ctx, rawConfig) {
       requestNotice({
         kind: 'wake',
         text: composed.text,
-        options: { withImage: true, textWithImage: composedWithImage.text },
+        options: { withImage: true, textWithImage: composedWithImage.text, token, beatId, sourceAt: info.sampledAt, framePath: info.frame },
         onSent: wakeBookkeeping,
       })
       return
     }
-    if (await sendNotice(text, { withImage: true, textWithImage })) {
+    if (await sendNotice(text, { withImage: true, textWithImage, token, beatId, sourceAt: info.sampledAt, framePath: info.frame })) {
       wakeBookkeeping()
     }
   }
@@ -4169,45 +4815,74 @@ export function apply(ctx, rawConfig) {
    */
   ctx.on('session/event', (session, event) => {
     if (petBackendKind() === 'off' || !watcher.running) return
-    const lastWake = watcher.lastWakeAt
-    if (lastWake === 0 || Date.now() - lastWake > 90_000) return
+    const receipt = activeDelivery
+    if (!receipt || !captureValid(receipt.token) || Date.now() - receipt.sourceAt > 90_000) return
     const agent = watcher.notifyAgent
     const own = agent && agent.session ? (agent.session.id || (agent.session.header && agent.session.header.id)) : ''
     const incoming = session ? (session.id || (session.header && session.header.id)) : ''
     if (own && incoming && own !== incoming) return
     if (!event || event.type !== 'assistant/message') return
-    const content = event.data && event.data.message ? event.data.message.content : null
+    const message = sessionMessageOf(event)
+    if (!message || message.role !== 'assistant') return
+    const content = Array.isArray(message.content) ? message.content : null
     if (!Array.isArray(content)) return
     const block = [...content].reverse().find((item) => item && item.type === 'text' && typeof item.text === 'string')
     if (!block) return
+    activeDelivery = null
     let value = block.text.trim()
+    if (receipt.expiresAt && Date.now() >= receipt.expiresAt) {
+      void appendDecision({ t: Date.now(), kind: 'notice-outcome', beatId: receipt.beatId, noticeMessageId: receipt.messageId, assistantMessageId: message.id, status: 'expired', delayMs: Date.now() - receipt.sourceAt })
+      return
+    }
     // A note glued to 「无」 is still a no-op line: 「无」 is one token, and the
     // explanation belongs in the chat, not in a pet bubble.
     const normalized = normalizeWakeReply(value)
-    if (normalized.kind === 'none') value = normalized.text
+    if (normalized.kind === 'none') {
+      void appendDecision({ t: Date.now(), kind: 'notice-outcome', beatId: receipt.beatId, noticeMessageId: receipt.messageId, assistantMessageId: message.id, status: 'model-silent', delayMs: Date.now() - receipt.sourceAt })
+      // A wordless beat may still nod, but never over a confirmed scare.
+      if (!isScareMutedNow()) maybeIdleAnim()
+      return
+    }
     // A trailing （吓）/（困）/… becomes an animation; unknown brackets stay as text.
     const tagged = splitTag(value)
     value = tagged.text
+    // A scared action needs the same evidence as a scared line: a confirmed
+    // event from the gate. Without one the text stays in chat, the action is
+    // dropped (the old behaviour fired on the model's mood alone).
+    let animation = tagged.anim
+    if (animation === TAG_ANIMATIONS.吓 && !scareTagAllowed()) {
+      void appendDecision({ t: Date.now(), kind: 'pet-tag', beatId: receipt.beatId, status: 'dropped', tag: tagged.tag, reason: 'no-confirmed-scare' })
+      animation = null
+    }
     /** Which marker opened the line: 'fish', 'puzzle', or null (logged with reply). */
     let replyMarker = null
-    if (petOnlyMarked()) {
+    if (petOnlyMarked() || receipt.kind === 'fact') {
       // Overlay markers: 🐟 is the watch sentence, 🧩 is the puzzle sentence. Each
       // keeps its own length cap. With the overlay off only 🐟 is accepted, which
       // is exactly the historical rule (a stray 🧩 stays chat-only).
       const split = splitMarker(value)
       replyMarker = split.marker
       const allowed = split.marker === 'fish' || (puzzleMode() && split.marker === 'puzzle')
+      if (receipt.kind === 'fact' && split.marker !== 'fish') return
       if (!allowed) {
         // "无" means nothing worth saying — body language can still answer for it.
         if (value === '无' || value === '无异常') maybeIdleAnim()
         return
       }
       value = split.body
-      // Hard cap: even when told to be short, the model occasionally runs long.
-      // Cut at a sentence boundary instead of letting the bubble recite a paragraph.
-      value = clampText(value, split.marker === 'puzzle' ? puzzleMaxChars() : wakeMaxChars())
     }
     if (value === '') return
+    // One output contract for every automatic line: reject prompt/role leakage,
+    // then cut to a grapheme budget the player can read in one glance.
+    const petLimit = replyMarker === 'puzzle'
+      ? PET_PUZZLE_CAP
+      : receipt.kind === 'fact' ? Math.min(PET_FACT_CAP, petMaxChars()) : Math.min(PET_LINE_CAP, petMaxChars())
+    const shaped = shapeForPet(value, petLimit)
+    if (!shaped.ok) {
+      void appendDecision({ t: Date.now(), kind: 'reply', beatId: receipt.beatId, status: 'filtered', reason: shaped.reason, chars: 0, marker: replyMarker })
+      return
+    }
+    value = shaped.text
     // Last line of defence (F-04): a reply may quote an answer the player never
     // asked for. Chat text cannot be rewritten from a plugin, so a leaking chat
     // reply is logged; the bubble copy is always replaced by a neutral line.
@@ -4219,7 +4894,7 @@ export function apply(ctx, rawConfig) {
       const bubbleLeak = vault.leaks(value)
       if (bubbleLeak.leak) {
         void appendDecision({ t: Date.now(), kind: 'spoiler-block', outlet: 'bubble', puzzleId: bubbleLeak.puzzleId, chars: value.length })
-        value = clampText(SPOILER_FALLBACK, wakeMaxChars())
+        value = shapeForPet(SPOILER_FALLBACK, PET_LINE_CAP).text
       }
     }
     // A scare also closes the bubble: a cheerful line over a jump scare reads as
@@ -4236,23 +4911,30 @@ export function apply(ctx, rawConfig) {
     // this exact string back out of the bubble a second from now.
     watcher.recentBanter.push(value)
     while (watcher.recentBanter.length > 5) watcher.recentBanter.shift()
-    detach(petSay(value), 'pet-say')
-    if (tagged.anim) void sendPetAnim(tagged.anim)
+    detach(petSay(value, receipt, {
+      animation,
+      limit: shaped.limit,
+      marker: replyMarker === 'puzzle' ? 'puzzle' : receipt.kind === 'fact' ? 'fact' : 'fish',
+    }), 'pet-say')
     void appendDecision({
       t: Date.now(),
       kind: 'reply',
       // The answer and the beat that asked for it share an id, so a debrief can
       // pair input with output without guessing by timestamp. The text itself is
       // logged because otherwise every debrief has to copy the replies by hand.
-      beatId: watcher.activeBeatId,
+      beatId: receipt.beatId,
+      noticeMessageId: receipt.messageId,
+      assistantMessageId: message.id,
+      delayMs: Date.now() - receipt.sourceAt,
       text: value.slice(0, 80),
       chars: value.length,
       marker: replyMarker,
       tag: tagged.tag,
-      anim: tagged.anim,
+      anim: animation,
+      status: 'accepted',
+      shortened: shaped.shortened,
       waiting: petQueueFor().state().pending !== null,
     })
-    watcher.activeBeatId = ''
   })
 
   /**
@@ -4265,23 +4947,31 @@ export function apply(ctx, rawConfig) {
    * docs/DETAIL.md and the overlay simply keeps its default policy.
    */
   ctx.on('session/event', (session, event) => {
-    if (!puzzleMode()) return
-    if (!event || event.type !== 'user/message') return
-    const message = event.data && event.data.message ? event.data.message : null
-    if (!message || message.role !== 'user') return
-    const source = message.source && typeof message.source === 'object' ? message.source : null
-    if (source && source.kind === 'game-companion') return
-    let text = ''
-    if (Array.isArray(message.content)) {
-      for (const block of message.content) {
-        if (block && block.type === 'text' && typeof block.text === 'string') {
-          text += block.text + ' '
-        }
-      }
-    } else if (typeof message.content === 'string') {
-      text = message.content
+    if (!watcher.running || !event || event.type !== 'user/message') return
+    const owner = watcher.notifyAgent?.session
+    const expected = owner?.id || owner?.header?.id
+    const incoming = session?.id || session?.header?.id
+    if (!expected || expected !== incoming) return
+    const normalized = userMessageOf(event)
+    if (!normalized) return
+    const id = normalized.id
+    const sourceKind = messageSourceKind(normalized)
+    if (sourceKind === 'game-companion') {
+      const staged = pendingDeliveries.take(id)
+      activeDelivery = staged && captureValid(staged.token) ? staged : null
+      companionTurnToken = staged?.token ?? -1
+      return
     }
-    notePlayerAsk(text.trim().slice(0, 200))
+    // Only the player's own message is a player ask. Runtime-context snapshots,
+    // time context and skill catalogs are also `role: user` on this Host; treating
+    // them as questions would make banter defer on every turn.
+    if (sourceKind !== 'user') return
+    dropPendingAutoWork('player-message')
+    companionTurnToken = null
+    activeDelivery = null
+    watcher.puzzle.lastPlayerAskAt = Date.now()
+    if (!puzzleMode()) return
+    notePlayerAsk(normalized.text.slice(0, 200), Date.now(), normalized.id)
   })
 
 
@@ -4292,12 +4982,25 @@ export function apply(ctx, rawConfig) {
    */
   function asrConfig() {
     const engine = asrEngine()
-    if (engine !== 'faster-whisper' && engine !== 'http-api') return null
+    // The Host-side engine needs none of the Python ASR settings: the sidecar
+    // still cuts utterances and tags them, it just stops before transcription.
+    if (engine === ASR_ENGINE_DSH) {
+      return {
+        engine,
+        language: dshSpeechLanguage(),
+        tags: readOption(config, 'asrTags', true) !== false,
+        filterArtifacts: false,
+        vadEngine: String(readOption(config, 'asrVad', 'auto')).trim().toLowerCase(),
+        tagModel: String(readOption(config, 'asrTagModel', '')).trim(),
+        vadThreshold: numberOption(readOption(config, 'asrVadThreshold', -42), -80, 0, -42),
+      }
+    }
+    if (engine !== ASR_ENGINE_WHISPER && engine !== ASR_ENGINE_HTTP) return null
     const root = dirname(fileURLToPath(import.meta.url))
     const configuredModel = String(readOption(config, 'asrModel', '')).trim()
     return {
       engine,
-      model: configuredModel === '' && engine === 'faster-whisper'
+      model: configuredModel === '' && engine === ASR_ENGINE_WHISPER
         ? join(root, 'asr', 'models', 'faster-whisper-large-v3-turbo')
         : configuredModel,
       device: String(readOption(config, 'asrDevice', 'cuda')),
@@ -4319,6 +5022,143 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  /**
+   * One recognized line, from either engine.
+   *
+   * The sidecar path and the Host-side DSH path differ only in where the text
+   * came from; everything downstream (evidence, timeline, tension, memory and
+   * the speech log) must stay identical, so both call this.
+   */
+  // Loopback and microphone input are not bound to a window; show them in
+  // diagnostics/timeline but do not treat them as facts without explicit opt-in.
+  function observedAudioTrusted() { return readOption(config, 'trustAudioSource', false) === true }
+  function handleSpeechEvent(event) {
+    const text = String((event && event.text) || '').trim()
+    if (text === '' || watcher.queue === null || !captureValid()) return
+    const at = Number(event.t) || Date.now()
+    if (at < captureScope.snapshot().activeSince || dropSelfEcho(text, at, 'asr')) return false
+    // The sidecar already knows the delivery: how long the line took, whether it
+    // was shouted, and what emotion the acoustic model heard. Dropping those
+    // fields here is why the wake used to be blind to a line that was screamed
+    // rather than spoken.
+    const heard = {}
+    if (Number.isFinite(Number(event.durSec))) heard.durSec = Number(event.durSec)
+    if (typeof event.emotion === 'string' && event.emotion !== '' && event.emotion !== 'unknown') heard.emotion = event.emotion
+    if (typeof event.style === 'string' && event.style !== '' && event.style !== 'unknown') heard.style = event.style
+    if (typeof event.emotionEvent === 'string' && event.emotionEvent !== '' && event.emotionEvent !== 'unknown') heard.voiceEvent = event.emotionEvent
+    if (watcher.lastAudioTag !== '') heard.soundTags = watcher.lastAudioTag
+    const hasConfidence = Object.prototype.hasOwnProperty.call(event, 'confidence') && Number.isFinite(Number(event.confidence))
+    if (hasConfidence) heard.confidence = Math.max(0, Math.min(1, Number(event.confidence)))
+    if (!observedAudioTrusted() || (hasConfidence && heard.confidence < asrMinConfidence())) heard.lowConfidence = true
+    if (puzzleMode() && isScareVoice(heard) && observedAudioTrusted()) {
+      noteScareSignal(at, 'speech', { speechIsScare: true })
+    }
+    const speechEvidence = observedAudioTrusted() && !heard.lowConfidence ? noteEvidence({
+      t: at,
+      source: 'asr',
+      frame: '',
+      region: 'audio',
+      text,
+      score: 0,
+      kind: 'line',
+    }) : ''
+    if (speechEvidence !== '') {
+      heard.evId = speechEvidence
+      cast.observe({ text, at, evId: speechEvidence })
+      if (!heard.lowConfidence) maybeRecordNarrativeClue(text, speechEvidence, at, 'asr')
+    }
+    watcher.queue.add('speech', { text, at, ...heard })
+    // Puzzle mode keeps a coarse tension estimate so a tense scene slows the
+    // clue notices down instead of muting them.
+    if (puzzleMode() && observedAudioTrusted()) {
+      watcher.puzzle.tension = tensionFromAudio({
+        style: heard.style || '',
+        emotion: heard.emotion || '',
+        soundTags: heard.soundTags || '',
+      })
+    }
+    if (!heard.lowConfidence) {
+      // The source matters: a transcript alone must not be able to declare a
+      // credits or menu scene.
+      noteSceneText(text, at, { source: 'asr' })
+      noteDialogueLine(text)
+      noteCandidateText(text, 'asr')
+      if (!isCreditsText(text) && !isMenuText(text)) void maybeAutoCharacters(text)
+    }
+    void appendSpeech({ t: at, text, id: Number(event && event.id) || 0, ...heard })
+    return true
+  }
+
+  /**
+   * One utterance through the Host's SenseVoice service.
+   *
+   * The WAV comes from the sidecar as 16 kHz mono PCM16 — exactly what the
+   * service validates. `resolve()` pins the registered provider for this call;
+   * a missing voice-input bundle, a disabled provider or a full queue all
+   * surface as an ordinary error so the caller can report one clear line.
+   */
+  async function transcribeWithDshSpeech(wavBase64) {
+    const service = speechToTextService()
+    if (service === null) {
+      throw new Error('DSH 内置语音服务不可用：请在插件页启用官方「语音输入」bundle（实验功能），并等 SenseVoice 模型下载完成')
+    }
+    const spec = service.resolve({ audio: Buffer.from(wavBase64, 'base64'), language: dshSpeechLanguage() })
+    const transcript = await service.transcribe(spec, AbortSignal.timeout(20000))
+    const inference = Number(transcript && transcript.inferenceSeconds)
+    return {
+      text: String((transcript && transcript.text) || '').trim(),
+      ms: Number.isFinite(inference) ? Math.round(inference * 1000) : 0,
+    }
+  }
+
+  /**
+   * Poll the deferred WAV segments the sidecar queued for the Host engine.
+   *
+   * Sent one at a time on purpose: the SenseVoice provider serializes inference
+   * anyway, and keeping the order means a line's timestamp (captured before the
+   * transcription) still lines up with the picture it belongs to.
+   */
+  async function pollDshSpeechSegments() {
+    if (speechToTextService() === null) {
+      watcher.audioError = 'DSH 内置语音服务不可用：缺少「语音输入」bundle，或它没有启用。'
+      return
+    }
+    const response = await fetch(`${audioUrl()}/asr/segments?since=${watcher.asrNextId}`, { signal: AbortSignal.timeout(3000) })
+    if (!response.ok) return
+    const payload = await response.json()
+    if (payload && payload.status) watcher.asrInfo = payload.status
+    const segments = Array.isArray(payload.segments) ? payload.segments : []
+    for (const segment of segments) {
+      const id = Number(segment && segment.id) || 0
+      watcher.asrNextId = Math.max(watcher.asrNextId, id)
+      const wav = String((segment && segment.wav) || '')
+      if (wav === '') continue
+      let result
+      try {
+        result = await transcribeWithDshSpeech(wav)
+      } catch (error) {
+        watcher.audioError = error instanceof Error ? error.message : String(error)
+        continue
+      }
+      if (result.text === '') continue
+      const entry = {
+        id,
+        t: Number(segment.t) || Date.now(),
+        durSec: Number(segment.durSec) || 0,
+        db: segment.db,
+        style: segment.style,
+        emotion: segment.emotion,
+        emotionEvent: segment.emotionEvent,
+        tagLanguage: segment.tagLanguage,
+        text: result.text,
+        ms: result.ms,
+      }
+      if (!handleSpeechEvent(entry)) continue
+      watcher.dshSpeechRecent.push(entry)
+      if (watcher.dshSpeechRecent.length > 8) watcher.dshSpeechRecent.shift()
+    }
+  }
+
   /** Start the audio sidecar once and resolve when /health answers. */
   async function ensureAudioService() {
     if (audioService.ready !== null) return audioService.ready
@@ -4332,6 +5172,9 @@ export function apply(ctx, rawConfig) {
       // an ASR engine is configured so one process serves both.
       const asrPython = join(root, 'asr', 'venv', 'Scripts', 'python.exe')
       const basePython = join(root, 'ocr', 'venv', 'Scripts', 'python.exe')
+      // dsh-speech needs no CTranslate2, but it still wants VAD + the emotion
+      // tagger; the ASR venv is the one that has sherpa_onnx, so prefer it when
+      // present and fall back to the OCR venv for a truly zero-ASR install.
       const wantsAsr = asrEngine() !== ''
       const python = wantsAsr && existsSync(asrPython) ? asrPython : basePython
       if (!existsSync(python)) throw new Error(`audio sidecar venv is missing: ${python}`)
@@ -4422,7 +5265,12 @@ export function apply(ctx, rawConfig) {
     watcher.soundReady = Boolean(payload.sound && payload.sound.enabled)
     if (payload.sound && payload.sound.error) watcher.soundError = String(payload.sound.error)
     const speech = asrConfig()
-    if (speech !== null) {
+    // dsh-speech transcribes in the Host; the sidecar still cuts and tags. A
+    // missing voice-input bundle is a configuration fault, not a crash: report
+    // it once and keep capture + acoustic tags alive.
+    if (asrEngine() === ASR_ENGINE_DSH && speechToTextService() === null) {
+      watcher.audioError = 'DSH 内置语音服务不可用：请在插件页启用官方「语音输入」bundle（实验功能）。'
+    } else if (speech !== null) {
       try {
         const response = await fetch(`${audioUrl()}/asr/start`, {
           method: 'POST',
@@ -4431,7 +5279,14 @@ export function apply(ctx, rawConfig) {
           signal: AbortSignal.timeout(120000),
         })
         const started = await response.json().catch(() => ({}))
-        if (started && started.error) watcher.audioError = String(started.error)
+        if (started && started.error) {
+          watcher.audioError = String(started.error)
+        } else {
+          // The sidecar restarts its utterance ids with the session; align the
+          // reader so the first lines of a restart are not skipped.
+          watcher.asrNextId = 0
+          if (started && started.vad) watcher.asrInfo = { ...(watcher.asrInfo || {}), engine: asrEngine(), vad: started.vad }
+        }
       } catch (error) {
         watcher.audioError = error instanceof Error ? error.message : String(error)
       }
@@ -4466,6 +5321,10 @@ export function apply(ctx, rawConfig) {
         for (const event of payload.events) {
           watcher.audioEvents.push(event)
           watcher.audioNextId = Math.max(watcher.audioNextId, Number(event.id) || 0)
+          if (!captureValid() || !(Number(event.t) >= captureScope.snapshot().activeSince)) {
+            watcher.audioEvents.pop()
+            continue
+          }
           // A named sound event ("Knock 0.91") is its own kind: it is not the
           // atmosphere of the moment, it is something that just happened.
           if (event && event.kind === 'sound' && watcher.queue !== null) {
@@ -4476,10 +5335,11 @@ export function apply(ctx, rawConfig) {
                 text: names.slice(0, 3).join('/'),
                 labels: Array.isArray(event.labels) ? event.labels.slice(0, 3) : [],
               })
-              // A scream or shattering glass is a jump scare even when the
-              // picture did not flash: same short mute.
-              if (puzzleMode() && isScareSound(names)) {
-                noteScareNow(Number(event.t) || Date.now(), 'sound')
+              // A scream or shattering glass is a candidate, not a scare: the
+              // gate confirms it only when the audio source is trusted and a
+              // frame from the same moment exists.
+              if (puzzleMode() && isScareSound(names) && observedAudioTrusted()) {
+                noteScareSignal(Number(event.t) || Date.now(), 'sound', { soundIsScare: true })
               }
             }
           }
@@ -4492,61 +5352,19 @@ export function apply(ctx, rawConfig) {
       // Speech transcripts share the same timeline as picture and text, so
       // "what was said just now" is one read instead of three channels.
       if (watcher.audioRunning && asrEngine() !== '') {
-        const speech = await fetch(`${audioUrl()}/asr/events?since=${watcher.asrNextId}`, { signal: AbortSignal.timeout(3000) })
-        if (speech.ok) {
-          const spoken = await speech.json()
-          if (spoken && spoken.status) watcher.asrInfo = spoken.status
-          if (Array.isArray(spoken.events)) {
-            for (const event of spoken.events) {
-              const text = String((event && event.text) || '').trim()
-              if (text !== '' && watcher.queue !== null) {
-                const at = Number(event.t) || Date.now()
-                // The sidecar already knows the delivery: how long the line took,
-                // whether it was shouted, and what emotion the acoustic model
-                // heard. Dropping those fields here is why the wake used to be
-                // blind to a line that was screamed rather than spoken.
-                const heard = {}
-                if (Number.isFinite(Number(event.durSec))) heard.durSec = Number(event.durSec)
-                if (typeof event.emotion === 'string' && event.emotion !== '' && event.emotion !== 'unknown') heard.emotion = event.emotion
-                if (typeof event.style === 'string' && event.style !== '' && event.style !== 'unknown') heard.style = event.style
-                if (typeof event.emotionEvent === 'string' && event.emotionEvent !== '' && event.emotionEvent !== 'unknown') heard.voiceEvent = event.emotionEvent
-                if (watcher.lastAudioTag !== '') heard.soundTags = watcher.lastAudioTag
-                const hasConfidence = Object.prototype.hasOwnProperty.call(event, 'confidence') && Number.isFinite(Number(event.confidence))
-                if (hasConfidence) heard.confidence = Math.max(0, Math.min(1, Number(event.confidence)))
-                if (hasConfidence && heard.confidence < asrMinConfidence()) heard.lowConfidence = true
-                if (puzzleMode() && isScareVoice(heard)) noteScareNow(at, 'speech')
-                const speechEvidence = noteEvidence({
-                  t: at,
-                  source: 'asr',
-                  frame: '',
-                  region: 'audio',
-                  text,
-                  score: 0,
-                  kind: 'line',
-                })
-                if (speechEvidence !== '') {
-                  heard.evId = speechEvidence
-                  if (!heard.lowConfidence) maybeRecordNarrativeClue(text, speechEvidence, at, 'asr')
-                }
-                watcher.queue.add('speech', { text, at, ...heard })
-                // Puzzle mode keeps a coarse tension estimate so a tense scene
-                // slows the clue notices down instead of muting them.
-                if (puzzleMode()) {
-                  watcher.puzzle.tension = tensionFromAudio({
-                    style: heard.style || '',
-                    emotion: heard.emotion || '',
-                    soundTags: heard.soundTags || '',
-                  })
-                }
-                if (!heard.lowConfidence) {
-                  noteSceneText(text, at)
-                  noteDialogueLine(text)
-                  noteCandidateText(text, 'asr')
-                  if (!isCreditsText(text) && !isMenuText(text)) void maybeAutoCharacters(text)
-                }
-                void appendSpeech({ t: at, text, id: Number(event && event.id) || 0, ...heard })
+        if (asrEngine() === ASR_ENGINE_DSH) {
+          // The Host engine: the sidecar queued WAV segments, we transcribe here.
+          await pollDshSpeechSegments()
+        } else {
+          const speech = await fetch(`${audioUrl()}/asr/events?since=${watcher.asrNextId}`, { signal: AbortSignal.timeout(3000) })
+          if (speech.ok) {
+            const spoken = await speech.json()
+            if (spoken && spoken.status) watcher.asrInfo = spoken.status
+            if (Array.isArray(spoken.events)) {
+              for (const event of spoken.events) {
+                handleSpeechEvent(event)
+                watcher.asrNextId = Math.max(watcher.asrNextId, Number(event && event.id) || 0)
               }
-              watcher.asrNextId = Math.max(watcher.asrNextId, Number(event && event.id) || 0)
             }
           }
         }
@@ -4590,11 +5408,21 @@ export function apply(ctx, rawConfig) {
     let saved
     if (region === 'band') saved = await agent.saveBand(path, bandOptions())
     else if (rect) saved = await agent.save(path, maxWidth, false, { rect })
-    else saved = await agent.save(path, maxWidth, autoCropOption())
-    if (!saved || saved.ok !== true) throw new Error('could not save the clue frame')
+    else {
+      const crop = resolveCaptureRect({ rectString: String(readOption(config, 'captureRect', '')).trim(),
+        size: agentState.dimension, anchor: captureRectState.anchor })
+      if (crop.rect && crop.status === 'active') saved = await agent.save(path, maxWidth, false, { rect: crop.rect })
+      else if (crop.status !== 'off') return null
+      else saved = await agent.save(path, maxWidth, autoCropOption())
+    }
+    if (!saved || saved.ok !== true) return null
+    return { path, lines: await ocrSavedRegion(path, puzzleOcrEnhance()), capture: saved }
+  }
+
+  async function ocrSavedRegion(path, enhance = false) {
     const bytes = await readFile(path)
     const payload = { image: bytes.toString('base64') }
-    if (puzzleOcrEnhance()) payload.enhance = { gamma: 1.35, clahe: true }
+    if (enhance) payload.enhance = { gamma: 1.35, clahe: true }
     const response = await fetch(`${ocrServiceUrl()}/ocr-region`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -4613,7 +5441,7 @@ export function apply(ctx, rawConfig) {
         score: line && typeof line.score === 'number' ? line.score : 0,
       }))
       .filter((line) => line.text.length >= 2 && line.score >= 0.4)
-    return { path, lines }
+    return lines
   }
 
   /**
@@ -4624,7 +5452,8 @@ export function apply(ctx, rawConfig) {
    * scan is fine — the next tick is one scan interval away (default 30 s).
    */
   async function puzzleScanTick() {
-    if (!puzzleMode() || !watcher.running) return
+    if (!puzzleMode() || !captureValid() || !puzzleLoaded || !canUseObservedMemory()) return
+    const token = captureToken()
     const agent = agentState.agent
     if (agent === null) return
     if (watcher.puzzle.scanBusy) return
@@ -4641,8 +5470,10 @@ export function apply(ctx, rawConfig) {
     watcher.ocrOwner = 'clue'
     try {
       const scanned = await ocrClueRegion(agent, at)
+      if (!scanned || !captureAccepted(scanned.capture, token) || hasClueHostChrome(scanned.lines)) return
       for (const line of scanned.lines) {
-        recordClueLine(line.text, at, 'clue', line.score, { frame: scanned.path })
+        if (dropSelfEcho(line.text, scanned.capture.sampledAt, 'ocr')) continue
+        recordClueLine(line.text, scanned.capture.sampledAt, 'clue', line.score, { frame: scanned.path })
       }
       watcher.puzzle.lastScanAt = at
       void appendDecision({
@@ -4690,11 +5521,12 @@ export function apply(ctx, rawConfig) {
   }
 
   /** Run RapidOCR on a saved frame; only the dialogue band is sent. */
-  async function ocrWithRapid(agent) {
+  async function ocrWithRapid(agent, sampleId) {
     await ensureOcrService()
-    const bandPath = join(framesDir(), 'ocr-band.png')
+    const bandPath = join(framesDir(), 'ocr-band-' + randomUUID() + '.png')
     await mkdir(framesDir(), { recursive: true })
-    const band = await agent.saveBand(bandPath, bandOptions())
+    const band = await agent.saveBand(bandPath, { ...bandOptions(), sampleId })
+    if (band?.ev === 'blocked') return { capture: band, lines: [] }
     if (!band || band.ok !== true) throw new Error('could not save the OCR band')
     const bytes = await readFile(bandPath)
     await rm(bandPath, { force: true }).catch(() => {})
@@ -4709,6 +5541,7 @@ export function apply(ctx, rawConfig) {
     const lines = Array.isArray(payload.lines) ? payload.lines : []
     return {
       ms: payload.ms,
+      capture: band,
       lines: lines
         .map((line) => ({
           text: normalizeText(line && line.text !== undefined ? line.text : ''),
@@ -4724,12 +5557,14 @@ export function apply(ctx, rawConfig) {
    * ~60-80 ms per frame on this machine. Returns normalized lines with their
    * vertical centre as a fraction of image height.
    */
-  async function ocrFromAgent(agent) {
-    const response = await agent.send({ cmd: 'ocr' }, 30000)
+  async function ocrFromAgent(agent, sampleId) {
+    const response = await agent.send({ cmd: 'ocr', sampleId }, 30000)
+    if (response?.ev === 'blocked') return { capture: response, lines: [] }
     if (!response || response.ok !== true) throw new Error('Windows OCR did not return a result')
     const lines = Array.isArray(response.lines) ? response.lines : []
     return {
       ms: response.ms,
+      capture: response,
       lines: lines
         .map((line) => ({
           text: normalizeText(line && line.text !== undefined ? line.text : ''),
@@ -4807,8 +5642,9 @@ export function apply(ctx, rawConfig) {
    * change, not by the save. One pass at a time: a batch of three bands costs
    * seconds and must never hold the sampler hostage.
    */
-  function kickOcr(at) {
-    if (ocrEngine() === 'off' || agentState.agent === null) return
+  function kickOcr() {
+    if (!captureValid() || ocrEngine() === 'off' || agentState.agent === null) return
+    const token = captureToken()
     if (watcher.ocrBusy) {
       // A scan holding the lock makes the subtitle pass yield; with the default
       // subtitle priority the scan already skips rather than start, so this only
@@ -4826,7 +5662,7 @@ export function apply(ctx, rawConfig) {
     watcher.ocrBusy = true
     watcher.ocrOwner = 'subtitle'
     watcher.ocrError = ''
-    void ocrAndRecord(agentState.agent, at)
+    void ocrAndRecord(agentState.agent, token)
       .catch((error) => {
         watcher.ocrError = error instanceof Error ? error.message : String(error)
         watcher.error = watcher.ocrError
@@ -4837,6 +5673,81 @@ export function apply(ctx, rawConfig) {
       })
   }
 
+  /** Target-relative HUD sampling is opt-in and never fed to the clue channel. */
+  function maybeSampleFacts(now) {
+    if (banterMode() !== 'facts' || !captureValid() || watcher.settings.mode !== 'window'
+      || ocrEngine() === 'off' || factsBusy || watcher.ocrBusy || now < factsReadyAt) return
+    const resolved = resolveCaptureRect({ rectString: hudRect(), size: agentState.dimension, anchor: hudAnchor })
+    hudAnchor = resolved.anchor
+    if (!resolved.rect) return
+    factsReadyAt = now + 2000
+    factsBusy = true
+    const token = captureToken()
+    detach((async () => {
+      const path = join(framesDir(), 'frame-hud-' + randomUUID() + '.png')
+      let keep = false
+      try {
+        await ensureOcrService()
+        if (!captureValid(token)) return
+        await mkdir(framesDir(), { recursive: true })
+        const saved = await agentState.agent.save(path, 1280, false, { rect: resolved.rect })
+        if (!saved?.ok || !captureAccepted(saved, token)) return
+        const lines = await ocrSavedRegion(path)
+        if (!captureAccepted(saved, token) || hasClueHostChrome(lines)) return
+        const safe = lines.filter((line) => !isHostUi(line.text) && !dropSelfEcho(line.text, saved.sampledAt, 'ocr'))
+        const found = factTracker.observe(safe, { at: saved.sampledAt, sampleId: saved.sampleId, frame: path })
+        for (const fact of found) void appendDecision({ t: Date.now(), kind: 'fact-candidate', gate: 'hud-facts', ...fact })
+        keep = found.length > 0
+        if (keep) await pruneFrames(framesDir(), keepFrames(), { pin: (frame) => watcher.pinnedFrames.has(frame) })
+        await maybeFactBanter(token)
+      } finally {
+        factsBusy = false
+        if (!keep) await rm(path, { force: true }).catch(() => {})
+      }
+    })(), 'hud-facts')
+  }
+
+  async function maybeFactBanter(token) {
+    if (!captureValid(token) || banterMode() !== 'facts' || !autoNotify() || watcher.banterBusy || isScareMutedNow() || inboxDepth().total > 0) return
+    const now = Date.now()
+    if (watcher.puzzle.lastPlayerAskAt > 0 && now - watcher.puzzle.lastPlayerAskAt < 30_000) return
+    if (puzzleMode() && !banterAllowed({ policy: puzzleBanterPolicy(), now,
+      lastPuzzleChangeAt: watcher.puzzle.lastPuzzleChangeAt, lastPlayerAskAt: watcher.puzzle.lastPlayerAskAt }).allowed) return
+    if (['scare', 'credits', 'menu', 'revelation'].includes(currentScene()) || now - watcher.lastBanterAt < banterEverySec() * 1000) return
+    const fact = factTracker.next(now)
+    if (!fact || (!banterShadow() && !shadowMode() && petBackendKind() === 'off')) return
+    if (!banterShadow() && !shadowMode()) {
+      if (now - watcher.notifyWindowStart > 600_000) { watcher.notifyWindowStart = now; watcher.notifyCount = 0 }
+      const cap = notifyUnlimited() ? 0 : notifyMaxPer10Min()
+      if ((cap > 0 && watcher.notifyCount >= cap) || now - watcher.notifyAt < notifyMinGapMs()) return
+    }
+    const text = composeFactMessage({ fact, avoided: watcher.recentBanter })
+    const beatId = nextBeatId()
+    const details = { t: now, beatId, factId: fact.id, ...fact.evidence, promptChars: text.length, observedAt: fact.observedAt }
+    if (banterShadow() || shadowMode()) {
+      factTracker.consume(fact)
+      watcher.lastBanterAt = now
+      void appendDecision({ ...details, kind: 'banter-shadow', mode: banterShadow() ? 'facts' : 'shadow', prompt: text.slice(0, 160) })
+      return
+    }
+    watcher.banterBusy = true
+    try {
+      const ok = await sendNotice(text, { token, beatId, fact: true, expiresAt: fact.expiresAt, sourceAt: fact.observedAt })
+      if (!ok || !captureValid(token)) {
+        void appendDecision({ ...details, kind: 'banter-attempt', ok: false })
+        return
+      }
+      factTracker.consume(fact)
+      watcher.lastBanterAt = now
+      watcher.notifyAt = now
+      watcher.notifyCount += 1
+      watcher.banterCount += 1
+      void appendDecision({ ...details, kind: 'banter', trigger: 'facts' })
+    } finally {
+      watcher.banterBusy = false
+    }
+  }
+
   /**
    * One agent frame: classify the change, then save / log / wake by kind.
    *
@@ -4845,10 +5756,14 @@ export function apply(ctx, rawConfig) {
    * `maybeNotify`.
    */
   async function onAgentFrame(frame) {
+    noteCapture(frame)
+    const token = captureToken()
+    if (!captureAccepted(frame, token)) return
     watcher.lastTickAt = Date.now()
     watcher.samples = frame.i
     watcher.lastRatio = frame.diff
     if (!watcher.running || agentState.saving) return
+    maybeSampleFacts(Date.now())
     if (frame.diff < watcher.settings.changeThreshold) return
     const rows = Array.isArray(frame.rows) ? frame.rows : null
     const change = classifySample({
@@ -4858,15 +5773,17 @@ export function apply(ctx, rawConfig) {
       rows: rows !== null && rows.length > 0 ? rows.length : GRID_ROWS,
       back: typeof frame.back === 'number' ? frame.back : null,
     })
-    // Declared before the flash branch: `noteScareNow(now, …)` used to sit above
-    // this line, which is a temporal-dead-zone ReferenceError on the first white
-    // flash. It escaped as an unhandled rejection and killed the Host (round 7,
-    // 2026-12-05 19:00 local). Keep the declaration first.
+    // Declared before the flash branch: the scare call once sat above this line,
+    // which is a temporal-dead-zone ReferenceError on the first white flash. It
+    // escaped as an unhandled rejection and killed the Host (round 7, 2026-12-05
+    // 19:00 local). The candidate path still uses `now`, so keep the order.
     const now = Date.now()
     if (change.kind === 'flash') {
-      // A white blink in a horror game is a jump scare far more often than it is
-      // a rendering artefact: the companion goes quiet for a few seconds.
-      noteScareNow(now, 'flash')
+      // A visual flash is a candidate, not a scare: the gate decides whether a
+      // trusted source can confirm it. Flash alone no longer mutes or plays a
+      // scared line (2026-12-05 review: 20/20 reactions came from this path and
+      // the retained frames show menus/narration behind most of them).
+      noteScareSignal(now, 'flash')
       // Only a picture change can be undone: a subtitle blinking back out is
       // simply not worth an event.
       if (watcher.lastMotion !== null && watcher.lastMotion.change !== 'overlay') markFlash()
@@ -4882,14 +5799,19 @@ export function apply(ctx, rawConfig) {
     agentState.saving = true
     try {
       const saved = await saveFromAgent(agentState.agent, watcher.settings.maxWidth)
+      if (!captureAccepted(saved.capture, token)) {
+        await rm(saved.path, { force: true }).catch(() => {})
+        return
+      }
       watcher.changes += 1
-      watcher.lastFrameAt = Date.now()
+      watcher.lastFrameAt = saved.capture.sampledAt
       watcher.lastPath = saved.path
       const record = {
         path: saved.path,
         at: watcher.lastFrameAt,
         ratio: Number(change.ratio.toFixed(3)),
         change: change.kind,
+        capture: saved.capture,
       }
       watcher.frames.push(record)
       recordMotion(change, record)
@@ -4897,7 +5819,7 @@ export function apply(ctx, rawConfig) {
       if (watcher.frames.length > frameHistory()) watcher.frames.splice(0, watcher.frames.length - frameHistory())
       // The timeline got the event either way; only a cut or a big move is worth
       // interrupting the player for.
-      if (shouldWake(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts }), 'wake')
+      if (shouldWake(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts, frame: record.path, sampledAt: record.at }), 'wake')
       await pruneFrames(framesDir(), keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
     } catch (error) {
       watcher.error = error instanceof Error ? error.message : String(error)
@@ -4909,11 +5831,18 @@ export function apply(ctx, rawConfig) {
   /** Start native sampling for the given settings; throws when the agent fails. */
   async function startNativeWatch(settings) {
     const agent = await getAgent()
+    const generation = watcher.generation
+    if (agentState.offCaptureStatus) agentState.offCaptureStatus()
+    agentState.offCaptureStatus = agent.onCaptureStatus((meta) => {
+      if (generation === watcher.generation) noteCapture(meta)
+    })
     const started = await agent.start(agentOptions(settings, settings.fps, 12))
+    if (generation !== watcher.generation) return started
     if (agentState.offFrame !== null) agentState.offFrame()
     agentState.offFrame = agent.onFrame((frame) => {
       // A throw inside the frame handler must never reach the Host: an unhandled
       // rejection is fatal there, so one bad frame would take the whole app down.
+      if (generation !== watcher.generation) return
       void onAgentFrame(frame).catch((error) => {
         watcher.error = error instanceof Error ? error.message : String(error)
         void appendDecision({
@@ -4928,14 +5857,17 @@ export function apply(ctx, rawConfig) {
     watcher.engine = 'native'
     watcher.fps = settings.fps
     watcher.lastRatio = 0
-    noteWindowTitle(started.title, 'start')
-    armTitlePoll(1000)
+    noteCapture(started)
     return started
   }
 
   /** Stop native sampling and detach the frame listener. */
   function stopNativeWatch() {
     stopTitlePoll()
+    if (agentState.offCaptureStatus) {
+      agentState.offCaptureStatus()
+      agentState.offCaptureStatus = null
+    }
     if (agentState.offFrame !== null) {
       agentState.offFrame()
       agentState.offFrame = null
@@ -5112,74 +6044,68 @@ export function apply(ctx, rawConfig) {
       })
       const dir = framesDir()
 
-      // Fast path: the capture agent grabs and saves a frame in tens of
-      // milliseconds. When the watcher already runs it samples continuously, so
-      // the saved picture is fresh; otherwise the agent is started and stopped
-      // around this single frame.
+      // A one-off override is independent: never repoint the background agent
+      // or feed its pixels to the watched target's timeline/remembered clues.
+      const settings = watcher.settings
+      const sameTarget = !target.region && target.mode === settings?.mode
+        && target.windowTitle === settings.windowTitle && target.processName === settings.processName
+      const local = !watcher.runningAgent || !sameTarget
+      const token = captureToken()
+      const generation = watcher.generation
+      let temporary = null
       try {
-        const agent = await getAgent()
-        const alreadyRunning = watcher.runningAgent
-        if (!alreadyRunning) {
-          // Raise the window for a one-off look: a hidden or minimised game shows
-          // nothing on screen, and BitBlt can only copy screen pixels.
-          const started = await agent.start({ ...agentOptions(target, 2, 12), raise: true })
-          agentState.dimension = { width: started.w, height: started.h }
+        const agent = local ? (temporary = new CaptureAgent()) : await getAgent()
+        let started = null
+        if (local) started = await agent.start({ ...agentOptions(target, 2, 12), once: true })
+        if (!watcher.running || generation !== watcher.generation) throw new Error('盯屏已切换，请重试。')
+        const saved = await saveFromAgent(agent, target.maxWidth, started?.sampleId,
+          local ? { dimension: { width: started?.w, height: started?.h } } : null)
+        if (!watcher.running || generation !== watcher.generation || (!local && !captureAccepted(saved.capture, token))) {
+          throw new Error('目标已切换或不可见，请重试。')
         }
-        try {
-          const saved = await saveFromAgent(agent, target.maxWidth)
-          await pruneFrames(dir, keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
-          watcher.lastPath = saved.path
-          watcher.lastFrameAt = Date.now()
-          let text = ''
-          if (ocrEngine() !== 'off') {
-            try {
-              const at = Date.now()
-              const ocr = await ocrFrameText(agent)
-              // rapidocr already reads the bottom band, so its y is relative to
-              // that band; Windows OCR reads the whole frame and needs the cut.
-              const forRecord = ocrEngine() === 'windows'
-                ? windowsDialogueLines(ocr.lines)
-                : ocr.lines
-              recordOcrLines(forRecord, at, 'look')
-              text = ocr.lines
-                .filter((line) => !isHostUi(line.text) && !isNoiseLine(line.text))
-                .map((line) => line.text)
-                .slice(0, 24)
-                .join(' / ')
-                .slice(0, 600)
-            } catch (error) {
-              watcher.error = error instanceof Error ? error.message : String(error)
+        let text = ''
+        if (ocrEngine() !== 'off') {
+          try {
+            const ocr = await ocrFrameText(agent, saved.capture.sampleId)
+            const matching = ocr.capture?.sampleId === saved.capture.sampleId
+            if (matching && !hasClueHostChrome(ocr.lines)) {
+              if (!local && captureAccepted(ocr.capture, token)) {
+                const forRecord = ocrEngine() === 'windows' ? windowsDialogueLines(ocr.lines) : ocr.lines
+                // The OCR input and delivered PNG share a sample, even when the
+                // OCR band and configured view crop cover different regions.
+                text = forRecord.filter((line) => !isHostUi(line.text) && !isNoiseLine(line.text)).map((line) => line.text).slice(0, 24).join(' / ').slice(0, 600)
+              } else if (local) {
+                text = ocr.lines.filter((line) => !isHostUi(line.text) && !isNoiseLine(line.text)).map((line) => line.text).slice(0, 24).join(' / ').slice(0, 600)
+              }
             }
+          } catch (error) {
+            watcher.error = error instanceof Error ? error.message : String(error)
           }
-          // The agent reports the size it actually wrote (cropping changes it).
-          const dimension = agentState.dimension || { width: 0, height: 0 }
-          const width = typeof saved.width === 'number' && saved.width > 0 ? saved.width : dimension.width
-          const height = typeof saved.height === 'number' && saved.height > 0 ? saved.height : dimension.height
-          const clueReceipt = args.forClue === true ? await clueLookReceipt(saved.path, text) : {}
-          if (clueReceipt.textNote) {
-            text = text === '' ? clueReceipt.textNote : text + '\n' + clueReceipt.textNote
-          }
-          return {
-            path: saved.path,
-            window: target.mode === 'window'
-              ? (target.windowTitle || target.processName || 'window')
-              : '(full desktop)',
-            width,
-            height,
-            bytes: saved.bytes,
-            text,
-            recent: recentSummary(10),
-            ...(args.forClue === true ? clueReceipt : {}),
-          }
-        } finally {
-          if (!alreadyRunning) await agent.stop().catch(() => {})
+        }
+        if (!watcher.running || generation !== watcher.generation || (!local && !captureAccepted(saved.capture, token))) {
+          throw new Error('目标已切换或不可见，请重试。')
+        }
+        const clueReceipt = args.forClue === true && !local && canUseObservedMemory()
+          ? await clueLookReceipt(saved.path, text) : {}
+        if (clueReceipt.textNote) text = text ? text + '\n' + clueReceipt.textNote : clueReceipt.textNote
+        return {
+          path: saved.path,
+          window: saved.capture.title || (target.region ? '(region)' : '(full desktop)'),
+          width: saved.width,
+          height: saved.height,
+          bytes: saved.bytes,
+          text,
+          recent: sameTarget ? recentSummary(10) : {},
+          ...clueReceipt,
         }
       } catch (error) {
-        // Fall through to the one-shot PowerShell capture (slower, but also
-        // works when the agent cannot start on this machine).
         watcher.error = error instanceof Error ? error.message : String(error)
+      } finally {
+        if (temporary) await temporary.dispose()
       }
+      if (!watcher.running || generation !== watcher.generation) throw new Error('盯屏已切换，请重试。')
 
+      if (target.mode === 'window' && !target.region && !local) throw new Error('目标窗口采集暂停：无法确认可见像素，请让目标窗口处于前台并移开覆盖窗口。')
       const payload = await captureFrame({
         mode: 'capture',
         target: target.mode,
@@ -5189,9 +6115,9 @@ export function apply(ctx, rawConfig) {
         maxWidth: target.maxWidth,
         outDir: dir,
       })
+      if (payload.captureStatus === 'blocked') throw new Error('目标窗口采集暂停（' + payload.captureReason + '）；请切回目标并移开覆盖。')
+      if (!watcher.running || generation !== watcher.generation) throw new Error('盯屏已切换，请重试。')
       await pruneFrames(dir, keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
-      watcher.lastPath = payload.path
-      watcher.lastFrameAt = Date.now()
       return {
         path: payload.path,
         window: payload.window,
@@ -5230,7 +6156,9 @@ export function apply(ctx, rawConfig) {
       running: watcher.running,
       mode: target.mode,
       windowTitle: target.windowTitle || '',
-      actualWindowTitle: agentState.title || '',
+      actualWindowTitle: captureScope.snapshot().title || '',
+      capture: captureScope.snapshot(),
+      memoryIdentity: memoryIdentity(),
       processName: target.processName || '',
       samples: watcher.samples,
       changes: watcher.changes,
@@ -5282,9 +6210,20 @@ export function apply(ctx, rawConfig) {
         `${watcher.samples} 次采样 · ${watcher.changes} 次变化 · 最近一次 ${ago(watcher.lastTickAt)}`)
     }
 
+    if (watcher.running) {
+      const actual = captureScope.snapshot()
+      push('target', '采集目标', actual.status === 'ok' ? 'ok' : 'warn',
+        actual.status === 'ok' ? (actual.title || '显式全屏') + ' · ' + actual.source
+          : '已暂停：' + (actual.reason || '等待确认目标') + '。请切回选中的窗口并移开遮挡。')
+      const identity = memoryIdentity()
+      push('memory-source', '记忆分区', identity.space ? 'ok' : 'warn', identity.space || '未绑定：屏幕模式需手填空间，窗口模式需确认来源。')
+    }
+
     // 2. Frames: sampling can run without ever saving one (a still screen).
     if (!watcher.running) {
       push('frames', '画面帧', 'off', '盯屏关闭，没有截图。')
+    } else if (!captureValid()) {
+      push('frames', '画面帧', 'warn', '采集来源未确认，已暂停使用画面。')
     } else if (watcher.lastPath === '') {
       push('frames', '画面帧', 'warn', '还在采样，但一帧都还没保存：画面一直没动，或变化阈值太高。')
     } else {
@@ -5345,10 +6284,13 @@ export function apply(ctx, rawConfig) {
 
     // 5. ASR: running, loaded, and did a single line come out?
     const asr = asrEngine()
-    if (asr !== 'faster-whisper' && asr !== 'http-api') {
+    if (asr === '') {
       push('asr', '语音转写（ASR）', 'off', '没有启用转写：只有响度和声音事件，没有台词。')
     } else if (!watcher.running) {
       push('asr', '语音转写（ASR）', 'off', `引擎 ${asr}，盯屏关闭时不做转写。`)
+    } else if (asr === ASR_ENGINE_DSH && speechToTextService() === null) {
+      push('asr', '语音转写（ASR）', 'fail',
+        'dsh-speech 需要官方「语音输入」bundle：在插件页启用它，并等 SenseVoice 模型下载完成。')
     } else {
       let status = null
       let statusError = ''
@@ -5370,6 +6312,11 @@ export function apply(ctx, rawConfig) {
       } else if (!(status.transcribed > 0)) {
         push('asr', '语音转写（ASR）', 'warn',
           `${status.engine} 就绪（${status.device} · ${status.vad}），但还没转出过一句：可能一直没人说话。`)
+      } else if (status.deferred) {
+        // dsh-speech: the sidecar only cuts and parks WAVs; the Host transcribes.
+        push('asr', '语音转写（ASR）', 'ok',
+          `${status.engine} · ${status.device} · 已切 ${status.transcribed} 段交由 DSH SenseVoice`
+          + (speechToTextService() !== null ? ' · 服务在线' : ' · 服务未启用'))
       } else {
         push('asr', '语音转写（ASR）', 'ok',
           `${status.engine} · ${status.device} · ${status.vad} · 已转 ${status.transcribed} 句`
@@ -5446,8 +6393,12 @@ export function apply(ctx, rawConfig) {
     watcher.lastBanterAt = 0
     watcher.banterCount = 0
     watcher.recentBanter.length = 0
-    watcher.scene = { kind: 'dialogue', until: 0, reason: '' }
+    watcher.scene = { kind: 'dialogue', state: 'narrative', until: 0, reason: '' }
+    watcher.segmentSeq = 0
+    watcher.petSpeakBackoffUntil = 0
+    watcher.lastPetSpeakAt = 0
     watcher.peakMotion = 0
+    resetVaultForSession()
     // A new session starts with no candidate nouns: the previous game's cast must
     // not leak into this one's list.
     nounTracker.reset()
@@ -5463,11 +6414,21 @@ export function apply(ctx, rawConfig) {
       lastScareReactionAt: 0,
       scareReactionPending: false,
       scareReactionSeq: 0,
+      lastConfirmedScareAt: 0,
+      lastConfirmedScareReason: '',
       lastNarrativeClueAt: 0,
       tension: 0,
       lastScanAt: 0,
       scanBusy: false,
       lastScanError: '',
+      suppressed: 0,
+      pendingNotice: null,
+      lastNoticeSentAt: 0,
+      lastPlayerAskAt: 0,
+      lastPlayerAskId: '',
+      lastPuzzleChangeAt: 0,
+      lastPuzzleChangeSource: null,
+      seenClues: new Map(),
     }
     // Evidence belongs to the session, not the plugin: a new switch-on starts a
     // fresh ring (ids keep counting so an old id can never resolve to a new frame).
@@ -5496,6 +6457,22 @@ export function apply(ctx, rawConfig) {
       petTimer = null
     }
     watcher.generation += 1
+    captureScope.reset(watcher.settings.mode)
+    captureLogKey = ''
+    agentState.title = ''
+    agentState.hwnd = 0
+    agentState.pid = 0
+    factTracker.clear()
+    hudAnchor = null
+    activeDelivery = null
+    pendingDeliveries.clear()
+    scareGate.reset()
+    sceneEvidence.reset()
+    puzzleScope.reset()
+    segmentTracker.reset()
+    visualEvents.reset()
+    cast.reset()
+    factsReadyAt = 0
     watcher.running = true
     // The settings this session runs with, written once at the switch: a debrief
     // can then explain behaviour (echo, density, capture) instead of guessing.
@@ -5513,16 +6490,20 @@ export function apply(ctx, rawConfig) {
     // against the new size instead of being reported as stale forever.
     resetCaptureRectAnchor()
     puzzleLoaded = false
+    const generation = watcher.generation
     try {
       await startNativeWatch(watcher.settings)
     } catch (error) {
       watcher.runningAgent = false
-      watcher.engine = 'powershell'
+      watcher.engine = watcher.settings.mode === 'screen' ? 'powershell' : ''
       watcher.fps = 0
       watcher.error = error instanceof Error ? error.message : String(error)
-      armSamplerLoop()
+      if (watcher.settings.mode === 'screen') armSamplerLoop()
+      else noteCapture({ captureStatus: 'error', captureReason: 'native_unavailable', sourceMode: 'window' })
     }
+    if (!watcher.running || generation !== watcher.generation) return watchState()
     await loadVideoHotwords()
+    if (!watcher.running || generation !== watcher.generation) return watchState()
     if (audioSource() !== '') {
       try {
         await startAudioCapture()
@@ -5534,9 +6515,8 @@ export function apply(ctx, rawConfig) {
     // a number painted on a wall is a clue even when nothing moves. The clue and
     // puzzle tables are loaded first, so the scan can merge into them; the answer
     // vault starts empty because its plaintext only ever lives in this process.
-    resetVaultForSession()
-    await loadPuzzleState()
-    armPuzzleScan(1000)
+    if (captureValid() && !puzzleLoaded) await queuePuzzleLoad()
+    if (watcher.running && generation === watcher.generation) armPuzzleScan(1000)
     return watchState()
   }
 
@@ -5547,6 +6527,7 @@ export function apply(ctx, rawConfig) {
     stopSolverSidecar()
     stopNativeWatch()
     stopWatcher()
+    captureScope.reset()
     await stopAudioCapture().catch(() => {})
     // 关就是真的关：把音频/转写服务进程也一起收掉，后台不留任何采集通道。
     stopAudioService()
@@ -5554,6 +6535,7 @@ export function apply(ctx, rawConfig) {
     watcher.audioEvents = []
     watcher.lastAudioTag = ''
     watcher.asrNextId = 0
+    watcher.dshSpeechRecent = []
     watcher.ocrBusy = false
     watcher.ocrOwner = null
     stopNoticeQueue()
@@ -5596,7 +6578,7 @@ export function apply(ctx, rawConfig) {
           ? `\n宠物：${value.pet.backend}${value.pet.said ? ` · 已说 ${value.pet.said} 句` : ''}${value.values?.petAnimations === false ? ' · 动作关' : ''}${value.pet.error ? ` · 失败：${value.pet.error}` : ''}`
           : ''
         const banterNote = value.banter && value.banter.mode !== 'off'
-          ? `\n吐槽：开（按台词${value.banter.count ? ` · 已说 ${value.banter.count} 次` : ''}）· 触发=${value.banter.trigger === 'events' ? '有戏才说' : '攒够就说'} · ${value.banter.customPrompt ? '自定义指令' : '默认指令'}`
+          ? `\n吐槽：开（${value.banter.mode === 'facts' ? '按玩法事实' : '按台词'}${value.banter.count ? ` · 已说 ${value.banter.count} 次` : ''}）· 触发=${value.banter.trigger === 'events' ? '有戏才说' : '攒够就说'} · ${value.banter.customPrompt ? '自定义指令' : '默认指令'}`
           : ''
         const memoryNote = value.values?.memoryEnabled === false
           ? '\n记忆：关'
@@ -5617,13 +6599,18 @@ export function apply(ctx, rawConfig) {
         const backlog = queued > 0
           ? `\n排队：本轮 ${inbound.nextTurn ?? 0} 条、下一步 ${inbound.nextStep ?? 0} 条（其中插件提醒 ${inbound.plugin ?? 0} 条）${value.skipped ? `；已跳过 ${value.skipped} 次唤醒` : ''}`
           : (value.skipped ? `\n已跳过 ${value.skipped} 次唤醒（会话在忙）` : '')
+        const identity = value.memoryIdentity || {}
+        const identityNote = identity.basis ? '\n实际记忆：' + (identity.space || '暂停') + ' · ' + identity.basis : ''
+        const capture = value.capture || {}
+        const targetNote = capture.status && capture.status !== 'idle'
+          ? `\n实际采集：${capture.title || capture.proc || capture.mode || '未确认'} · ${capture.status === 'ok' ? '已确认' : '暂停'}${capture.reason ? '（' + capture.reason + '）' : ''}` : ''
         const warningNote = value.warning ? `\n注意：${value.warning}` : ''
         return [{
           type: 'text',
           text: (value.running
             ? `正在盯屏（${where}${engineLabel ? ' · ' + engineLabel : ''}）：采样 ${value.samples} 次、场景变化 ${value.changes} 次${cutNote}${textLabel}，最近一次变化 ${lastChange}${lastTick}。${latest}${failure}`
             : `未在盯屏（${where}，累计采样 ${value.samples} 次、变化 ${value.changes} 次${cutNote}${textLabel}）。${latest}${failure}`)
-            + ` · build ${value.build}` + backlog + imageNote + petNote + banterNote + memoryNote + cropNote + overlayNote + warningNote + recentText,
+            + ` · build ${value.build}` + targetNote + identityNote + backlog + imageNote + petNote + banterNote + memoryNote + cropNote + overlayNote + warningNote + recentText,
         }]
       },
     },
@@ -5640,6 +6627,8 @@ export function apply(ctx, rawConfig) {
       return jsonSafe({
         running: watcher.running,
         mode: watcher.settings === null ? resolveTarget(config).mode : watcher.settings.mode,
+        capture: captureScope.snapshot(),
+        memoryIdentity: memoryIdentity(),
         samples: watcher.samples,
         changes: watcher.changes,
         cuts: watcher.cuts,
@@ -5777,6 +6766,10 @@ export function apply(ctx, rawConfig) {
       },
     },
     async execute(args) {
+      if (args?.action !== 'spaces' && companionTurnToken !== null && !captureValid(companionTurnToken)) {
+        return { ok: false, reason: '这个陪伴回合的采集目标已失效' }
+      }
+      if (args?.action !== 'spaces' && !canUseObservedMemory()) return { ok: false, reason: '采集来源或记忆空间未确认' }
       if (args && args.action === 'spaces') {
         return { ok: true, action: 'spaces', space: memorySpace(), spaces: await listMemorySpaces() }
       }
@@ -5810,7 +6803,7 @@ export function apply(ctx, rawConfig) {
       const action = args && args.action === 'remember' ? 'remember' : 'read'
       if (action === 'remember') {
         const space = memorySpace()
-        const result = await applyMemoryWrite(args, space)
+        const result = await applyMemoryWrite(args, space, companionTurnToken)
         const state = await loadMemory()
         return {
           ok: result.ok,
@@ -6065,7 +7058,8 @@ export function apply(ctx, rawConfig) {
     name: 'game_speech',
     description:
       'Inspect or control the speech-to-text channel. It cuts the captured audio (game sound or microphone) into utterances with a silence detector '
-      + 'and transcribes each one with the configured backend: local faster-whisper by default, or any OpenAI-compatible /audio/transcriptions endpoint. '
+      + 'and transcribes each one with the configured backend: local faster-whisper (GPU/CPU, hotword-biased), any OpenAI-compatible /audio/transcriptions '
+      + 'endpoint, or the Host\'s own DSH SenseVoice service (dsh-speech, local CPU, shared with DSH voice input). '
       + 'Status lists the most recent transcript lines with timestamps and per-utterance latency.',
     parameters: {
       type: 'object',
@@ -6136,7 +7130,11 @@ export function apply(ctx, rawConfig) {
         await ensureAudioService()
         status = await fetch(audioUrl() + '/asr/status', { signal: AbortSignal.timeout(4000) }).then((r) => r.json())
         const payload = await fetch(audioUrl() + '/asr/events?since=0', { signal: AbortSignal.timeout(4000) }).then((r) => r.json())
-        const asrEvents = Array.isArray(payload.events) ? payload.events.slice(-6) : []
+        // dsh-speech lines are transcribed here, not by the sidecar: its event
+        // ring stays empty, so read the Host ring this plugin maintains.
+        const asrEvents = asrEngine() === ASR_ENGINE_DSH
+          ? watcher.dshSpeechRecent.slice(-6)
+          : (Array.isArray(payload.events) ? payload.events.slice(-6) : [])
         // Subtitles seen by the change sampler in the same window, used to
         // correct transcripts (OCR reads the exact characters).
         const subtitles = watcher.textEvents.map((event) => ({ at: event.at, text: event.text }))
@@ -6273,6 +7271,15 @@ export function apply(ctx, rawConfig) {
         if (!linked.ok) return { ok: false, action, reason: linked.reason }
         puzzleState.puzzles = linked.puzzles
         puzzleState.clues = linked.clues
+        // Linking the first clue is confirmed progress: the puzzle moves from
+        // "seen" to "being worked", while solved/abandoned stay untouched.
+        const linkedPuzzle = puzzleState.puzzles.find((row) => row.puzzleId === String(args.puzzleId || ''))
+        if (linkedPuzzle && linkedPuzzle.status === 'unsolved') {
+          puzzleState.puzzles = puzzleState.puzzles.map((row) => row.puzzleId === linkedPuzzle.puzzleId
+            ? { ...row, status: 'candidate' }
+            : row)
+          void appendDecision({ t: Date.now(), kind: 'puzzle-progress', puzzleId: linkedPuzzle.puzzleId, status: 'candidate', reason: 'clue-linked' })
+        }
         await savePuzzleState('clue-linked')
         return { ok: true, action, digest: puzzleDigestCache }
       }
@@ -6340,7 +7347,7 @@ export function apply(ctx, rawConfig) {
       + 'action=read shows a puzzle with its clues; action=list shows all open puzzles and the digest. '
       + 'action=solve runs the deterministic solver on a constraints object (spec §8.1) and returns only status/count — never the answer; '
       + 'the candidate is sealed into the answer vault. action=verify checks a guess the player typed. '
-      + 'action=advance_hint raises the hint level, but ONLY with playerRequest containing the player\'s own words; L0–L2 reveal nothing, '
+      + 'action=advance_hint raises the hint level only when the player themselves asked within the last two minutes (the plugin verifies the message id); playerRequest must quote their words, never invent them. L0–L2 reveal nothing, '
       + 'L3 a method, L4 a masked answer, L5 the full answer. action=solve_done marks a puzzle solved by the player. '
       + 'Only available in horror-puzzle mode.',
     parameters: {
@@ -6351,6 +7358,7 @@ export function apply(ctx, rawConfig) {
         puzzleId: { type: 'string', description: 'Puzzle id, e.g. p_001 (required for every action except list).' },
         description: { type: 'string', description: 'action=define: what the puzzle is, e.g. "四位数密码锁".' },
         location: { type: 'string', description: 'action=define: where it is, e.g. 书房.' },
+        target: { type: 'string', description: 'action=define: what the player must enter/do to pass it, e.g. "四位数密码" or "按顺序踩格".' },
         clues: { type: 'array', items: { type: 'string' }, description: 'action=define: clue ids that belong to this puzzle.' },
         hintLevel: { type: 'integer', description: 'action=define: starting hint level 0–5 (defaults to puzzleHintDefault).' },
         constraints: { type: 'object', additionalProperties: true, description: 'action=solve: the §8.1 DSL object ({kind, domain, constraints}); see the puzzle-mode appendix for the supported kinds.' },
@@ -6445,7 +7453,7 @@ export function apply(ctx, rawConfig) {
       const ALLOWED = ['list', 'read', 'define', 'solve', 'verify', 'advance_hint', 'solve_done']
       const action = ALLOWED.includes(args.action) ? args.action : 'list'
       if (action === 'list') {
-        return { ok: true, action, puzzles: puzzleState.puzzles, digest: puzzleDigestCache }
+        return { ok: true, action, puzzles: puzzleState.puzzles, digest: puzzleDigestCache, scope: puzzleScope.snapshot() }
       }
       const puzzle = puzzleState.puzzles.find((row) => row.puzzleId === String(args.puzzleId || ''))
       if (!puzzle && action !== 'define') {
@@ -6453,12 +7461,34 @@ export function apply(ctx, rawConfig) {
       }
       if (action === 'read') {
         const byId = new Map(puzzleState.clues.map((clue) => [clue.clueId, clue]))
+        const linkedClues = (puzzle.clues || []).map((id) => byId.get(id)).filter(Boolean)
+        const evidenceIds = [...new Set(linkedClues.flatMap((clue) => (Array.isArray(clue.evidence) ? clue.evidence : [])))].slice(-40)
+        const hint = puzzleScope.hintLevel({
+          puzzleId: puzzle.puzzleId,
+          segmentSeq: watcher.segmentSeq,
+          room: puzzle.location || '',
+          at: Date.now(),
+        })
         return {
           ok: true,
           action,
-          puzzle,
-          clues: (puzzle.clues || []).map((id) => byId.get(id)).filter(Boolean),
+          puzzle: {
+            puzzleId: puzzle.puzzleId,
+            roomId: puzzle.location || '',
+            segmentId: watcher.segmentSeq,
+            target: puzzle.target || '',
+            description: puzzle.description,
+            status: puzzle.status || 'unsolved',
+            evidenceIds,
+            linkedClues: (puzzle.clues || []).length,
+            registeredHintLevel: Number(puzzle.hintLevel) || 0,
+            authorizedHintLevel: hint.level,
+            hintAuthorized: hint.authorized,
+            authorization: puzzleScope.snapshot().authorization,
+          },
+          clues: linkedClues,
           digest: puzzleDigestCache,
+          scope: puzzleScope.snapshot(),
         }
       }
 
@@ -6472,13 +7502,20 @@ export function apply(ctx, rawConfig) {
         const result = upsertPuzzle(puzzleState.puzzles, {
           description: args.description,
           location: args.location,
+          target: args.target,
           clues: args.clues,
           hintLevel: Number.isFinite(Number(args.hintLevel)) ? Number(args.hintLevel) : puzzleHintDefault(),
         })
         if (result.puzzle === null) return { ok: false, action, reason: 'description 不能为空：一句话说清这是什么机关。' }
         puzzleState.puzzles = result.puzzles
+        puzzleScope.open({
+          puzzleId: result.puzzle.puzzleId,
+          room: result.puzzle.location || '',
+          segmentSeq: watcher.segmentSeq,
+          at: Date.now(),
+        })
         await savePuzzleState('puzzle-defined')
-        return { ok: true, action, created: result.created, puzzle: result.puzzle, digest: puzzleDigestCache }
+        return { ok: true, action, created: result.created, puzzle: result.puzzle, digest: puzzleDigestCache, scope: puzzleScope.snapshot() }
       }
 
       if (action === 'solve') {
@@ -6552,11 +7589,44 @@ export function apply(ctx, rawConfig) {
         if (request === '') {
           return { ok: false, action, reason: '需要玩家明确要求才能提高提示等级：把玩家原话传进 playerRequest。' }
         }
+        // The words must come from a real player turn this plugin observed: a
+        // model-written request, or a request carried over from another room, is
+        // not an authorization. The id was recorded on the flat/nested player
+        // event and pairs with the same puzzle/segment scope.
+        const askAge = watcher.puzzle.lastPlayerAskAt > 0 ? Date.now() - watcher.puzzle.lastPlayerAskAt : Infinity
+        if (!watcher.puzzle.lastPlayerAskId || askAge > HINT_AUTH_TTL_MS) {
+          return {
+            ok: false,
+            action,
+            reason: '提示升级需要玩家本人最近 2 分钟内的消息；现在没有可核验的玩家消息 id，不能由模型自行升级。',
+            lastPlayerAskAgeSeconds: Number.isFinite(askAge) ? Math.round(askAge / 1000) : null,
+          }
+        }
+        const step = Number.isFinite(Number(args.levels))
+          ? Math.max(1, Math.min(5, Math.round(Number(args.levels))))
+          : 1
+        const targetLevel = Math.min(5, (Number(puzzle.hintLevel) || 0) + step)
+        puzzleScope.open({
+          puzzleId: puzzle.puzzleId,
+          room: puzzle.location || '',
+          segmentSeq: watcher.segmentSeq,
+          at: Date.now(),
+        })
+        const authorization = puzzleScope.authorize({
+          puzzleId: puzzle.puzzleId,
+          level: targetLevel,
+          segmentSeq: watcher.segmentSeq,
+          room: puzzle.location || '',
+          at: Date.now(),
+        })
+        if (!authorization.ok) {
+          return { ok: false, action, reason: '提示授权失效：' + authorization.reason, targetLevel }
+        }
         const budget = spendPuzzleWrite()
         if (!budget.ok) return { ok: false, action, reason: budget.reason }
         const advanced = advanceHint(puzzle, {
           playerRequest: request,
-          levels: Number.isFinite(Number(args.levels)) ? Number(args.levels) : 1,
+          levels: step,
         }, Date.now())
         if (!advanced.ok) return { ok: false, action, reason: advanced.reason }
         const level = advanced.puzzle.hintLevel
@@ -6585,6 +7655,8 @@ export function apply(ctx, rawConfig) {
           from: puzzle.hintLevel,
           hintLevel: level,
           playerRequest: request.slice(0, 120),
+          playerMessageId: authorization.playerMessageId,
+          segmentSeq: watcher.segmentSeq,
         })
         return {
           ok: true,
@@ -6981,7 +8053,7 @@ export function apply(ctx, rawConfig) {
           value.values?.retentionPreset && value.values.retentionPreset !== RETENTION_CUSTOM
             ? `保留：${retentionMinutes(value.values.retentionPreset)} 分钟档（磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条）· OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`
             : `保留：自定义 · 磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条 · OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`,
-          `唤醒：${value.values?.autoNotify ? '开' : '关'} · ${WAKE_PROMPT_PRESETS[value.values?.wakePromptPreset]?.label || (value.values?.useCustomWakePrompt ? '自定义' : '搭子')}提示词${value.values?.wakePromptPreset === 'custom' && value.values?.wakePrompt ? '（' + String(value.values.wakePrompt).slice(0, 24) + '…）' : ''} · 间隔 ${Math.round(notifyMinGapMs() / 1000)} 秒`,
+          `唤醒：${value.values?.autoNotify ? '开' : '关'} · ${WAKE_PROMPT_PRESETS[value.values?.wakePromptPreset]?.label || (value.values?.useCustomWakePrompt ? '自定义' : '搭子')}提示词${value.values?.wakePromptPreset === 'custom' && value.values?.wakePrompt ? '（' + String(value.values.wakePrompt).slice(0, 24) + '…）' : ''} · 间隔 ${Math.round(notifyMinGapMs() / 1000)} 秒${value.values?.shadowMode ? ' · 全局影子运行（不发）' : ''}`,
           `语音进唤醒 ${value.values?.wakeSpeechSec ?? '?'} 秒 / ${value.values?.wakeSpeechLines ?? '?'} 句 · 播报上限 ${value.values?.wakeMaxChars ?? '?'} 字 · OCR band ${value.values?.ocrBandRect ? value.values.ocrBandRect : (value.values?.ocrBandTop ?? '?') + '~' + (value.values?.ocrBandBottom ?? '?')} · 遮罩 ${JSON.stringify(value.values?.maskWindows ?? '')} · 锁窗 ${value.values?.lockWindow ? '开' : '关'} · 热词 ${(value.values?.asrHotwords || '(空)').slice(0, 40)}${value.values?.asrHotwordsByVideo ? '（按视频）' : ''} · 置信度 ≥${value.values?.asrMinConfidence ?? 0.55}`,
           `听觉：情绪打标 ${value.values?.asrTags === false ? '关' : '开'} · 声音事件 ${value.values?.asrSounds === false ? '关' : '开'} · 静音判定 ${value.values?.asrVad ?? 'auto'} · 编造过滤 ${value.values?.asrArtifactFilter === false ? '关' : '开'}`,
         ]
@@ -7022,6 +8094,7 @@ export function apply(ctx, rawConfig) {
         decisionLog: decisionLog(),
         petWithFrame: petWithFrame(),
         banterMode: banterMode(),
+        hudRect: hudRect(), banterShadow: banterShadow(), shadowMode: shadowMode(), trustAudioSource: observedAudioTrusted(),
         banterEverySec: banterEverySec(),
         banterWindowSec: banterWindowSec(),
         banterTrigger: banterTrigger(),
@@ -7141,13 +8214,17 @@ export function apply(ctx, rawConfig) {
       if (typeof args.petEndpoint === 'string') patch.petEndpoint = args.petEndpoint.trim()
       if (typeof args.petName === 'string') patch.petName = args.petName.trim() || 'main'
       if (typeof args.petDurationMs === 'number') patch.petDurationMs = Math.round(numberOption(args.petDurationMs, 1000, 60000, 8000))
-      if (typeof args.petMaxChars === 'number') patch.petMaxChars = Math.round(numberOption(args.petMaxChars, 20, 300, 120))
+      if (typeof args.petMaxChars === 'number') patch.petMaxChars = Math.round(numberOption(args.petMaxChars, 16, 28, 28))
       if (typeof args.petOnlyMarked === 'boolean') patch.petOnlyMarked = args.petOnlyMarked
       if (typeof args.petSpeak === 'boolean') patch.petSpeak = args.petSpeak
       if (typeof args.petAnimations === 'boolean') patch.petAnimations = args.petAnimations
       if (typeof args.decisionLog === 'boolean') patch.decisionLog = args.decisionLog
       if (typeof args.petWithFrame === 'boolean') patch.petWithFrame = args.petWithFrame
-      if (args.banterMode === 'off' || args.banterMode === 'lines') patch.banterMode = args.banterMode
+      if (['off', 'lines', 'facts'].includes(args.banterMode)) patch.banterMode = args.banterMode
+      if (typeof args.hudRect === 'string') patch.hudRect = args.hudRect.trim()
+      if (typeof args.banterShadow === 'boolean') patch.banterShadow = args.banterShadow
+      if (typeof args.shadowMode === 'boolean') patch.shadowMode = args.shadowMode
+      if (typeof args.trustAudioSource === 'boolean') patch.trustAudioSource = args.trustAudioSource
       if (typeof args.banterEverySec === 'number') patch.banterEverySec = Math.round(numberOption(args.banterEverySec, 30, 600, 90))
       if (typeof args.banterWindowSec === 'number') patch.banterWindowSec = Math.round(numberOption(args.banterWindowSec, 10, 120, 30))
       if (args.banterTrigger === 'lines' || args.banterTrigger === 'events') patch.banterTrigger = args.banterTrigger
@@ -7204,7 +8281,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.puzzleShareQuota === 'boolean') patch.puzzleShareQuota = args.puzzleShareQuota
       if (typeof args.puzzleTotalWritesPer10Min === 'number') patch.puzzleTotalWritesPer10Min = Math.round(numberOption(args.puzzleTotalWritesPer10Min, 1, 200, 20))
       if (Object.keys(patch).length === 0) {
-        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota or puzzleTotalWritesPer10Min')
+        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, shadowMode, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota or puzzleTotalWritesPer10Min')
       }
 
       const editor = ctx.get('configEditor')
@@ -7305,6 +8382,10 @@ export function apply(ctx, rawConfig) {
           return
         }
         const root = String(request.url || '').includes('root=1')
+        if (!root && !canUseObservedMemory()) {
+          sendJson(409, { ok: false, error: '当前采集或记忆空间未确认，请先确认目标或手填空间。' })
+          return
+        }
         const dir = root ? memoryRootDir() : memoryDir()
         if (process.platform !== 'win32') {
           sendJson(501, { ok: false, path: dir, error: '只支持 Windows：这里用 Explorer 打开目录' })
@@ -7650,6 +8731,27 @@ export function apply(ctx, rawConfig) {
   let appliedCaptureKey = captureSignature()
   /** The crop string the current anchor belongs to; editing it re-anchors. */
   let appliedCaptureRect = String(readOption(config, 'captureRect', '')).trim()
+  let appliedFactsConfig = [hudRect(), banterMode(), banterShadow()].join('|')
+  let appliedAudioTrust = observedAudioTrusted()
+  // Configuration drift is invisible after the fact: round 5 lost window capture
+  // and the ASR hotwords between rounds and nothing recorded when or why. The
+  // configuration page re-applies the plugin rather than calling a tool, so the
+  // comparison has to live here. This runs after the accessors above are bound.
+  try {
+    const applied = configSnapshot()
+    if (lastAppliedSnapshot === null) {
+      void appendDecision({ t: Date.now(), kind: 'config', source: 'load', values: applied })
+    } else {
+      const drift = diffSnapshot(lastAppliedSnapshot, applied)
+      if (drift.changed.length > 0) {
+        void appendDecision({ t: Date.now(), kind: 'config-change', source: 'apply', ...drift })
+      }
+    }
+    lastAppliedSnapshot = applied
+  } catch {
+    /* logging is best-effort */
+  }
+
   ctx.on('settings/document-updated', (namespace) => {
     if (namespace !== 'game-companion') return
     const next = audioSource()
@@ -7673,29 +8775,34 @@ export function apply(ctx, rawConfig) {
     const nextMemorySpace = String(readOption(config, 'memorySpace', '')).trim()
     if (nextMemorySpace !== appliedMemorySpace) {
       appliedMemorySpace = nextMemorySpace
-      if (watcher.running) resetMemoryScopedState(agentState.title, agentState.title, 'config')
+      if (watcher.running) {
+        captureScope.invalidate()
+        clearCaptureInputs()
+        resetMemoryScopedState(agentState.title, agentState.title, 'config')
+      }
     }
     const nextMemoryByVideoTitle = memoryByVideoTitle()
     if (nextMemoryByVideoTitle !== appliedMemoryByVideoTitle) {
       appliedMemoryByVideoTitle = nextMemoryByVideoTitle
       if (watcher.running) {
-        if (nextMemoryByVideoTitle) {
-          if (watcher.runningAgent) {
-            armTitlePoll(500)
-            detach(refreshWindowTitle(true), 'title-refresh')
-          } else {
-            resetMemoryScopedState(agentState.title, agentState.title, 'config')
-          }
-        } else {
-          stopTitlePoll()
-          resetMemoryScopedState(agentState.title, agentState.title, 'config')
-        }
+        captureScope.invalidate()
+        clearCaptureInputs()
+        resetMemoryScopedState(agentState.title, agentState.title, 'config')
       }
     }
     // The sampled window, its handle lock and the blacked-out overlays are fixed
     // at start(): changing them mid-game must restart the sampler, otherwise the
     // old geometry (and the old mask) keeps being used.
     if (!watcher.running) return
+    const nextFacts = [hudRect(), banterMode(), banterShadow()].join('|')
+    const nextTrust = observedAudioTrusted()
+    if (nextFacts !== appliedFactsConfig || nextTrust !== appliedAudioTrust) {
+      appliedFactsConfig = nextFacts
+      appliedAudioTrust = nextTrust
+      hudAnchor = null
+      captureScope.invalidate()
+      clearCaptureInputs()
+    }
     const nextRect = String(readOption(config, 'captureRect', '')).trim()
     if (nextRect !== appliedCaptureRect) {
       // A new crop was measured; the old anchor no longer describes anything.
@@ -7720,7 +8827,7 @@ export function apply(ctx, rawConfig) {
    * enough and the previous saved frame is old enough.
    */
   async function tick() {
-    if (!watcher.running || watcher.busy) return
+    if (!watcher.running || watcher.busy || watcher.settings.mode !== 'screen') return
     watcher.busy = true
     const generation = watcher.generation
     const settings = watcher.settings
@@ -7734,9 +8841,7 @@ export function apply(ctx, rawConfig) {
       })
       // A start() that landed while this probe was in flight owns the counters now.
       if (generation !== watcher.generation) return
-      if (settings.mode === 'window' && probe.window && probe.window !== '(full desktop)') {
-        noteWindowTitle(probe.window, 'capture')
-      }
+      noteCapture({ captureStatus: 'ok', sourceMode: 'screen', sampledAt: Date.now(), w: probe.w, h: probe.h })
       watcher.lastTickAt = Date.now()
       watcher.samples += 1
       watcher.error = ''
@@ -7778,6 +8883,7 @@ export function apply(ctx, rawConfig) {
         maxWidth: settings.maxWidth,
         outDir: framesDir(),
       })
+      if (generation !== watcher.generation) return
       watcher.changes += 1
       watcher.lastFrameAt = Date.now()
       watcher.lastPath = frame.path
@@ -7793,7 +8899,7 @@ export function apply(ctx, rawConfig) {
       kickOcr(watcher.lastFrameAt)
       // The timeline got the event either way; only a cut or a big move is worth
       // interrupting the player for.
-      if (shouldWake(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts }), 'wake')
+      if (shouldWake(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts, frame: record.path, sampledAt: record.at }), 'wake')
       await pruneFrames(framesDir(), keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
     } catch (error) {
       if (generation !== watcher.generation) return

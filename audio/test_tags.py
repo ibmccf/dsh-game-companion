@@ -75,6 +75,36 @@ class ArtifactFilter(unittest.TestCase):
         ]:
             self.assertTrue(is_artifact(line, 3.0), line)
 
+    def test_caption_credits_from_the_12_05_session_are_fabricated(self):
+        # The 2026-12-05 session produced 38 fabricated credit lines and this
+        # filter caught none of them: the list knew "字幕由/感谢观看" while the
+        # video carried "字幕志愿者 <name>" and "谢谢观看". These are the exact
+        # strings from that session, including the one that suppressed a real
+        # scare at 22:47:53.
+        for line in [
+            "字幕志愿者 杨茜茜",
+            "中文字幕志愿者 李宗盛",
+            "字幕志愿者 杨栋梁",
+            "谢谢观看",
+            "中文字幕——YK",
+            "未经许可,不得翻唱或使用",
+        ]:
+            self.assertTrue(is_artifact(line, 1.0), line)
+
+    def test_ordinary_lines_near_the_new_patterns_survive(self):
+        # The new patterns are deliberately blunt: "字幕志愿者" anywhere in a line
+        # condemns it, because in a transcript that phrase is a credit, never
+        # dialogue. What must still survive is ordinary speech that shares
+        # vocabulary with those credits.
+        for line in [
+            "谢谢你的观看",
+            "我们志愿者团队来了",
+            "谢谢你帮我",
+            "这个字幕是谁做的",
+            "中文字幕真好看",
+        ]:
+            self.assertFalse(is_artifact(line, 3.0), line)
+
     def test_real_short_lines_survive(self):
         for line in ["谁？", "等等我", "我懂了，你害羞？没关系～我很好相处", "你听见没"]:
             self.assertFalse(is_artifact(line, 2.5), line)

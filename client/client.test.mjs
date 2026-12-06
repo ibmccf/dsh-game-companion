@@ -268,7 +268,9 @@ console.log('wake presets: buddy/narrator/custom ok')
 // 旧配置没有 wakePromptPreset 时，useCustomWakePrompt=true 仍迁移到自定义。
 accepted = { ...accepted, wakePromptPreset: undefined, useCustomWakePrompt: true }
 for (const listener of listeners) listener()
-const legacyWakeTree = render(() => tab.component(), false)
+// Mount a fresh legacy profile: pending unsaved narrator edits from the
+// preceding check intentionally survive host revisions on the same mount.
+const legacyWakeTree = render(() => tab.component())
 const legacyEditor = findAll(legacyWakeTree, 'textarea').find(node => node.props && node.props.readOnly !== true)
 if (!legacyEditor) throw new Error('legacy custom wake prompt migration failed')
 
@@ -317,11 +319,12 @@ accepted = { ...accepted, petBackend: 'dsh-pet', banterMode: 'lines', useCustomB
 for (const listener of listeners) listener()
 const banterTree = render(() => tab.component(), false)
 const hasBanterToggle = collectText(banterTree).includes('使用自定义指令')
-const banterBoxHidden = findAll(banterTree, 'textarea').length === 0
+const isBanterEditor = (node) => node.props.readOnly !== true
+const banterBoxHidden = findAll(banterTree, 'textarea').filter(isBanterEditor).length === 0
 accepted = { ...accepted, useCustomBanterPrompt: true }
 for (const listener of listeners) listener()
 const banterCustomTree = render(() => tab.component(), false)
-const banterBoxShown = findAll(banterCustomTree, 'textarea').length
+const banterBoxShown = findAll(banterCustomTree, 'textarea').filter(isBanterEditor).length
 console.log('banter toggle:', hasBanterToggle, '| textarea off:', banterBoxHidden, '| textarea on:', banterBoxShown)
 if (!hasBanterToggle) throw new Error('banter custom-prompt toggle missing')
 if (!banterBoxHidden || banterBoxShown !== 1) throw new Error('custom banter prompt gating failed')
@@ -354,5 +357,11 @@ console.log('open memory button:', !!openButton, '| hidden when off:', !openButt
 if (!openButton) throw new Error('open-memory button missing')
 if (openButtonOff) throw new Error('open-memory button should hide with memory off')
 
+accepted = { ...accepted, petBackend: 'dsh-pet', banterMode: 'facts', hudRect: '0,0,800,180', banterShadow: true, trustAudioSource: false }
+const factsTree = render(() => tab.component())
+const factsLabels = collectText(factsTree)
+if (!factsLabels.includes('HUD 区域') || !factsLabels.includes('影子验证') || !factsLabels.includes('使用此音源作为素材')) {
+  throw new Error('fact-mode settings missing')
+}
+if (!findAll(factsTree, 'input').some((node) => node.props.value === '0,0,800,180')) throw new Error('HUD crop was not read back')
 console.log('CLIENT RENDER OK')
-process.exit(0)
