@@ -8400,10 +8400,25 @@ export function apply(ctx, rawConfig) {
           sendJson(403, { windows: [], error: 'this endpoint only answers loopback peers' })
           return
         }
+        // The third capture choice is gated on the same probe the Host uses at
+        // switch-on time, so a disabled option always carries a real reason and
+        // can never silently run the other backend.
+        let wgc
+        try {
+          wgc = probeWgcCapability()
+        } catch (error) {
+          wgc = {
+            backend: 'wgc',
+            available: false,
+            code: 'probe_failed',
+            reason: '窗口采集组件探测失败：' + (error instanceof Error ? error.message : String(error)),
+          }
+        }
         void listWindows({ all: String(request.url ?? '').includes('detail=1') })
-          .then((windows) => sendJson(200, { windows }))
+          .then((windows) => sendJson(200, { windows, wgc }))
           .catch((error) => sendJson(500, {
             windows: [],
+            wgc,
             error: error instanceof Error ? error.message : String(error),
           }))
       },

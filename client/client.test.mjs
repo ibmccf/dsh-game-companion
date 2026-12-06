@@ -131,8 +131,15 @@ function collectText(tree, out = []) {
   return out
 }
 
+/** Whether any rendered text node contains a phrase (labels often concatenate). */
+function textIncludes(tree, needle) {
+  return collectText(tree).some((text) => typeof text === 'string' && text.includes(needle))
+}
+
 // ---------- load the plugin client module ----------
-// The page fetches the live target list from the Host; give it a fixture.
+// The page fetches the live target list plus the WGC capability probe from the
+// Host; the fixture is mutable so both availability branches can be exercised.
+let wgcFixture = { backend: 'wgc', available: false, code: 'helper_missing', reason: '未安装窗口采集组件' }
 globalThis.fetch = async (url) => {
   if (String(url).includes('/dsh-game-companion/targets')) {
     return {
@@ -140,7 +147,7 @@ globalThis.fetch = async (url) => {
       json: async () => ({ windows: [
         { title: 'Rusty Lake: Roots', process: 'RustyLake.exe', width: 1280, height: 720 },
         { title: 'The Room (2020)', process: 'TheRoom.exe', width: 1280, height: 720 },
-      ] }),
+      ], wgc: wgcFixture }),
     }
   }
   throw new Error('unexpected fetch ' + url)
@@ -188,7 +195,7 @@ const tab = registrations.find(r => r.options.name === 'plugins.tab')
 const tree = render(() => tab.component())
 
 console.log('title present:', collectText(tree).includes('肥鱼实况'))
-console.log('mode buttons:', ['全屏', '指定窗口'].map(l => !!find(tree, 'button', l)).join(','))
+console.log('mode buttons:', ['全屏', '窗口区域', '指定窗口（WGC）'].map(l => !!find(tree, 'button', l)).join(','))
 console.log('field inputs:', findAll(tree, 'input').length)
 
 // Row-config entry point renders the same fields from the host-supplied form.
@@ -208,7 +215,7 @@ console.log('settings page title:', collectText(settingsTree).includes('肥鱼�
 await new Promise((resolve) => setTimeout(resolve, 10))
 const loadedTree = render(() => tab.component(), false)
 const screenModeSelects = findAll(loadedTree, 'select').length
-const modeButton = find(loadedTree, 'button', '指定窗口')
+const modeButton = find(loadedTree, 'button', '窗口区域')
 if (!modeButton) throw new Error('mode switch button not found')
 modeButton.props.onClick()
 const windowTree = render(() => tab.component(), false)
@@ -224,6 +231,16 @@ console.log('refresh control:', collectText(windowTree).some(text => typeof text
 const badges = findAll(windowTree, 'span').filter(node => (node.children || []).some(child => child === '?'))
 console.log('hint badges:', badges.length)
 console.log('hint text length (should be small):', collectText(windowTree).filter(t => typeof t === 'string').join('').length)
+
+// 采集范围现在是三选一，但没有窗口采集组件时第三项必须禁用并给出原因：
+// 可选项仍然只有原来的两个，不能出现一个选了却无法工作的选项。
+const gatedWgc = find(loadedTree, 'button', '指定窗口（WGC）')
+const gatedWindow = find(loadedTree, 'button', '窗口区域')
+console.log('wgc disabled without helper:', gatedWgc && gatedWgc.props.disabled === true,
+  '| reason shown:', textIncludes(loadedTree, '未安装窗口采集组件'))
+if (!gatedWgc || gatedWgc.props.disabled !== true) throw new Error('WGC option must be disabled without the helper')
+if (!gatedWindow || gatedWindow.props.disabled === true) throw new Error('window capture must stay selectable')
+if (!textIncludes(loadedTree, '未安装窗口采集组件')) throw new Error('disabled WGC option must explain why')
 
 // 保留档位：默认「自定义」暴露四个数值；选中档位后换成 Host 换算的摘要。
 const retentionCustomTree = render(() => tab.component(), false)
@@ -365,3 +382,91 @@ if (!factsLabels.includes('HUD 区域') || !factsLabels.includes('影子验证')
 }
 if (!findAll(factsTree, 'input').some((node) => node.props.value === '0,0,800,180')) throw new Error('HUD crop was not read back')
 console.log('CLIENT RENDER OK')
+
+// ---------- 旧配置：缺省 windowCaptureBackend 就是 bitblt ----------
+// 归一化只用于显示：旧配置切到「窗口区域」时不能凭空写出一个 backend 字段。
+wgcFixture = { backend: 'wgc', available: false, code: 'helper_missing', reason: '未安装窗口采集组件' }
+accepted = { captureMode: 'screen', windowTitle: '', processName: 'msedge', intervalMs: 1500, changeThreshold: 0.03 }
+for (const listener of listeners) listener()
+render(() => tab.component())
+const legacyTree = render(() => tab.component(), false)
+const legacyWindowButton = find(legacyTree, 'button', '窗口区域')
+if (!legacyWindowButton || legacyWindowButton.props.disabled) throw new Error('window capture must be selectable from a legacy config')
+legacyWindowButton.props.onClick()
+const legacyChosenTree = render(() => tab.component(), false)
+const legacySaveButton = find(legacyChosenTree, 'button', '保存')
+await legacySaveButton.props.onClick()
+await new Promise((resolve) => setTimeout(resolve, 10))
+const legacyOps = writes[writes.length - 1] || []
+console.log('legacy -> window ops:', JSON.stringify(legacyOps.map((op) => [op.path[0], op.value])))
+if (legacyOps.some((op) => op.path[0] === 'windowCaptureBackend')) {
+  throw new Error('a legacy config must not write windowCaptureBackend just to select the existing window mode')
+}
+if (!legacyOps.some((op) => op.path[0] === 'captureMode' && op.value === 'window')) {
+  throw new Error('selecting 窗口区域 from a legacy config must still write captureMode=window')
+}
+
+// ---------- 指定窗口（WGC）：门禁、回显与原子提交 ----------
+// 组件可用时第三项才可点；选中它等于 captureMode=window + windowCaptureBackend=wgc，
+// 两个字段必须在同一次保存里提交。
+wgcFixture = { backend: 'wgc', available: true, code: 'available', reason: '' }
+accepted = { captureMode: 'screen', windowTitle: '', processName: 'msedge', intervalMs: 1500, changeThreshold: 0.03 }
+for (const listener of listeners) listener()
+render(() => tab.component())
+await new Promise((resolve) => setTimeout(resolve, 10))
+const availableTree = render(() => tab.component(), false)
+const readyWgc = find(availableTree, 'button', '指定窗口（WGC）')
+const readyWindow = find(availableTree, 'button', '窗口区域')
+console.log('wgc available:', readyWgc && readyWgc.props.disabled !== true,
+  '| bitblt still selectable:', readyWindow && readyWindow.props.disabled !== true,
+  '| no unavailable note:', !textIncludes(availableTree, '不可选'))
+if (!readyWgc || readyWgc.props.disabled === true) throw new Error('WGC option must become selectable when the probe allows it')
+if (!readyWindow || readyWindow.props.disabled === true) throw new Error('window capture lost its selectable state')
+if (textIncludes(availableTree, '指定窗口（WGC）不可选')) throw new Error('available WGC still shows the unavailable note')
+
+readyWgc.props.onClick()
+const chosenTree = render(() => tab.component(), false)
+const chosenWgc = find(chosenTree, 'button', '指定窗口（WGC）')
+const chosenSelects = findAll(chosenTree, 'select')
+console.log('wgc selected:', chosenWgc && chosenWgc.props['aria-checked'] === true,
+  '| shared window pickers:', chosenSelects.length)
+if (!chosenWgc || chosenWgc.props['aria-checked'] !== true) throw new Error('selecting WGC did not mark the radio')
+if (chosenSelects.length < 2) throw new Error('WGC mode must keep the shared title/process pickers')
+
+const wgcWritesBefore = writes.length
+const chosenSave = find(chosenTree, 'button', '保存')
+if (!chosenSave || chosenSave.props.disabled) throw new Error('choosing WGC must count as a change')
+await chosenSave.props.onClick()
+await new Promise((resolve) => setTimeout(resolve, 10))
+const wgcOps = writes[wgcWritesBefore] || []
+console.log('wgc save ops:', JSON.stringify(wgcOps.map((op) => [op.path[0], op.value])))
+const opFor = (key) => wgcOps.find((op) => op.path[0] === key)
+if (writes.length !== wgcWritesBefore + 1) throw new Error('one radio click must be one atomic save')
+if (!opFor('captureMode') || opFor('captureMode').value !== 'window') throw new Error('WGC choice must set captureMode=window')
+if (!opFor('windowCaptureBackend') || opFor('windowCaptureBackend').value !== 'wgc') throw new Error('WGC choice must set windowCaptureBackend=wgc')
+
+// 重新加载：两字段都要回显成第三项，且页面不应因此变脏。
+accepted = { ...accepted, captureMode: 'window', windowCaptureBackend: 'wgc' }
+for (const listener of listeners) listener()
+const echoedTree = render(() => tab.component())
+const echoedWgc = find(echoedTree, 'button', '指定窗口（WGC）')
+const echoedSave = find(echoedTree, 'button', '保存')
+console.log('echoed wgc selected:', echoedWgc && echoedWgc.props['aria-checked'] === true,
+  '| save idle:', echoedSave && echoedSave.props.disabled === true)
+if (!echoedWgc || echoedWgc.props['aria-checked'] !== true) throw new Error('stored WGC pair must load back as the third choice')
+if (!echoedSave || echoedSave.props.disabled !== true) throw new Error('a stored WGC pair must not look dirty')
+
+// 切回「窗口区域」只改后端、不动 captureMode 的语义：提交 backend=bitblt。
+const backWindow = find(echoedTree, 'button', '窗口区域')
+backWindow.props.onClick()
+const backTree = render(() => tab.component(), false)
+const backSave = find(backTree, 'button', '保存')
+const backBefore = writes.length
+await backSave.props.onClick()
+await new Promise((resolve) => setTimeout(resolve, 10))
+const backOps = writes[backBefore] || []
+console.log('back to bitblt ops:', JSON.stringify(backOps.map((op) => [op.path[0], op.value])))
+if (!backOps.some((op) => op.path[0] === 'windowCaptureBackend' && op.value === 'bitblt')) {
+  throw new Error('switching back to window capture must write backend=bitblt')
+}
+if (backOps.some((op) => op.path[0] === 'captureMode')) throw new Error('switching backend alone must not rewrite captureMode')

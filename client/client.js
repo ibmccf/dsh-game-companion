@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min']
+    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min']
 
     const WAKE_PROMPT_PRESETS = {
       buddy: {
@@ -638,14 +638,32 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** The two-option control for the capture target. */
+    /**
+     * The three capture-range choices. The third is not a third captureMode: it
+     * is captureMode=window plus windowCaptureBackend=wgc, and it stays disabled
+     * until the Host probe reports that the helper and the OS support it.
+     */
     function ModeSwitch(props) {
       const options = [
         { value: 'screen', label: '全屏' },
-        { value: 'window', label: '指定窗口' },
+        { value: 'window', label: '窗口区域' },
+        { value: 'wgc', label: '指定窗口（WGC）', disabled: props.wgcAvailable !== true },
       ]
-      return h('div', { role: 'radiogroup', 'aria-label': '采集范围', style: { display: 'inline-flex', gap: '6px' } },
+      return h('div', { role: 'radiogroup', 'aria-label': '采集范围', style: { display: 'inline-flex', gap: '6px', flexWrap: 'wrap' } },
         renderModeButtons(options, props))
+    }
+
+    /** The stored pair as one radio value. */
+    function captureChoice(values) {
+      if (values.captureMode !== 'window') return 'screen'
+      return values.windowCaptureBackend === 'wgc' ? 'wgc' : 'window'
+    }
+
+    /** The two fields one capture choice means; a save submits them together. */
+    function captureChoiceFields(choice) {
+      if (choice === 'screen') return { captureMode: 'screen' }
+      if (choice === 'wgc') return { captureMode: 'window', windowCaptureBackend: 'wgc' }
+      return { captureMode: 'window', windowCaptureBackend: 'bitblt' }
     }
 
     /** Wake instruction preset: buddy / narrator / custom. */
@@ -659,26 +677,29 @@ window.__ModuleLoader__.load({
         renderModeButtons(options, props))
     }
 
-    /** Render the two mode buttons; split out only to keep the JSX-free tree readable. */
+    /** Render one radio per option; split out only to keep the JSX-free tree readable. */
     function renderModeButtons(options, props) {
       return options.map((option) => {
         const active = props.value === option.value
+        const unavailable = option.disabled === true
+        const disabled = props.disabled || unavailable
         return h('button', {
           key: option.value,
           type: 'button',
           role: 'radio',
           'aria-checked': active,
-          disabled: props.disabled,
+          'aria-disabled': unavailable ? 'true' : undefined,
+          disabled,
           onClick: () => props.onChange(option.value),
           style: {
             padding: '7px 16px',
             fontSize: '13px',
-            cursor: props.disabled ? 'not-allowed' : 'pointer',
+            cursor: disabled ? 'not-allowed' : 'pointer',
             color: active ? '#ffffff' : text.primary,
             background: active ? surface.accent : surface.buttonBg,
             border: active ? '1px solid transparent' : surface.border,
             borderRadius: surface.radius,
-            opacity: props.disabled ? 0.5 : 1,
+            opacity: disabled ? 0.5 : 1,
           },
         }, option.label)
       })
@@ -772,7 +793,10 @@ window.__ModuleLoader__.load({
       // rebuilds the base, and a successful save clears the overlay.
       const [edits, setEdits] = React.useState({})
       const [state, setState] = React.useState({ phase: 'idle', message: '' })
-      const [targets, setTargets] = React.useState({ status: 'loading', windows: [], error: '' })
+      // `wgc` is the Host's capability probe for the third capture choice: the
+      // page must never offer it on a guess. Absent/unavailable keeps today's
+      // two working options and shows the probe's reason.
+      const [targets, setTargets] = React.useState({ status: 'loading', windows: [], error: '', wgc: null })
       const [refreshTick, setRefreshTick] = React.useState(0)
       const [audioDevices, setAudioDevices] = React.useState({ status: 'loading', loopback: [], input: [], error: '' })
       const [audioTick, setAudioTick] = React.useState(0)
@@ -821,11 +845,19 @@ window.__ModuleLoader__.load({
               status: 'ready',
               windows: Array.isArray(data.windows) ? data.windows : [],
               error: typeof data.error === 'string' ? data.error : '',
+              wgc: data && typeof data.wgc === 'object' && data.wgc !== null ? data.wgc : null,
             })
           })
           .catch((error) => {
             if (!live) return
-            setTargets({ status: 'error', windows: [], error: error && error.message ? error.message : String(error) })
+            // Keep the last probe result: a failed refresh must not pretend the
+            // backend disappeared, only that the window list is stale.
+            setTargets((previous) => ({
+              status: 'error',
+              windows: [],
+              error: error && error.message ? error.message : String(error),
+              wgc: previous.wgc,
+            }))
           })
         return () => { live = false }
       }, [refreshTick])
@@ -869,7 +901,13 @@ window.__ModuleLoader__.load({
       const processes = processOptions(targets.windows)
       const writable = snapshot.writable !== false
       const disabled = !writable || state.phase === 'saving'
-      const mode = current.captureMode === 'window' ? 'window' : 'screen'
+      const windowMode = current.captureMode === 'window'
+      const capture = captureChoice(current)
+      const wgc = targets.wgc && typeof targets.wgc === 'object' ? targets.wgc : null
+      const wgcAvailable = wgc !== null && wgc.available === true
+      const wgcReason = wgc === null
+        ? '尚未读取到窗口采集组件状态，暂时不可选。'
+        : (String(wgc.reason || '') || '窗口采集组件不可用')
       const dirty = isDirty(current, values)
       const draft = { values: current }
       const wakePreset = ['buddy', 'narrator', 'custom'].includes(draft.values.wakePromptPreset)
@@ -877,6 +915,9 @@ window.__ModuleLoader__.load({
         : (draft.values.useCustomWakePrompt === true ? 'custom' : 'buddy')
 
       const update = (key, value) => setEdits((existing) => ({ ...existing, [key]: value }))
+      // One radio click can move both captureMode and windowCaptureBackend; the
+      // pair is staged together so the Host receives it as one save.
+      const selectCapture = (choice) => setEdits((existing) => ({ ...existing, ...captureChoiceFields(choice) }))
 
       // The page is a browser surface: it cannot open a folder itself. The Host
       // creates the space on demand and reveals it in Explorer, then reports the
@@ -903,7 +944,7 @@ window.__ModuleLoader__.load({
           setState({ phase: 'idle', message: '没有需要保存的修改。' })
           return
         }
-        if (mode === 'window'
+        if (windowMode
           && String(draft.values.processName || '').trim() === ''
           && String(draft.values.windowTitle || '').trim() === '') {
           setState({ phase: 'error', message: '窗口模式至少需要填「窗口标题」或「进程名」其中之一。' })
@@ -933,11 +974,16 @@ window.__ModuleLoader__.load({
       return groupSections(h('div', { style: { maxWidth: '620px', padding: '4px 0' } },
         h(SectionMark, { title: '画面与采样', hint: '抓什么、抓多勤、重不重' }),
 
-        h(Row, { label: '采集范围', hint: '全屏抓所有显示器拼成的桌面；指定窗口只抓一个窗口，其他窗口和通知不会进截图。' },
-          h(ModeSwitch, { value: mode, disabled, onChange: (value) => update('captureMode', value) })),
+        h(Row, { label: '采集范围', hint: '全屏抓所有显示器拼成的桌面；窗口区域用 GDI BitBlt 抓一个窗口，被挡住就拍不到；指定窗口（WGC）按窗口句柄向系统合成器取帧，被挡住也能看到，需要窗口采集组件。' },
+          h('div', null,
+            h(ModeSwitch, { value: capture, wgcAvailable, disabled, onChange: selectCapture }),
+            wgcAvailable
+              ? null
+              : h('div', { role: 'note', style: { marginTop: '6px', fontSize: '12px', lineHeight: '1.5', color: text.secondary } },
+                '指定窗口（WGC）不可选：' + wgcReason))),
 
-        mode === 'window'
-          ? h(Row, { label: '窗口目标', hint: '标题和进程**任选其一**就够了；两个都填是「且」关系（更严格，但标题一变就锁不上）。标题支持正则，进程是 exe 名。' },
+        windowMode
+          ? h(Row, { label: '窗口目标', hint: '窗口区域和指定窗口（WGC）共用这里：标题和进程**任选其一**就够了；两个都填是「且」关系（更严格，但标题一变就锁不上）。标题支持正则，进程是 exe 名。' },
             h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
               h(TargetPicker, {
                 value: String(draft.values.windowTitle || ''),
@@ -2202,6 +2248,8 @@ window.__ModuleLoader__.load({
       const next = {}
       for (const key of FIELDS) next[key] = values[key]
       if (next.captureMode !== 'window') next.captureMode = 'screen'
+      // Legacy rows never wrote the backend: BitBlt is what they have always run.
+      if (next.windowCaptureBackend !== 'wgc') next.windowCaptureBackend = 'bitblt'
       if (next.autoCrop === undefined) next.autoCrop = true
       if (next.ocrEngine !== 'windows' && next.ocrEngine !== 'off') next.ocrEngine = 'rapidocr'
       if (next.ocrLanguage === undefined) next.ocrLanguage = ''
@@ -2290,9 +2338,19 @@ window.__ModuleLoader__.load({
       return { values: next, dirty: false }
     }
 
+    /**
+     * One field's comparable form. `windowCaptureBackend` is special: an absent
+     * value means the documented BitBlt default, so a legacy row must not look
+     * dirty just because the form normalized the field for display.
+     */
+    function sameField(key, left, right) {
+      if (key === 'windowCaptureBackend') return (left === 'wgc') === (right === 'wgc')
+      return normalize(left) === normalize(right)
+    }
+
     /** Compare the draft against accepted values on the fields this page edits. */
     function isDirty(draft, values) {
-      return FIELDS.some((key) => normalize(draft[key]) !== normalize(values[key]))
+      return FIELDS.some((key) => !sameField(key, draft[key], values[key]))
     }
 
     /** One field's comparable form. */
@@ -2305,11 +2363,12 @@ window.__ModuleLoader__.load({
     function diffOps(draft, values) {
       const ops = []
       for (const key of FIELDS) {
-        if (normalize(draft[key]) === normalize(values[key])) continue
+        if (sameField(key, draft[key], values[key])) continue
         let value = draft[key]
         if (key === 'intervalMs') value = clamp(Number(value), 500, 60000, 1500)
         if (key === 'changeThreshold') value = clamp(fromPercent(Number(value)), 0.001, 1, 0.03)
         if (key === 'captureMode') value = value === 'window' ? 'window' : 'screen'
+        if (key === 'windowCaptureBackend') value = value === 'wgc' ? 'wgc' : 'bitblt'
         if (key === 'windowTitle' || key === 'processName') value = String(value ?? '')
         if (key === 'autoCrop') value = value !== false
         if (key === 'ocrEngine') value = ['windows', 'off'].includes(value) ? value : 'rapidocr'
