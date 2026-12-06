@@ -974,7 +974,7 @@ window.__ModuleLoader__.load({
       return groupSections(h('div', { style: { maxWidth: '620px', padding: '4px 0' } },
         h(SectionMark, { title: '画面与采样', hint: '抓什么、抓多勤、重不重' }),
 
-        h(Row, { label: '采集范围', hint: '全屏抓所有显示器拼成的桌面；窗口区域用 GDI BitBlt 抓一个窗口，被挡住就拍不到；指定窗口（WGC）按窗口句柄向系统合成器取帧，被挡住也能看到，需要窗口采集组件。' },
+        h(Row, { label: '采集范围', hint: '全屏抓所有显示器拼成的桌面；窗口区域用 GDI BitBlt 抓一个窗口，被挡住就拍不到；指定窗口（WGC）按窗口句柄向系统合成器取帧，被挡住也能看到，依赖 PowerShell 宿主脚本与投影 DLL。' },
           h('div', null,
             h(ModeSwitch, { value: capture, wgcAvailable, disabled, onChange: selectCapture }),
             wgcAvailable

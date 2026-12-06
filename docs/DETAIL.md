@@ -20,10 +20,31 @@
 游戏建议用**无边框窗口**：独占全屏常常只能抓到黑屏，因为 BitBlt 复制的是屏幕像素。
 
 WGC 是**第三种并列选项**，不改变前两种：旧配置（没有 `windowCaptureBackend`）按 `bitblt` 处理，
-行为与以前完全一致。它依赖 `lib/wgc-capture.js` 探测到的窗口采集组件；组件缺失或系统版本不支持时，
-配置页第三项保持禁用并显示原因（例如「未安装窗口采集组件」），可选项与提交的字段仍只有前两种。
-原生 helper 尚未接入，`createWgcCapture()` 在 helper 缺失时只会返回明确的 `unsupported` 原因，不会伪造帧；
-来源门禁（`lib/capture-provenance.js`）要求窗口样本的 `backend` 与本次盯屏一致，screen 模式不受影响。
+行为与以前完全一致。它由 `lib/wgc-capture.js`（探测/暂存）与 `lib/wgc-agent.js`（进程/协议）驱动：
+
+- **为什么是 PowerShell**：本机实测，非 `powershell.exe` 宿主进程调用
+  `IGraphicsCaptureItemInterop.CreateForWindow` 统一返回 `0x80070005`。所以扫描路径是
+  `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File lib/wgc-capture.ps1
+  -Hwnd <n> -Title <t> -Proc <p> -Fps <n> -Dll <暂存 DLL>`，窗口匹配（FindWindow/ValidateWindow 语义）
+  在脚本内完成，`ready` 回报实际绑定的 hwnd/pid/title/proc。
+- **DLL 暂存**：工作区路径的程序集加载被拒（`0x80131515`），所以 `prepareWgcRuntime()` 先把投影 DLL
+  复制到 `%LOCALAPPDATA%\dsh-game-companion\wgc\`（同尺寸幂等跳过、复制后校验大小、临时文件原子替换；
+  `%TEMP%` 也可加载）。
+- **探测**：脚本存在 + DLL 存在（源目录或已暂存）+ Windows 10 1903（build 18362）以上才算可用，
+  原因码区分 `script_missing` / `dll_missing` / `os_too_old` / `unsupported_platform`；组件缺失时
+  配置页第三项保持禁用并显示原因，可选项与提交的字段仍只有前两种。
+- **协议**：stdout JSONL 的 `ready` / `frame` / `captureStatus` / `status` / `error` 与 `{id, ev}`
+  应答；stdin 是 `save` / `status` / `stop` 三条命令。帧、状态和保存应答都带 `backend:'wgc'` 与
+  `sourceMode:'window'`；来源门禁（`lib/capture-provenance.js`）要求窗口样本的 backend 与本次盯屏一致，
+  screen 模式不受影响。
+- **主链路**：`getAgent()` 按 `windowCaptureBackend` 选择 WgcAgent；`ensure()` 只暂存/检查，`start()`
+  才 spawn 并等待 `ready` + 首个 `captureStatus`。停止时释放宿主进程；WGC 启动失败报
+  `wgc_unavailable`，绝不回退 BitBlt；改后端会重启盯屏（captureSignature 已包含 backend）。
+- **当前边界（原生脚本尚未进仓库）**：Node 侧和假宿主测试齐备，但仓库里暂无 `lib/wgc-capture.ps1`
+  与投影 DLL，所以探测必然失败、第三项仍禁用，真实抓屏尚未端到端验证。帧的 `diff/rows/back` 由 Node
+  从 `mean` 网格按 BitBlt 同一套阈值派生（原生若直接给这三个字段则优先使用）；`mean` 目前按 `rrggbb`
+  解析，格式变化会报错并停用变化检测。Windows OCR（`ocrEngine: windows`）依赖 native `ocr` 命令，
+  协议里还没有，WGC 下暂不可用。
 
 ## 四个工具
 
@@ -201,7 +222,7 @@ WGC 是**第三种并列选项**，不改变前两种：旧配置（没有 `wind
 - id: game-companion
   config:
     captureMode: screen        # screen | window
-    windowCaptureBackend: bitblt  # 窗口模式取帧后端：bitblt（GDI，缺省）| wgc（需窗口采集组件）
+    windowCaptureBackend: bitblt  # 窗口模式取帧后端：bitblt（GDI，缺省）| wgc（需 PowerShell 宿主脚本 + 投影 DLL）
     windowTitle: ''
     processName: ''
     interpreterHint: ''        # 让模型用某种称呼叫玩家
