@@ -38,15 +38,14 @@ function makeAgent(overrides = {}) {
     command: 'powershell.exe',
     args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\plugin\\lib\\wgc-capture.ps1'],
     scriptPath: '',
-    dllPath: 'C:\\plugin\\lib\\WgcInterop.dll',
+    dllPath: 'C:\\plugin\\lib\\native\\wgc\\WgcPs.dll',
     platform: 'win32',
     startupTimeoutMs: 2000,
     statusWaitMs: 300,
     commandTimeoutMs: 2000,
-    grid: [4, 2],
     prepareRuntime: async () => {
       calls.prepares += 1
-      return { ok: true, path: 'C:\\stage\\WgcInterop.dll' }
+      return { ok: true, path: 'C:\\stage\\WgcPs.dll' }
     },
     spawnImpl: (command, args, options) => {
       calls.spawns.push({ command, args, options })
@@ -77,14 +76,12 @@ async function startFake(overrides = {}, startOptions = {}) {
   return context
 }
 
-const grid = (cells) => cells
-
 test('ensure stages the DLL but does not spawn the host', async () => {
   const { agent, calls } = makeAgent()
   await agent.ensure()
   assert.equal(calls.prepares, 1)
   assert.equal(calls.spawns.length, 0, 'ensure is preparation only')
-  assert.equal(agent.runtimeDll, 'C:\\stage\\WgcInterop.dll')
+  assert.equal(agent.runtimeDll, 'C:\\stage\\WgcPs.dll')
   assert.equal(agent.prepared, true)
 })
 
@@ -98,7 +95,7 @@ test('a missing script fails ensure with script_missing and no preparation', asy
     existsImpl: () => false,
     prepareRuntime: async () => {
       prepared += 1
-      return { ok: true, path: 'C:\\stage\\WgcInterop.dll' }
+      return { ok: true, path: 'C:\\stage\\WgcPs.dll' }
     },
   })
   await assert.rejects(agent.ensure(), (error) => error.code === 'script_missing' && /缺少窗口采集脚本/u.test(error.message))
@@ -121,9 +118,12 @@ test('start spawns the PowerShell host with the agreed command line', async () =
   const { calls, started } = context
   assert.equal(calls.spawns.length, 1)
   assert.equal(calls.spawns[0].command, 'powershell.exe')
-  assert.deepEqual(calls.spawns[0].args.slice(-10), [
-    '-Hwnd', '0', '-Title', 'Fake Game', '-Proc', 'fake.exe', '-Fps', '5', '-Dll', 'C:\\stage\\WgcInterop.dll',
+  // The delivered CLI takes -Hwnd OR -Title/-Proc: with a title/process match
+  // no handle is passed and the script finds the window itself.
+  assert.deepEqual(calls.spawns[0].args.slice(-8), [
+    '-Title', 'Fake Game', '-Proc', 'fake.exe', '-Fps', '5', '-Dll', 'C:\\stage\\WgcPs.dll',
   ])
+  assert.equal(calls.spawns[0].args.includes('-Duration'), false, 'no -Duration keeps the host resident')
   assert.equal(started.ok, true)
   assert.equal(started.backend, 'wgc')
   assert.equal(started.sourceMode, 'window')
@@ -146,9 +146,10 @@ test('start passes a known hwnd through and refuses screen mode before spawning'
   context.child.emitLine(READY)
   context.child.emitLine(STATUS_OK)
   await starting
-  assert.deepEqual(context.calls.spawns[0].args.slice(-10), [
-    '-Hwnd', '4242', '-Title', '', '-Proc', '', '-Fps', '3', '-Dll', 'C:\\stage\\WgcInterop.dll',
+  assert.deepEqual(context.calls.spawns[0].args.slice(-6), [
+    '-Hwnd', '4242', '-Fps', '3', '-Dll', 'C:\\stage\\WgcPs.dll',
   ])
+  assert.equal(context.calls.spawns[0].args.includes('-Title'), false, 'a known handle must not also carry a title match')
 })
 
 test('a host that never reports a status yields an explicit status_timeout', async () => {
@@ -161,17 +162,18 @@ test('a host that never reports a status yields an explicit status_timeout', asy
   assert.equal(started.captureReason, 'status_timeout')
 })
 
-test('frames are normalized into the watch-loop shape and labelled WGC', async () => {
+const FRAME_IDENTITY = { backend: 'wgc', sourceMode: 'window', hwnd: 42, pid: 7, title: 'Fake Game', proc: 'fake.exe' }
+const round3 = (value) => Math.round(Number(value) * 1000) / 1000
+
+test('frames are adapted from the delivered mean/hash protocol and labelled WGC', async () => {
   const context = await startFake()
   const frames = []
   context.agent.onFrame((frame) => frames.push(frame))
-  const first = grid(['000000', '000000', '000000', '000000', '000000', '000000', '000000', '000000'])
-  const second = grid(['ffffff', '000000', '000000', '000000', '000000', '000000', '000000', '000000'])
-  const third = grid(['ffffff', 'ffffff', '000000', '000000', '000000', '000000', '000000', '000000'])
-  context.child.emitLine({ ev: 'frame', seq: 1, t: 1100, w: 320, h: 180, mean: first, hash: 'h1' })
-  context.child.emitLine({ ev: 'frame', seq: 2, t: 1200, w: 320, h: 180, mean: second, hash: 'h2' })
-  context.child.emitLine({ ev: 'frame', seq: 3, t: 1300, w: 320, h: 180, mean: third, hash: 'h3' })
-  assert.equal(frames.length, 3)
+  context.child.emitLine({ ev: 'frame', seq: 1, t: 1100, w: 482, h: 379, mean: [10, 20, 30], hash: 'H1', ...FRAME_IDENTITY, sampledAt: 1100 })
+  context.child.emitLine({ ev: 'frame', seq: 2, t: 1200, w: 482, h: 379, mean: [10, 20, 30], hash: 'H1', ...FRAME_IDENTITY, sampledAt: 1200 })
+  context.child.emitLine({ ev: 'frame', seq: 3, t: 1300, w: 482, h: 379, mean: [12, 20, 30], hash: 'H2', ...FRAME_IDENTITY, sampledAt: 1300 })
+  context.child.emitLine({ ev: 'frame', seq: 4, t: 1400, w: 482, h: 379, mean: [200, 20, 30], hash: 'H3', ...FRAME_IDENTITY, sampledAt: 1400 })
+  assert.equal(frames.length, 4)
   assert.equal(frames[0].i, 1)
   assert.equal(frames[0].sampledAt, 1100)
   assert.equal(frames[0].diff, 0, 'the first frame has nothing to compare against')
@@ -179,26 +181,37 @@ test('frames are normalized into the watch-loop shape and labelled WGC', async (
   assert.equal(frames[0].backend, 'wgc')
   assert.equal(frames[0].sourceMode, 'window')
   assert.equal(frames[0].hwnd, 42)
-  assert.equal(frames[1].diff, 0.125, 'one of eight cells changed')
-  assert.deepEqual(frames[1].rows, [1, 0], 'row profile uses the 4x2 grid')
-  assert.equal(frames[1].cols, 4)
-  assert.equal(frames[1].back, null, 'there is no frame two back yet')
-  assert.equal(frames[2].diff, 0.125)
-  assert.equal(frames[2].back, 0.25, 'frame 0 vs frame 2 changed two cells')
+  assert.equal(frames[0].rows, null, 'the delivered protocol has no per-cell grid, so no row profile')
+  assert.equal(frames[1].diff, 0, 'an unchanged grid hash is no change even when the frame is re-sent')
+  assert.equal(frames[2].diff, 0.05, 'a changed hash with a small mean delta takes the local-change floor')
+  assert.equal(frames[2].back, 0.05, 'two-sample comparison uses the same floor')
+  assert.equal(round3(frames[3].diff), round3(188 / 255), 'a large mean delta scales the magnitude')
+  assert.equal(round3(frames[3].back), round3(190 / 255))
+})
+
+test('a hash that returns to the previous grid marks the middle frame as a flash candidate', async () => {
+  const context = await startFake()
+  const frames = []
+  context.agent.onFrame((frame) => frames.push(frame))
+  context.child.emitLine({ ev: 'frame', seq: 1, t: 1100, w: 482, h: 379, mean: [10, 20, 30], hash: 'A', ...FRAME_IDENTITY, sampledAt: 1100 })
+  context.child.emitLine({ ev: 'frame', seq: 2, t: 1200, w: 482, h: 379, mean: [250, 250, 250], hash: 'B', ...FRAME_IDENTITY, sampledAt: 1200 })
+  context.child.emitLine({ ev: 'frame', seq: 3, t: 1300, w: 482, h: 379, mean: [10, 20, 30], hash: 'A', ...FRAME_IDENTITY, sampledAt: 1300 })
+  assert.equal(frames[2].back, 0, 'the identical grid two samples back is what a flash returns to')
+  assert.ok(frames[2].diff > 0.5, 'the intervening white frame still reads as a large change')
 })
 
 test('save sends the contract command and annotates the reply with provenance', async () => {
   const context = await startFake()
   const frames = []
   context.agent.onFrame((frame) => frames.push(frame))
-  context.child.emitLine({ ev: 'frame', seq: 1, t: 1100, w: 320, h: 180, mean: ['000000', '000000', '000000', '000000', '000000', '000000', '000000', '000000'] })
+  context.child.emitLine({ ev: 'frame', seq: 1, t: 1100, w: 482, h: 379, mean: [10, 20, 30], hash: 'H1', ...FRAME_IDENTITY, sampledAt: 1100 })
   const saving = context.agent.save('C:\\tmp\\frame.png', 640, false, { rect: [0, 0, 10, 10], sampleId: 9 })
   await new Promise((resolve) => setImmediate(resolve))
   const command = context.child.received[0]
   assert.equal(command.cmd, 'save')
   assert.equal(command.path, 'C:\\tmp\\frame.png')
   assert.equal(command.maxWidth, 640)
-  assert.equal(command.crop, false)
+  assert.equal(command.crop, true, 'the delivered SavePng only applies a rect when crop is true')
   assert.deepEqual(command.rect, [0, 0, 10, 10])
   assert.equal(command.sampleId, 9)
   context.child.emitLine({ id: command.id, ev: 'ok', bytes: 1234, w: 320, h: 180, sampleId: 9 })
@@ -215,7 +228,7 @@ test('save sends the contract command and annotates the reply with provenance', 
 
 test('saveBand converts band fractions into a pixel rect from the reported size', async () => {
   const context = await startFake()
-  context.child.emitLine({ ev: 'frame', seq: 1, t: 1100, w: 320, h: 180, mean: ['000000', '000000', '000000', '000000', '000000', '000000', '000000', '000000'] })
+  context.child.emitLine({ ev: 'frame', seq: 1, t: 1100, w: 320, h: 180, mean: [10, 20, 30], hash: 'H1', ...FRAME_IDENTITY, sampledAt: 1100 })
   const saving = context.agent.saveBand('C:\\tmp\\band.png', { top: 0.5, bottom: 1, maxWidth: 1280 })
   await new Promise((resolve) => setImmediate(resolve))
   const command = context.child.received[0]
@@ -227,6 +240,26 @@ test('saveBand converts band fractions into a pixel rect from the reported size'
   assert.equal(saved.ok, true)
   assert.equal(saved.captureStatus, 'ok')
   assert.equal(saved.sampledAt, 1100)
+})
+
+test('saveBand uses the saved image geometry after a window-sized full-frame save', async () => {
+  const context = await startFake()
+  context.child.emitLine({ ev: 'frame', seq: 1, t: 1100, w: 604, h: 458, mean: [10, 20, 30], hash: 'H1', ...FRAME_IDENTITY, sampledAt: 1100 })
+  const full = context.agent.save('C:\\tmp\\full.png', 640)
+  await new Promise((resolve) => setImmediate(resolve))
+  const fullCommand = context.child.received[0]
+  assert.equal(fullCommand.rect, undefined)
+  context.child.emitLine({ id: fullCommand.id, ev: 'ok', bytes: 17068, w: 628, h: 470 })
+  await full
+
+  // The delivered host saved a 628x470 window-sized PNG while the frame said
+  // 604x458; the dialogue band must be expressed against the saved image.
+  const band = context.agent.saveBand('C:\\tmp\\band2.png', { top: 0.5, bottom: 1, maxWidth: 1280 })
+  await new Promise((resolve) => setImmediate(resolve))
+  const bandCommand = context.child.received[1]
+  assert.deepEqual(bandCommand.rect, [0, 235, 628, 235])
+  context.child.emitLine({ id: bandCommand.id, ev: 'ok', bytes: 10, w: 628, h: 235 })
+  await band
 })
 
 test('an error reply rejects only its own command', async () => {
@@ -263,13 +296,13 @@ test('dispose stops the host and makes the instance unusable', async () => {
 })
 
 test('the factory builds the PowerShell command line for production', () => {
-  const agent = createWgcAgent({ scriptPath: 'C:\\plugin\\lib\\wgc-capture.ps1', dllPath: 'C:\\plugin\\lib\\WgcInterop.dll' })
+  const agent = createWgcAgent({ scriptPath: 'C:\\plugin\\lib\\wgc-capture.ps1', dllPath: 'C:\\plugin\\lib\\native\\wgc\\WgcPs.dll' })
   assert.equal(agent.command, 'powershell.exe')
   assert.deepEqual(agent.baseArgs, [
     '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\plugin\\lib\\wgc-capture.ps1',
   ])
   assert.equal(agent.scriptPath, 'C:\\plugin\\lib\\wgc-capture.ps1')
-  assert.equal(agent.dllPath, 'C:\\plugin\\lib\\WgcInterop.dll')
+  assert.equal(agent.dllPath, 'C:\\plugin\\lib\\native\\wgc\\WgcPs.dll')
 })
 
 test('the real spawn path speaks the JSONL protocol to a fake host', async () => {
@@ -278,12 +311,12 @@ test('the real spawn path speaks the JSONL protocol to a fake host', async () =>
     command: process.execPath,
     args: [helper],
     scriptPath: '',
-    dllPath: 'C:\\plugin\\WgcInterop.dll',
+    dllPath: 'C:\\plugin\\WgcPs.dll',
     platform: 'win32',
     startupTimeoutMs: 5000,
     statusWaitMs: 3000,
     commandTimeoutMs: 5000,
-    prepareRuntime: async () => ({ ok: true, path: 'C:\\stage\\WgcInterop.dll' }),
+    prepareRuntime: async () => ({ ok: true, path: 'C:\\stage\\WgcPs.dll' }),
   })
   try {
     const started = await agent.start({ mode: 'window', windowTitle: 'Fake Game', processName: 'fake.exe', fps: 4 })
@@ -294,7 +327,7 @@ test('the real spawn path speaks the JSONL protocol to a fake host', async () =>
     assert.equal(started.fakeArgs.title, 'Fake Game')
     assert.equal(started.fakeArgs.proc, 'fake.exe')
     assert.equal(started.fakeArgs.fps, 4)
-    assert.equal(started.fakeArgs.dll, 'C:\\stage\\WgcInterop.dll')
+    assert.equal(started.fakeArgs.dll, 'C:\\stage\\WgcPs.dll')
 
     const framePromise = new Promise((resolve) => { agent.onFrame(resolve) })
     await agent.send({ cmd: 'frame' })

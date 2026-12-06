@@ -11,9 +11,6 @@
  */
 import { createInterface } from 'node:readline'
 
-const GRID_COLS = 24
-const GRID_ROWS = 14
-
 function parseArgs(argv) {
   const flags = {}
   for (let index = 0; index < argv.length; index += 1) {
@@ -38,13 +35,13 @@ const proc = flags.proc || 'fake.exe'
 const pid = process.pid
 const emit = (value) => process.stdout.write(JSON.stringify(value) + '\n')
 
-function meanGrid(seed) {
-  const cells = []
-  for (let index = 0; index < GRID_COLS * GRID_ROWS; index += 1) {
-    const value = (seed * 37 + index * 3) % 255
-    cells.push(value.toString(16).padStart(2, '0').repeat(3))
-  }
-  return cells
+/** The delivered protocol's mean is one whole-frame colour triplet. */
+function meanTriplet(seed) {
+  return [
+    (seed * 37) % 255,
+    (seed * 91) % 255,
+    (seed * 53) % 255,
+  ].map((value) => Number(value.toFixed(2)))
 }
 
 let seq = 0
@@ -106,14 +103,19 @@ reader.on('line', (line) => {
     case 'save':
       emit({ id, ev: 'ok', ok: true, bytes: 1234, w: 320, h: 180, sampleId: command.sampleId ?? 0, path: command.path })
       return
-    case 'frame':
+    case 'frame': {
       seq += 1
+      const mean = Array.isArray(command.mean) && command.mean.length === 3
+        ? command.mean.map(Number)
+        : meanTriplet(seq)
+      const hash = typeof command.hash === 'string' ? command.hash : 'h' + seq
       emit({
-        ev: 'frame', seq, t: Date.now(), w: 320, h: 180, mean: meanGrid(seq), hash: 'h' + seq,
+        ev: 'frame', seq, t: Date.now(), w: 320, h: 180, mean, hash,
         backend: 'wgc', sourceMode: 'window', hwnd, pid, title, proc, sampledAt: Date.now(),
       })
       emit({ id, ev: 'ok', ok: true, seq })
       return
+    }
     case 'fail':
       emit({ id, ev: 'error', msg: 'fake failure', code: 'fake_code' })
       return
