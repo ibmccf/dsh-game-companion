@@ -445,6 +445,15 @@ if (writes.length !== wgcWritesBefore + 1) throw new Error('one radio click must
 if (!opFor('captureMode') || opFor('captureMode').value !== 'window') throw new Error('WGC choice must set captureMode=window')
 if (!opFor('windowCaptureBackend') || opFor('windowCaptureBackend').value !== 'wgc') throw new Error('WGC choice must set windowCaptureBackend=wgc')
 
+// 保存成功后的刷新：不重新挂载也要回到「已保存、无未保存修改」，第三项仍是选中态。
+const afterSaveTree = render(() => tab.component(), false)
+const afterSaveWgc = find(afterSaveTree, 'button', '指定窗口（WGC）')
+const afterSaveButton = find(afterSaveTree, 'button', '保存')
+console.log('after save selected:', afterSaveWgc && afterSaveWgc.props['aria-checked'] === true,
+  '| save idle:', afterSaveButton && afterSaveButton.props.disabled === true)
+if (!afterSaveWgc || afterSaveWgc.props['aria-checked'] !== true) throw new Error('saved WGC choice is not reflected after save')
+if (!afterSaveButton || afterSaveButton.props.disabled !== true) throw new Error('save did not clear the dirty state')
+
 // 重新加载：两字段都要回显成第三项，且页面不应因此变脏。
 accepted = { ...accepted, captureMode: 'window', windowCaptureBackend: 'wgc' }
 for (const listener of listeners) listener()
