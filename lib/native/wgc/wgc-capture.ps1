@@ -48,7 +48,14 @@ function OutLine([string]$line) {
 }
 
 function EmitCaptureStatus([string]$status, [string]$reason) {
-  OutLine ('{"ev":"captureStatus","captureStatus":"' + $status + '","captureReason":"' + (Esc $reason) + '","backend":"wgc","sourceMode":"window","hwnd":' + $script:hwndValue + '}')
+  $liveTitle = ''
+  $livePid = 0
+  if ($script:session -ne $null) {
+    try { $liveTitle = $script:session.CurrentTitle() } catch { }
+    try { $livePid = $script:session.CurrentPid() } catch { }
+  }
+  if ($livePid -le 0 -and $script:info -ne $null) { $livePid = $script:info.Pid }
+  OutLine ('{"ev":"captureStatus","captureStatus":"' + $status + '","captureReason":"' + (Esc $reason) + '","backend":"wgc","sourceMode":"window","hwnd":' + $script:hwndValue + ',"pid":' + $livePid + ',"title":"' + (Esc $liveTitle) + '"}')
 }
 
 function HandleCommand([string]$line) {
@@ -107,7 +114,16 @@ try {
   $hwndValue = $Hwnd
   if ($hwndValue -le 0) {
     if (-not $Title -and -not $Proc) { throw 'need -Hwnd or -Title or -Proc' }
-    $found = [WgcPs.Win32]::FindWindowsAny($Title, $Proc)
+    if ($Title) {
+      try { $found = [WgcPs.Win32]::FindWindowsRegex($Title, $Proc) }
+      catch {
+        EmitCaptureStatus 'error' ('invalid-title-regex: ' + $_.Exception.Message)
+        [Environment]::Exit(3)
+      }
+    }
+    else {
+      $found = [WgcPs.Win32]::FindWindowsAny('', $Proc)
+    }
     if ($found.Length -eq 0) {
       EmitCaptureStatus 'blocked' 'window-not-found'
       [Environment]::Exit(3)
@@ -168,7 +184,17 @@ try {
     $sample = $script:session.Sample()
     if ($null -ne $sample) {
       $script:frames++
-      $frameLine = '{"ev":"frame","seq":' + $sample.Seq + ',"t":' + $sample.T + ',"w":' + $sample.W + ',"h":' + $sample.H + ',"mean":[' + (Fmt2 $sample.MeanR) + ',' + (Fmt2 $sample.MeanG) + ',' + (Fmt2 $sample.MeanB) + '],"hash":"' + $sample.Hash + '","backend":"wgc","sourceMode":"window","hwnd":' + $hwndValue + ',"pid":' + $info.Pid + ',"title":"' + (Esc $info.Title) + '","proc":"' + (Esc $info.Proc) + '","sampledAt":' + $sample.SampledAt + '}'
+      $gridSb = New-Object System.Text.StringBuilder
+      [void]$gridSb.Append('[')
+      $g = $sample.Grid
+      if ($null -ne $g) {
+        for ($gi = 0; $gi -lt $g.Length; $gi += 3) {
+          if ($gi -gt 0) { [void]$gridSb.Append(',') }
+          [void]$gridSb.Append('[' + $g[$gi] + ',' + $g[$gi + 1] + ',' + $g[$gi + 2] + ']')
+        }
+      }
+      [void]$gridSb.Append(']')
+      $frameLine = '{"ev":"frame","seq":' + $sample.Seq + ',"t":' + $sample.T + ',"w":' + $sample.W + ',"h":' + $sample.H + ',"mean":[' + (Fmt2 $sample.MeanR) + ',' + (Fmt2 $sample.MeanG) + ',' + (Fmt2 $sample.MeanB) + '],"hash":"' + $sample.Hash + '","backend":"wgc","sourceMode":"window","hwnd":' + $hwndValue + ',"pid":' + $sample.Pid + ',"title":"' + (Esc $sample.Title) + '","proc":"' + (Esc $sample.Proc) + '","sampledAt":' + $sample.SampledAt + ',"grid":' + $gridSb.ToString() + '}'
       OutLine $frameLine
       if ($blocked) { $blocked = $false; EmitCaptureStatus 'ok' 'frames-resumed' }
       $lastFrameAt = [DateTime]::UtcNow
