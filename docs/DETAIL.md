@@ -26,8 +26,9 @@ WGC 是**第三种并列选项**，不改变前两种：旧配置（没有 `wind
   `IGraphicsCaptureItemInterop.CreateForWindow` 统一返回 `0x80070005`。所以扫描路径是
   `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File lib/native/wgc/wgc-capture.ps1
   -Hwnd <n> | -Title <t> -Proc <p> -Fps <n> -Dll <暂存 WgcPs.dll>`；`-Hwnd` 与 `-Title/-Proc`
-  是二选一，后者的窗口匹配是**子串**（`FindWindowsAny`），不是 BitBlt 那边的正则。`ready` 回报
-  脚本实际绑定的 hwnd/pid/title/proc。
+  是二选一。`-Title` 是**正则**（IgnoreCase，单次匹配 250ms 超时；非法正则会以
+  `invalid-title-regex` 报错并退出 3），`-Proc` 仍是进程名子串——与配置页的语义一致。
+  `ready` 回报脚本实际绑定的 hwnd/pid/title/proc。
 - **随插件打包**：`lib/native/wgc/wgc-capture.ps1` 与 `lib/native/wgc/WgcPs.dll` 由
   `_wgc_proto/wgcps/` 原样拷入（`package.json` 的 `lib` 会带上子目录）。工作区路径的程序集加载被拒
   （`0x80131515`），所以 `prepareWgcRuntime()` 先把 DLL 复制到
@@ -40,27 +41,33 @@ WGC 是**第三种并列选项**，不改变前两种：旧配置（没有 `wind
   应答；stdin 是 `save` / `status` / `stop` 三条命令。帧、状态和保存应答都带 `backend:'wgc'` 与
   `sourceMode:'window'`；来源门禁（`lib/capture-provenance.js`）要求窗口样本的 backend 与本次盯屏一致，
   screen 模式不受影响。
-- **变化检测的边界**：宿主只发整帧平均色 `mean:[r,g,b]` 和 24×14 网格的 FNV `hash`，不发逐格网格。
-  Node 侧因此按「hash 相同=无变化；hash 变化=有变化」处理，变化幅度用整帧均值差近似并设 `0.05` 下限
-  （高于默认阈值、低于唤醒门槛：本地小变化进时间线但不打扰玩家）；`rows` 恒为 null，分类退化为
-  只看比例，无法把字幕变化识别成 `overlay`。要完全对齐 BitLlt 的 overlay/cut 分类，需要原生补发
-  24×14 逐格均值（或 diff/rows）。
-- **尺寸边界**：frame 的 `w/h` 是 WGC content 尺寸（实测记事本 604×458），但宿主 `SavePng` 用帧池
-  表面尺寸保存（同一窗口 628×470，含标题栏/边框）。WgcAgent 在整帧保存后用回复里的 w/h 校准后续
-  台词带裁切（band 用已保存图像尺寸），但首帧的 `captureRect`、首张 OCR band 仍可能按 content 尺寸
-  计算，最大偏差约一个边框/标题栏。建议原生让 `SavePng` 先裁到 ContentSize，或把 content 在表面内的
-  偏移回报给 Host。
+- **变化检测（与 BitBlt 同语义）**：第二轮宿主在 frame 里补发 `grid`——真实的 24×14 网格，
+  336 个 `[r,g,b]`（C# `Stats.Compute` 已把每格内像素平均成整数）。WgcAgent 用与 BitBlt
+  `changedRatio()/rowCountsFromCells()` 相同的规则比较上一帧：任一通道差 >12 记该格变化，
+  `diff` = 变化格占比，`rows` = 每行变化格数，`back` = 与两帧前的比值；首帧按 BitBlt 语义算
+  「全变」（diff 1.0、rows 全 0、back 1.0）。因此 `overlay`（字幕带）/ `cut`（整屏换景）分类恢复；
+  测试用「仅第 10 行两格变化→overlay」「336 格全变→cut」钉住。只有 frame 缺 `grid`（旧宿主或
+  坏载荷）才退回 hash/mean 近似：同 hash = 无变化，否则用整帧均值差并以 0.05 兜底，`rows` 为 null。
+- **尺寸对齐**：第二轮 `SavePng` 先按 ContentSize 裁掉表面右侧/底部的边框 padding，保存尺寸恒等于
+  frame 的 `w/h`（实测记事本 604×458），所以 `captureRect`、台词带 `saveBand` 与保存图完全同一
+  坐标系；之前的「表面比 content 大」补偿已删除，只留一条回归测试断言整帧保存与 band 裁切都按
+  content 尺寸。
 - **保存参数映射**：交付的 `SavePng` 只有在 `crop=true` 且带 `rect` 时才裁切，WgcAgent 对带
   `rect` 的调用自动置 `crop:true`（BitBlt 的语义是 rect 隐含裁切）；`autoCrop`（自动裁黑边）在
   交付宿主里没有实现，WGC 下暂时无效，这类帧按原样保存。
 - **主链路**：`getAgent()` 按 `windowCaptureBackend` 选择 WgcAgent；`ensure()` 只暂存/检查，`start()`
   才 spawn 并等待 `ready` + 首个 `captureStatus`。停止时释放宿主进程；WGC 启动失败报
   `wgc_unavailable`，绝不回退 BitBlt；改后端会重启盯屏（captureSignature 已包含 backend）。
+  宿主的 frame 每帧刷新 title/pid/proc，窗口改标题会像 BitBlt 一样触发来源重绑（视频标题记忆分区可用）。
   `window-minimized-or-hidden` / `no-frames-for-Nms` / `window-closed` 以 `captureStatus:blocked`
   交给现有 `noteCapture`：采样暂停、输入清空，恢复时的 `frames-resumed` 自动续上，不当作致命错误；
   窗口关闭或 stop 后宿主以 0 退出，watch 保持失败态直到玩家重新开关。
-- **实测（2026-12-07，本机）**：经 `createWgcAgent()` 真实抓记事本窗口：`ready` 绑定
-  hwnd/pid/title/proc，2.5 秒 14 帧，`save` 写出 17,068 字节 PNG（628×470），`stop` 正常退出。
+- **实测（2026-12-07，本机）**：
+  - WgcAgent 直连记事本：`ready` 绑定 hwnd/pid/title/proc；2.5s 14 帧，每帧 `grid` 336 格、`rows` 14 行；
+    首帧 diff=1（全变），之后画面不动时 diff=0；`save` 写出 **604×458** PNG（16,958 B，与 frame 尺寸一致），
+    band 裁出 **604×160**（1,483 B），`stop` 正常退出。
+  - 插件主链路（真实 `index.js` + 盯屏开关）：`engine=wgc`、`capture.status=ok/source=wgc`；
+    2.5s 17 次采样、1 次变化（首帧全变）；`game_look` 返回 604×458 PNG（16,958 B）；关闭后 `idle`。
 - **Windows OCR**（`ocrEngine: windows`）依赖 native `ocr` 命令，交付的协议里没有，WGC 下暂不可用；
   默认 rapidocr 用 `saveBand` 裁图，走宿主侧服务。
 
