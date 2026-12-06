@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -22,16 +22,25 @@ import {
   windowsBuildFromRelease,
 } from '../lib/wgc-capture.js'
 
-const fakePaths = {
-  scriptPath: 'C:\\plugin\\lib\\wgc-capture.ps1',
-  dllPath: 'C:\\plugin\\lib\\WgcInterop.dll',
-  runtimeDir: 'C:\\Users\\test\\AppData\\Local\\dsh-game-companion\\wgc',
+/** Every path-dependent test builds its own temp root; nothing reads the plugin tree. */
+async function tempPaths(t) {
+  const root = await mkdtemp(join(tmpdir(), 'wgc-paths-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  return {
+    root,
+    scriptPath: join(root, 'wgc-capture.ps1'),
+    dllPath: join(root, 'WgcPs.dll'),
+    runtimeDir: join(root, 'stage'),
+  }
 }
 
-test('a missing script is script_missing, not a generic helper error', () => {
+test('a missing script is script_missing, not a generic helper error', async (t) => {
+  const paths = await tempPaths(t)
+  // No script file is written; the DLL boolean is injected so the probe must
+  // stop at the missing script, not at an absent real plugin install.
   const probe = probeWgcCapability({
-    platform: 'win32', release: '10.0.22631.4169', ...fakePaths,
-    scriptExists: false, dllExists: true, preparedExists: false,
+    platform: 'win32', release: '10.0.22631.4169', ...paths,
+    dllExists: true, preparedExists: false,
   })
   assert.equal(probe.backend, 'wgc')
   assert.equal(probe.available, false)
@@ -39,26 +48,30 @@ test('a missing script is script_missing, not a generic helper error', () => {
   assert.match(probe.reason, /缺少窗口采集脚本/u)
   assert.equal(probe.scriptPresent, false)
   assert.equal(probe.helperPresent, false, 'compat helperPresent means components ready')
-  assert.equal(available({ platform: 'win32', ...fakePaths, scriptExists: false, dllExists: true }), false)
+  assert.equal(available({ platform: 'win32', release: '10.0.22631.4169', ...paths, dllExists: true }), false)
 })
 
-test('a missing projection DLL is dll_missing even when the script is there', () => {
+test('a missing projection DLL is dll_missing even when the script is there', async (t) => {
+  const paths = await tempPaths(t)
+  await writeFile(paths.scriptPath, 'param()')
   const probe = probeWgcCapability({
-    platform: 'win32', release: '10.0.22631.4169', ...fakePaths,
-    scriptExists: true, dllExists: false, preparedExists: false,
+    platform: 'win32', release: '10.0.22631.4169', ...paths,
   })
   assert.equal(probe.available, false)
   assert.equal(probe.code, 'dll_missing')
-  assert.match(probe.reason, /缺少窗口采集组件（WgcInterop\.dll）/u)
+  assert.match(probe.reason, /缺少窗口采集组件（WgcPs\.dll）/u)
+  assert.equal(probe.scriptPresent, true)
   assert.equal(probe.dllPresent, false)
   assert.equal(probe.preparedPresent, false)
   assert.equal(probe.helperPresent, false)
 })
 
-test('script plus either the source DLL or a staged copy satisfies the probe', () => {
+test('script plus either the source DLL or a staged copy satisfies the probe', async (t) => {
+  const sourcePaths = await tempPaths(t)
+  await writeFile(sourcePaths.scriptPath, 'param()')
+  await writeFile(sourcePaths.dllPath, 'managed-projection-dll')
   const fromSource = probeWgcCapability({
-    platform: 'win32', release: '10.0.22631.4169', ...fakePaths,
-    scriptExists: true, dllExists: true, preparedExists: false,
+    platform: 'win32', release: '10.0.22631.4169', ...sourcePaths,
   })
   assert.equal(fromSource.available, true)
   assert.equal(fromSource.code, 'available')
@@ -66,9 +79,12 @@ test('script plus either the source DLL or a staged copy satisfies the probe', (
   assert.equal(fromSource.dllPresent, true)
   assert.equal(fromSource.helperPresent, true)
 
+  const stagedPaths = await tempPaths(t)
+  await writeFile(stagedPaths.scriptPath, 'param()')
+  await mkdir(stagedPaths.runtimeDir, { recursive: true })
+  await writeFile(join(stagedPaths.runtimeDir, 'WgcPs.dll'), 'managed-projection-dll')
   const fromPrepared = probeWgcCapability({
-    platform: 'win32', release: '10.0.22631.4169', ...fakePaths,
-    scriptExists: true, dllExists: false, preparedExists: true,
+    platform: 'win32', release: '10.0.22631.4169', ...stagedPaths,
   })
   assert.equal(fromPrepared.available, true)
   assert.equal(fromPrepared.code, 'available')
@@ -77,11 +93,11 @@ test('script plus either the source DLL or a staged copy satisfies the probe', (
   assert.equal(fromPrepared.helperPresent, true)
 })
 
-test('an old Windows build is os_too_old once the components exist', () => {
-  const options = {
-    platform: 'win32', ...fakePaths,
-    scriptExists: true, dllExists: true, preparedExists: false,
-  }
+test('an old Windows build is os_too_old once the components exist', async (t) => {
+  const paths = await tempPaths(t)
+  await writeFile(paths.scriptPath, 'param()')
+  await writeFile(paths.dllPath, 'managed-projection-dll')
+  const options = { platform: 'win32', ...paths }
   const old = probeWgcCapability({ ...options, release: '10.0.17134.1' })
   assert.equal(old.available, false)
   assert.equal(old.code, 'os_too_old')
@@ -93,11 +109,11 @@ test('an old Windows build is os_too_old once the components exist', () => {
   assert.equal(newer.available, true)
 })
 
-test('the backend stays Windows-only even when the components are staged', () => {
-  const probe = probeWgcCapability({
-    platform: 'darwin', release: '23.0.0', ...fakePaths,
-    scriptExists: true, dllExists: true, preparedExists: false,
-  })
+test('the backend stays Windows-only even when the components are staged', async (t) => {
+  const paths = await tempPaths(t)
+  await writeFile(paths.scriptPath, 'param()')
+  await writeFile(paths.dllPath, 'managed-projection-dll')
+  const probe = probeWgcCapability({ platform: 'darwin', release: '23.0.0', ...paths })
   assert.equal(probe.available, false)
   assert.equal(probe.code, 'unsupported_platform')
   assert.match(probe.reason, /只支持 Windows/u)
@@ -113,19 +129,20 @@ test('release parsing tolerates junk without inventing a build', () => {
 
 test('script and DLL lookup are env/path overridable and rooted at the plugin', () => {
   assert.deepEqual(wgcScriptCandidates({ scriptPath: 'C:\\tools\\wgc-capture.ps1' }), ['C:\\tools\\wgc-capture.ps1'])
-  assert.deepEqual(wgcDllCandidates({ dllPath: 'C:\\tools\\WgcInterop.dll' }), ['C:\\tools\\WgcInterop.dll'])
+  assert.deepEqual(wgcDllCandidates({ dllPath: 'C:\\tools\\WgcPs.dll' }), ['C:\\tools\\WgcPs.dll'])
   const scripts = wgcScriptCandidates()
-  assert.ok(scripts.length >= 1 && scripts[0].toLowerCase().endsWith('lib\\wgc-capture.ps1'), scripts[0])
+  assert.ok(scripts.length >= 1 && /lib[\\/]native[\\/]wgc[\\/]wgc-capture\.ps1$/iu.test(scripts[0]), scripts[0])
   const dlls = wgcDllCandidates()
-  assert.ok(dlls.length >= 1 && /WgcInterop\.dll$/i.test(dlls[0]), dlls[0])
-  assert.equal(wgcScriptPath({ scriptPath: 'C:\\a.ps1', scriptExists: true }), 'C:\\a.ps1')
-  assert.equal(wgcDllPath({ dllPath: 'C:\\a.dll', dllExists: true }), 'C:\\a.dll')
+  assert.ok(dlls.length >= 1 && /lib[\\/]native[\\/]wgc[\\/]WgcPs\.dll$/iu.test(dlls[0]), dlls[0])
+  assert.equal(wgcScriptPath({ scriptPath: 'C:\\a.ps1', exists: () => true }), 'C:\\a.ps1')
+  assert.equal(wgcDllPath({ dllPath: 'C:\\a.dll', exists: () => true }), 'C:\\a.dll')
   assert.equal(wgcRuntimeDir({ runtimeDir: 'C:\\stage' }), 'C:\\stage')
   assert.equal(
-    wgcPreparedDllPath({ dllPath: 'C:\\plugin\\WgcInterop.dll', runtimeDir: 'C:\\stage' }),
-    join('C:\\stage', 'WgcInterop.dll'),
+    wgcPreparedDllPath({ dllPath: 'C:\\plugin\\lib\\native\\wgc\\WgcPs.dll', runtimeDir: 'C:\\stage' }),
+    join('C:\\stage', 'WgcPs.dll'),
   )
 })
+
 
 test('backend values normalize to the two real choices and strict checks reject typos', () => {
   assert.deepEqual(WINDOW_CAPTURE_BACKENDS, ['bitblt', 'wgc'])
@@ -143,7 +160,7 @@ test('backend values normalize to the two real choices and strict checks reject 
 
 test('prepareWgcRuntime stages the DLL atomically and is idempotent', async () => {
   const root = await mkdtemp(join(tmpdir(), 'wgc-runtime-test-'))
-  const source = join(root, 'WgcInterop.dll')
+  const source = join(root, 'WgcPs.dll')
   const runtimeDir = join(root, 'stage', 'wgc')
   try {
     await writeFile(source, Buffer.from('managed-projection-dll-v1'))
@@ -152,7 +169,7 @@ test('prepareWgcRuntime stages the DLL atomically and is idempotent', async () =
     assert.equal(first.code, 'ready')
     assert.equal(first.copied, true)
     assert.equal(first.bytes, 25)
-    assert.equal(first.path, join(runtimeDir, 'WgcInterop.dll'))
+    assert.equal(first.path, join(runtimeDir, 'WgcPs.dll'))
     assert.equal(await readFile(first.path, 'utf8'), 'managed-projection-dll-v1')
     assert.equal(existsSync(first.path + '.tmp-' + process.pid + '-' + 0), false)
 
@@ -185,7 +202,7 @@ test('prepareWgcRuntime reports a missing source DLL without touching the target
 })
 
 test('prepareWgcRuntime turns a copy failure into a readable reason', async () => {
-  const source = 'C:\\plugin\\WgcInterop.dll'
+  const source = 'C:\\plugin\\WgcPs.dll'
   const runtimeDir = 'C:\\stage\\wgc'
   const fsImpl = {
     stat: async (path) => {
@@ -205,7 +222,7 @@ test('prepareWgcRuntime turns a copy failure into a readable reason', async () =
 })
 
 test('prepareWgcRuntime refuses a truncated copy instead of staging it', async () => {
-  const source = 'C:\\plugin\\WgcInterop.dll'
+  const source = 'C:\\plugin\\WgcPs.dll'
   const runtimeDir = 'C:\\stage\\wgc'
   const fsImpl = {
     stat: async (path) => {
