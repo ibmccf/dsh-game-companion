@@ -39,6 +39,11 @@ import { access, appendFile, mkdir, readFile, readdir, rm, stat, writeFile } fro
 import { dirname, join } from 'node:path'
 import { CaptureAgent } from './lib/agent-client.js'
 import { createCaptureProvenance } from './lib/capture-provenance.js'
+import {
+  DEFAULT_WINDOW_CAPTURE_BACKEND,
+  isWindowCaptureBackend,
+  normalizeWindowCaptureBackend,
+} from './lib/wgc-capture.js'
 import { composeFactMessage, createFactTracker } from './lib/banter-facts.js'
 import { composeBanterMessage } from './lib/banter.js'
 import { isNoiseLine as isChromeLine, scoreBeat } from './lib/banter-trigger.js'
@@ -217,6 +222,10 @@ export const Config = z === undefined
   ? undefined
   : z.object({
     captureMode: z.string().default('screen').volatile(),
+    /** Window-mode frame backend: BitBlt is the existing GDI copy; WGC is the
+     *  Windows Graphics Capture path and needs the native helper. Inert while
+     *  captureMode is screen. */
+    windowCaptureBackend: z.string().default(DEFAULT_WINDOW_CAPTURE_BACKEND).volatile(),
     windowTitle: z.string().default('').volatile(),
     processName: z.string().default('').volatile(),
     interpreterHint: z.string().default('').volatile(),
@@ -610,6 +619,7 @@ const CONFIG_PARAMETERS = {
       description: 'status reports whether the Host serves this plugin\'s settings namespace and the current values; set persists the fields given below.',
     },
     captureMode: { type: 'string', enum: ['screen', 'window'], description: 'Capture target to save.' },
+    windowCaptureBackend: { type: 'string', enum: ['bitblt', 'wgc'], description: "Window-mode frame backend: 'bitblt' (the existing GDI copy, default) or 'wgc' (Windows Graphics Capture, needs the installed window capture component). Independent of captureMode." },
     windowTitle: { type: 'string', description: 'Window-title regex to save (window mode).' },
     processName: { type: 'string', description: 'Process name to save (window mode).' },
     intervalMs: { type: 'number', description: 'Sampler interval in milliseconds (500–60000).' },
@@ -3526,6 +3536,7 @@ export function apply(ctx, rawConfig) {
     const key = (name) => readOption(config, name, '')
     return {
       captureMode: key('captureMode'),
+      windowCaptureBackend: normalizeWindowCaptureBackend(key('windowCaptureBackend')),
       windowTitle: String(key('windowTitle') || ''),
       processName: String(key('processName') || ''),
       captureRect: String(key('captureRect') || ''),
@@ -8065,7 +8076,7 @@ export function apply(ctx, rawConfig) {
           `schema=${value.schemaLoaded ? 'loaded' : 'missing'} from ${value.schemaSource}; host namespace=${value.namespace ? 'served' : 'NOT served'}`,
           modeLine,
           ...(puzzleLine ? [puzzleLine] : []),
-          `values: mode=${value.values?.captureMode ?? '?'}, title=${JSON.stringify(value.values?.windowTitle ?? '')}, process=${JSON.stringify(value.values?.processName ?? '')}, interval=${value.values?.intervalMs ?? '?'}ms, threshold=${value.values?.changeThreshold ?? '?'}, notify=${value.values?.autoNotify ? (value.values?.notifyUnlimited ? '实时·不限条数' : '限 ' + (value.values?.notifyMaxPer10Min ?? '?') + ' 条/10 分钟') : 'off'}${value.values?.autoNotify ? ` (间隔 ${value.values?.notifyMinGapMs ?? '?'}ms)` : ''}`,
+          `values: mode=${value.values?.captureMode ?? '?'}, window=${value.values?.windowCaptureBackend ?? 'bitblt'}, title=${JSON.stringify(value.values?.windowTitle ?? '')}, process=${JSON.stringify(value.values?.processName ?? '')}, interval=${value.values?.intervalMs ?? '?'}ms, threshold=${value.values?.changeThreshold ?? '?'}, notify=${value.values?.autoNotify ? (value.values?.notifyUnlimited ? '实时·不限条数' : '限 ' + (value.values?.notifyMaxPer10Min ?? '?') + ' 条/10 分钟') : 'off'}${value.values?.autoNotify ? ` (间隔 ${value.values?.notifyMinGapMs ?? '?'}ms)` : ''}`,
           value.values?.retentionPreset && value.values.retentionPreset !== RETENTION_CUSTOM
             ? `保留：${retentionMinutes(value.values.retentionPreset)} 分钟档（磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条）· OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`
             : `保留：自定义 · 磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条 · OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`,
@@ -8083,6 +8094,7 @@ export function apply(ctx, rawConfig) {
       /** Current plain values of the fields this tool knows. */
       const current = () => ({
         captureMode: readOption(config, 'captureMode', 'screen') === 'window' ? 'window' : 'screen',
+        windowCaptureBackend: normalizeWindowCaptureBackend(readOption(config, 'windowCaptureBackend', DEFAULT_WINDOW_CAPTURE_BACKEND)),
         windowTitle: String(readOption(config, 'windowTitle', '')),
         processName: String(readOption(config, 'processName', '')),
         intervalMs: Math.round(numberOption(readOption(config, 'intervalMs', 1500), 500, 60000, 1500)),
@@ -8199,6 +8211,14 @@ export function apply(ctx, rawConfig) {
 
       const patch = {}
       if (args.captureMode === 'screen' || args.captureMode === 'window') patch.captureMode = args.captureMode
+      // A typo must not silently fall back to BitBlt: the caller asked to change
+      // how frames are taken, and a wrong value would look saved but do nothing.
+      if (args.windowCaptureBackend !== undefined && !isWindowCaptureBackend(args.windowCaptureBackend)) {
+        throw new Error('windowCaptureBackend 不合法：需要 bitblt 或 wgc（收到 ' + JSON.stringify(args.windowCaptureBackend) + '）')
+      }
+      if (isWindowCaptureBackend(args.windowCaptureBackend)) {
+        patch.windowCaptureBackend = normalizeWindowCaptureBackend(args.windowCaptureBackend)
+      }
       if (typeof args.windowTitle === 'string') patch.windowTitle = args.windowTitle
       if (typeof args.processName === 'string') patch.processName = args.processName
       if (typeof args.intervalMs === 'number') patch.intervalMs = Math.round(numberOption(args.intervalMs, 500, 60000, 1500))
@@ -8298,7 +8318,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.puzzleShareQuota === 'boolean') patch.puzzleShareQuota = args.puzzleShareQuota
       if (typeof args.puzzleTotalWritesPer10Min === 'number') patch.puzzleTotalWritesPer10Min = Math.round(numberOption(args.puzzleTotalWritesPer10Min, 1, 200, 20))
       if (Object.keys(patch).length === 0) {
-        throw new Error('nothing to set: pass captureMode, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, shadowMode, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota or puzzleTotalWritesPer10Min')
+        throw new Error('nothing to set: pass captureMode, windowCaptureBackend, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, shadowMode, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota or puzzleTotalWritesPer10Min')
       }
 
       const editor = ctx.get('configEditor')

@@ -8,6 +8,10 @@
       name: 'dsh-game-companion'
       config:
         captureMode: screen
+        # Window-mode frame backend: bitblt keeps the existing GDI copy; wgc uses
+        # Windows Graphics Capture and needs the native window-capture helper
+        # (the settings page disables the third option until it is installed).
+        windowCaptureBackend: bitblt
         windowTitle: ''
         processName: ''
         interpreterHint: ''
