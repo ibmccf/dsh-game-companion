@@ -56,3 +56,65 @@ test('browser decorations do not fork memory; a genuinely different title invali
   scope.update(frame({ title: title(4, '另一期'), sampledAt: 3000 }))
   assert.equal(scope.valid(token), false)
 })
+
+test('a window watch without a backend label stays BitBlt, exactly as before', () => {
+  const scope = createCaptureProvenance()
+  scope.reset('window')
+  const { state } = scope.update(frame())
+  assert.equal(state.backend, 'bitblt')
+  assert.equal(state.source, 'bitblt')
+  assert.equal(scope.accepts(frame(), scope.token()), true)
+  // An explicit BitBlt label is the same source, not a different one.
+  assert.equal(scope.accepts(frame({ backend: 'bitblt' }), scope.token()), true)
+})
+
+test('a WGC watch needs WGC-labelled samples and rejects BitBlt pixels', () => {
+  const scope = createCaptureProvenance()
+  scope.reset('window', 'wgc')
+  assert.equal(scope.snapshot().backend, 'wgc')
+  const blocked = scope.update(frame()).state
+  assert.equal(blocked.status, 'error')
+  assert.equal(blocked.reason, 'backend_mismatch')
+  assert.equal(blocked.backend, 'wgc', 'the watch stays bound to the backend it asked for')
+  assert.equal(scope.accepts(frame(), scope.token()), false)
+
+  const accepted = scope.update(frame({ backend: 'wgc', sampledAt: 2000 })).state
+  assert.equal(accepted.status, 'ok')
+  assert.equal(accepted.source, 'wgc')
+  assert.equal(scope.accepts(frame({ backend: 'wgc', sampledAt: 2500 }), scope.token()), true)
+  // A delayed BitBlt frame must not ride on a WGC token either.
+  assert.equal(scope.accepts(frame({ backend: 'bitblt', sampledAt: 2600 }), scope.token()), false)
+})
+
+test('a backend flip invalidates delayed work like a target change', () => {
+  const scope = createCaptureProvenance()
+  scope.reset('window', 'wgc')
+  scope.update(frame({ backend: 'wgc' }))
+  const token = scope.token()
+  // A mismatch while the same window stays put still invalidates the token:
+  // work queued against the WGC surface must not consume a BitBlt frame.
+  scope.update(frame({ sampledAt: 1500 }))
+  assert.equal(scope.valid(token), false)
+  assert.equal(scope.accepts(frame({ backend: 'wgc', sampledAt: 2000 }), scope.token()), false)
+  scope.update(frame({ backend: 'wgc', sampledAt: 3000 }))
+  assert.equal(scope.accepts(frame({ backend: 'wgc', sampledAt: 3000 }), scope.token()), true)
+})
+
+test('screen mode has no window backend and keeps accepting unlabelled frames', () => {
+  const scope = createCaptureProvenance()
+  scope.reset('screen', 'wgc')
+  assert.equal(scope.snapshot().backend, 'screen')
+  assert.equal(scope.update(frame({ sourceMode: 'screen', hwnd: 0, pid: 0 })).state.status, 'ok')
+  assert.equal(scope.accepts(frame({ sourceMode: 'screen' }), scope.token()), true)
+})
+
+test('reset coerces an unknown or missing backend to BitBlt, never to WGC', () => {
+  for (const backend of [undefined, '', 'gdi', 'wgc2']) {
+    const scope = createCaptureProvenance()
+    scope.reset('window', backend)
+    assert.equal(scope.snapshot().backend, 'bitblt')
+  }
+  const upper = createCaptureProvenance()
+  upper.reset('window', ' WGC ')
+  assert.equal(upper.snapshot().backend, 'wgc')
+})

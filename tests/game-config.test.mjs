@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import test from 'node:test'
 import { CaptureAgent } from '../lib/agent-client.js'
 import { apply } from '../index.js'
+
+function reply(handler, method, body) {
+  return new Promise((resolve, reject) => {
+    const req = Object.assign(new EventEmitter(), { method, socket: { remoteAddress: '127.0.0.1' } })
+    let status
+    try {
+      handler(req, { writeHead(code) { status = code }, end(value) { resolve({ status, value: JSON.parse(value) }) } })
+      if (body) { req.emit('data', JSON.stringify(body)); req.emit('end') }
+    } catch (error) { reject(error) }
+  })
+}
 
 /**
  * Host-shaped harness for game_config. The real plugin reads the live config
@@ -11,6 +23,7 @@ import { apply } from '../index.js'
 function harness(t, initial) {
   t.mock.method(CaptureAgent.prototype, 'ensure', async function () { return this })
   const tools = new Map()
+  const routes = new Map()
   const unload = []
   const store = { decisionLog: false, ...initial }
   const writes = []
@@ -27,13 +40,17 @@ function harness(t, initial) {
     systemPrompt: { section() {} },
     on() {},
     effect(register) { unload.push(register()) },
-    inject() {},
+    inject(dependencies, register) {
+      if (!dependencies.includes('webServer')) return
+      register({ effect(fn) { fn() }, webServer: { register(route) { routes.set(route.path, route.handler) } } })
+    },
     get(name) { return name === 'configEditor' ? editor : undefined },
     fiber: { entry: { id: 'game-companion' } },
   }, store)
   return {
     store,
     writes,
+    routes,
     config: tools.get('game_config'),
     cleanup() { for (const off of unload) if (typeof off === 'function') off() },
   }
@@ -93,6 +110,32 @@ test('an illegal backend is rejected with a readable error and no write', async 
     }
     assert.equal(host.store.windowCaptureBackend, 'wgc')
     assert.equal(host.writes.length, 0)
+  } finally {
+    host.cleanup()
+  }
+})
+
+test('a WGC-configured watch without the helper fails loudly instead of running BitBlt', async (t) => {
+  // The page cannot pick WGC while the probe says unavailable, but game_config
+  // can still persist it. Switching 盯屏 on must then say why nothing can be
+  // sampled, not quietly sample through the other backend under a WGC label.
+  const host = harness(t, { captureMode: 'window', windowCaptureBackend: 'wgc', processName: 'msedge' })
+  try {
+    const toggle = host.routes.get('/dsh-game-companion/watch-toggle')
+    assert.ok(toggle, 'watch-toggle route missing')
+    const on = await reply(toggle, 'POST', { enabled: true })
+    assert.equal(on.status, 200)
+    assert.equal(on.value.running, true)
+    assert.equal(on.value.mode, 'window')
+    assert.equal(on.value.capture.status, 'error')
+    assert.equal(on.value.capture.reason, 'wgc_unavailable')
+    assert.equal(on.value.capture.backend, 'wgc')
+    assert.match(on.value.error, /指定窗口（WGC）不可用：/u)
+    assert.doesNotMatch(on.value.error, /native_unavailable/u)
+    const off = await reply(toggle, 'POST', { enabled: false })
+    assert.equal(off.value.running, false)
+    assert.equal(off.value.capture.status, 'idle')
+    assert.equal(off.value.capture.backend, '')
   } finally {
     host.cleanup()
   }

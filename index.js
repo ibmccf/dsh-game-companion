@@ -43,6 +43,7 @@ import {
   DEFAULT_WINDOW_CAPTURE_BACKEND,
   isWindowCaptureBackend,
   normalizeWindowCaptureBackend,
+  probeWgcCapability,
 } from './lib/wgc-capture.js'
 import { composeFactMessage, createFactTracker } from './lib/banter-facts.js'
 import { composeBanterMessage } from './lib/banter.js'
@@ -929,7 +930,7 @@ function numberOption(value, min, max, fallback) {
  * Resolve the effective capture target for one call.
  * @param {object} config row config
  * @param {{ mode?: string, windowTitle?: string, processName?: string, region?: string, maxWidth?: number }} overrides
- * @returns {{ mode: 'screen'|'window', windowTitle: string, processName: string, region: string, maxWidth: number }}
+ * @returns {{ mode: 'screen'|'window', backend: 'bitblt'|'wgc'|'', windowTitle: string, processName: string, region: string, maxWidth: number }}
  */
 function resolveTarget(config, overrides = {}) {
   const requestedMode = overrides.mode === 'screen' || overrides.mode === 'window'
@@ -938,6 +939,11 @@ function resolveTarget(config, overrides = {}) {
   const mode = requestedMode === 'window' ? 'window' : 'screen'
   return {
     mode,
+    // Which window backend takes the frames. Independent of the range: screen
+    // mode is backend-free and must not inherit a stale window choice.
+    backend: mode === 'window'
+      ? normalizeWindowCaptureBackend(readOption(config, 'windowCaptureBackend', DEFAULT_WINDOW_CAPTURE_BACKEND))
+      : '',
     // Full-screen capture must not inherit a stale window/process filter.
     windowTitle: mode === 'window' ? String(overrides.windowTitle ?? readOption(config, 'windowTitle', '')) : '',
     processName: mode === 'window' ? String(overrides.processName ?? readOption(config, 'processName', '')) : '',
@@ -6375,6 +6381,7 @@ export function apply(ctx, rawConfig) {
     })
     watcher.settings = {
       mode: target.mode,
+      backend: target.backend,
       windowTitle: target.windowTitle,
       processName: target.processName,
       region: target.region,
@@ -6484,7 +6491,7 @@ export function apply(ctx, rawConfig) {
       petTimer = null
     }
     watcher.generation += 1
-    captureScope.reset(watcher.settings.mode)
+    captureScope.reset(watcher.settings.mode, watcher.settings.backend)
     captureLogKey = ''
     agentState.title = ''
     agentState.hwnd = 0
@@ -6518,8 +6525,18 @@ export function apply(ctx, rawConfig) {
     resetCaptureRectAnchor()
     puzzleLoaded = false
     const generation = watcher.generation
+    // WGC is gated on the helper probe, not on hope. A backend set from the tool
+    // while the component is missing fails loudly instead of silently falling
+    // back to BitBlt, which would let provenance claim a source that did not
+    // produce the pixels.
+    const wgcGate = watcher.settings.backend === 'wgc' ? probeWgcCapability() : null
+    const wgcBlocked = wgcGate !== null && wgcGate.available !== true
+    if (wgcBlocked) {
+      watcher.error = '指定窗口（WGC）不可用：' + wgcGate.reason
+      noteCapture({ captureStatus: 'error', captureReason: 'wgc_unavailable', sourceMode: 'window' })
+    }
     try {
-      await startNativeWatch(watcher.settings)
+      if (!wgcBlocked) await startNativeWatch(watcher.settings)
     } catch (error) {
       watcher.runningAgent = false
       watcher.engine = watcher.settings.mode === 'screen' ? 'powershell' : ''
