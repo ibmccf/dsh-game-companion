@@ -64,6 +64,16 @@ pet-app\dist\Pet.exe --validate-pack "pet-app\assets\placeholder-pack"
 | 无头渲染 | `Pet.exe --pack-render <pack> <prefix>` 合成两帧：本体取到表情色 (250,180,90)，口型 idle=(60,60,60) / speaking=(90,60,60)，眼睛在未到眨眼时刻保持 open |
 | 既有行为 | 桌宠自测 111/111 仍通过（素材包关闭时走内置图） |
 
+## 4.1 真机协议验证（2026-12-07）
+
+用真实 Pet.exe + HTTP（带配对令牌）验了 B1 的接受与拒绝：
+
+| 请求 | 结果 |
+|---|---|
+| `expression:"surprised"", motion:"nod"` | **200 接受**，正常播放 |
+| `expression:"nope"` | **400 `invalid-expression`**，`detail: expression: unknown expression (got String)` |
+| 不带 `expression`/`motion` 的旧客户端消息 | **200 接受**（字段可选，向后兼容） |
+
 ## 5. 未验证
 
 1. **真实屏幕上的 30fps 没量**：无头渲染验证的是合成正确性，帧率与闪烁要在桌面上看。

@@ -27,7 +27,7 @@
 
 | 目标条款 | 实现 | 证据 |
 |---|---|---|
-| B1 表情协议 | 协议 `expression`(10)/`motion`(6)；六档标签映射表情名 | `tests/pet-emotion.test.mjs`、`tests/pet-startup-wiring.test.mjs`；提交 `8d68f4d` |
+| B1 表情协议 | 协议 `expression`(10)/`motion`(6)；六档标签映射表情名；真机 HTTP 验证 200/400/兼容 | `tests/pet-emotion.test.mjs`、`tests/pet-startup-wiring.test.mjs`；提交 `8d68f4d` |
 | V4-1 素材包 | `PetPack.cs` 校验（路径/尺寸/锚点/neutral）+ `--validate-pack` | 合法包 ok:true；坏包 exit 1 |
 | V4-2 状态机 | `PetPackRuntime` 分层合成、眨眼、口型、呼吸；70ms 动画定时器 | `--pack-render` 两帧取色正确；提交 `067b784` |
 | V4-3 协议对接 | expression → 外观；缺省时由 emotion 推导 | 同上 + Core `ExpressionFor` |
