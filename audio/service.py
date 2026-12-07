@@ -168,7 +168,8 @@ def list_devices():
             pass
         return {"loopback": loopback, "input": inputs, "defaults": defaults}
     finally:
-        audio.terminate()
+        if audio is not None:
+            audio.terminate()
 
 
 def resample_to_16k(samples, rate):
@@ -250,6 +251,30 @@ def classify(db, bass, bpm, flux, silence_sec, flatness=0.5, speech=0.0, high=0.
     return state, tags, sounds
 
 
+class SyntheticStream(object):
+    """A 440 Hz tone at 16 kHz.
+
+    The channel machinery (threads, event ids, /events merge, level features)
+    can then be exercised on a machine with no capture device at all — which is
+    exactly the machine the smoke test runs on.
+    """
+
+    def __init__(self):
+        self.phase = 0.0
+
+    def read(self, frames, exception_on_overflow=False):
+        t = (np.arange(frames, dtype=np.float32) + self.phase) / 16000.0
+        data = (0.2 * np.sin(2 * np.pi * 440.0 * t) * 32767).astype(np.int16)
+        self.phase += frames
+        return data.tobytes()
+
+    def stop_stream(self):
+        pass
+
+    def close(self):
+        pass
+
+
 def capture_loop(stop_event, device_selector, state=None, state_lock=None, channel="game"):
     """Capture one device into `state`.
 
@@ -269,28 +294,35 @@ def capture_loop(stop_event, device_selector, state=None, state_lock=None, chann
     # default, so this only adds work when the player enabled the microphone.
     asr_channel = channel if channel in ("game", "player") else None
     """Capture audio and append feature events until stop_event is set."""
-    import pyaudiowpatch as pyaudio
-
-    audio = pyaudio.PyAudio()
+    audio = None
     stream = None
     try:
-        if device_selector == "loopback":
-            info = audio.get_default_wasapi_loopback()
-        elif device_selector == "default":
-            info = audio.get_default_input_device_info()
+        if str(device_selector) == "synthetic":
+            rate = SAMPLE_RATE
+            channels = 1
+            frames_per_chunk = max(1, int(rate * CHUNK_MS / 1000))
+            stream = SyntheticStream()
+            info = {"index": -1, "name": "synthetic", "defaultSampleRate": rate, "maxInputChannels": 1}
         else:
-            info = audio.get_device_info_by_index(int(device_selector))
-        rate = int(info["defaultSampleRate"])
-        channels = max(1, int(info["maxInputChannels"]))
-        frames_per_chunk = max(1, int(rate * CHUNK_MS / 1000))
-        stream = audio.open(
-            format=pyaudio.paInt16,
-            channels=channels,
-            rate=rate,
-            frames_per_buffer=frames_per_chunk,
-            input=True,
-            input_device_index=int(info["index"]),
-        )
+            import pyaudiowpatch as pyaudio
+            audio = pyaudio.PyAudio()
+            if device_selector == "loopback":
+                info = audio.get_default_wasapi_loopback()
+            elif device_selector == "default":
+                info = audio.get_default_input_device_info()
+            else:
+                info = audio.get_device_info_by_index(int(device_selector))
+            rate = int(info["defaultSampleRate"])
+            channels = max(1, int(info["maxInputChannels"]))
+            frames_per_chunk = max(1, int(rate * CHUNK_MS / 1000))
+            stream = audio.open(
+                format=pyaudio.paInt16,
+                channels=channels,
+                rate=rate,
+                frames_per_buffer=frames_per_chunk,
+                input=True,
+                input_device_index=int(info["index"]),
+            )
         with state_lock:
             state["device"] = {"index": int(info["index"]), "name": str(info["name"]), "rate": rate, "channels": channels}
             state["sample_rate"] = rate
@@ -302,7 +334,7 @@ def capture_loop(stop_event, device_selector, state=None, state_lock=None, chann
         last_flux = 0.0
         silence_started = time.time()
         last_event = 0.0
-        previous_state = None
+        previous_sound_state = None
         previous_tags = None
         # Rolling audio for the sound tagger: 3 x 500 ms blocks = 1.5 s, enough
         # context for a knock or a footstep without a long reaction lag.
@@ -351,14 +383,14 @@ def capture_loop(stop_event, device_selector, state=None, state_lock=None, chann
                 silence_started = time.time()
                 silence_sec = 0.0
 
-            state, tags, sounds = classify(db, bass, bpm, flux, silence_sec, flatness, speech, high)
+            sound_state, tags, sounds = classify(db, bass, bpm, flux, silence_sec, flatness, speech, high)
             with state_lock:
                 state["latest"] = {
                     "t": int(time.time() * 1000),
                     "db": round(db, 1),
                     "bass": round(bass, 3),
                     "bpm": int(bpm),
-                    "state": state,
+                    "state": sound_state,
                     "tags": tags,
                     "sounds": sounds,
                 }
@@ -389,6 +421,7 @@ def capture_loop(stop_event, device_selector, state=None, state_lock=None, chann
                             "id": 0,
                             "t": int(now_sound * 1000),
                             "kind": "sound",
+                            "channel": channel,
                             "db": round(db, 1),
                             "state": "sound",
                             "tags": [item["name"] for item in labels],
@@ -396,16 +429,15 @@ def capture_loop(stop_event, device_selector, state=None, state_lock=None, chann
                             "silenceSec": 0.0,
                         }
                         with state_lock:
-                            sound_event["id"] = state["next_id"]
-                            state["next_id"] += 1
+                            sound_event["id"] = next_event_id()
                             state["events"].append(sound_event)
                             if len(state["events"]) > MAX_EVENTS:
                                 state["events"] = state["events"][-MAX_EVENTS:]
 
             now = time.time()
-            changed = state != previous_state or tags != previous_tags
+            changed = sound_state != previous_sound_state or tags != previous_tags
             if changed or (now - last_event) >= 5.0:
-                previous_state = state
+                previous_sound_state = sound_state
                 previous_tags = tags
                 last_event = now
                 event = {
@@ -415,12 +447,13 @@ def capture_loop(stop_event, device_selector, state=None, state_lock=None, chann
                     "bass": round(bass, 3),
                     "centroid": int(centroid),
                     "bpm": int(bpm),
-                    "state": state,
+                    "state": sound_state,
                     "tags": tags,
                     "sounds": sounds,
                     "flatness": round(flatness, 3),
                     "speech": round(speech, 3),
                     "silenceSec": round(silence_sec, 1),
+                    "channel": channel,
                 }
                 with state_lock:
                     event["id"] = next_event_id()
@@ -437,7 +470,8 @@ def capture_loop(stop_event, device_selector, state=None, state_lock=None, chann
                 stream.close()
         except Exception:  # noqa: BLE001
             pass
-        audio.terminate()
+        if audio is not None:
+            audio.terminate()
         with state_lock:
             state["running"] = False
 

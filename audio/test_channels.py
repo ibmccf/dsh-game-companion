@@ -95,6 +95,33 @@ def main():
         _, after = call(base, "/channels")
         checks.append(("failed channel is not left running", all(not item["running"] for item in after.get("channels", []))))
 
+        # Synthetic channels: the whole channel machinery with no capture device.
+        _, started_syn = call(base, "/channels/start", {"channels": [
+            {"channel": "game", "source": "synthetic"},
+            {"channel": "desktop", "source": "synthetic"},
+        ]})
+        time.sleep(2.2)
+        _, running = call(base, "/channels")
+        state_by_name = {item["channel"]: item for item in running.get("channels", [])}
+        checks.append(("two synthetic channels run at once",
+                       state_by_name.get("game", {}).get("running") is True and
+                       state_by_name.get("desktop", {}).get("running") is True))
+        _, ev = call(base, "/events?since=0")
+        events = ev.get("events", [])
+        checks.append(("synthetic events carry their channel",
+                       len(events) > 0 and all(isinstance(item.get("channel"), str) and item.get("channel") for item in events)))
+        ids = [item["id"] for item in events]
+        checks.append(("event ids are unique and increasing",
+                       ids == sorted(ids) and len(set(ids)) == len(ids)))
+        labels = {item.get("channel") for item in events}
+        checks.append(("both channels produced events", {"game", "desktop"}.issubset(labels)))
+        call(base, "/channels/stop", {"channels": ["desktop"]})
+        _, after_stop = call(base, "/channels")
+        left = {item["channel"]: item["running"] for item in after_stop.get("channels", [])}
+        checks.append(("stopping one channel leaves the other running",
+                       left.get("game") is True and left.get("desktop") is False))
+        call(base, "/channels/stop", {"channels": []})
+
         for name, ok in checks:
             print(("PASS " if ok else "FAIL ") + name)
             if not ok:
