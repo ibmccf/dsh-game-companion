@@ -15,11 +15,15 @@ namespace DshPet
     public sealed class PetWindow : Form
     {
         private const int WM_NCHITTEST = 0x0084;
+        private const int WM_ENTERSIZEMOVE = 0x0231;
         private const int WM_EXITSIZEMOVE = 0x0232;
         private const int WM_DPICHANGED = 0x02E0;
         private const int WM_DISPLAYCHANGE = 0x007E;
         private const int WM_SETTINGCHANGE = 0x001A;
+        private const int HTCLIENT = 1;
         private const int HTCAPTION = 2;
+        /** Ctrl+Alt+P: turn the window into a pure picture until pressed again. */
+        private const int HOTKEY_PASS_THROUGH = 0x4A51;
 
         private readonly PetCore _core;
         private readonly int _positionX;
@@ -38,6 +42,12 @@ namespace DshPet
         private int _anchorY;
         private bool _clickThroughWanted = true;
         private bool _moveMode;
+        /** True between WM_ENTERSIZEMOVE and WM_EXITSIZEMOVE. */
+        private bool _dragging;
+        /** Ctrl+Alt+P made the whole window a picture (no drag, no clicks). */
+        private bool _forcePassThrough;
+        /** Whether the cursor is over an opaque pet pixel right now. */
+        private bool _cursorOverPet;
         private bool _alwaysOnTop = true;
         private bool _excludeFromCapture;
         private bool _initialized;
@@ -73,6 +83,9 @@ namespace DshPet
             _clickThroughWanted = cfg.ClickThrough;
             _alwaysOnTop = cfg.AlwaysOnTop;
             _excludeFromCapture = cfg.ExcludeFromCapture;
+            // Move mode is a persistent choice now: once the tray turns it on the
+            // pet stays draggable until it is turned off again.
+            _moveMode = cfg.PetMoveMode;
 
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -99,6 +112,7 @@ namespace DshPet
             _animTimer.Tick += delegate
             {
                 if (_pack != null && Visible && _initialized) RenderNow(Clock.UtcMs());
+                UpdateCursorInteraction();
                 ReportAnimRate();
             };
             _animTimer.Start();
@@ -130,7 +144,7 @@ namespace DshPet
             {
                 CreateParams cp = base.CreateParams;
                 cp.ExStyle |= Native.WS_EX_LAYERED | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE;
-                if (_clickThroughWanted && !_moveMode) cp.ExStyle |= Native.WS_EX_TRANSPARENT;
+                if (WantTransparent()) cp.ExStyle |= Native.WS_EX_TRANSPARENT;
                 return cp;
             }
         }
@@ -189,6 +203,13 @@ namespace DshPet
         {
             if (_moveMode == on) return;
             _moveMode = on;
+            if (!on)
+            {
+                // Leaving move mode also drops the hotkey override: click-through
+                // goes back to the configured default.
+                _forcePassThrough = false;
+                _cursorOverPet = false;
+            }
             if (_initialized) ApplyClickThroughInternal();
         }
 
@@ -260,14 +281,40 @@ namespace DshPet
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == WM_NCHITTEST && _moveMode)
+            if (m.Msg == WM_NCHITTEST)
             {
-                m.Result = new IntPtr(HTCAPTION);
+                // Only the pet's own opaque pixels are draggable. The bubble and
+                // the empty margins keep passing clicks through to whatever is
+                // underneath, which is why the window stays transparent there
+                // (see UpdateCursorInteraction).
+                if (_moveMode && !_forcePassThrough && !_dragging)
+                {
+                    int sx = unchecked((short)((long)m.LParam & 0xFFFF));
+                    int sy = unchecked((short)(((long)m.LParam >> 16) & 0xFFFF));
+                    m.Result = new IntPtr(IsPetPixelAt(new Point(sx, sy)) ? HTCAPTION : HTCLIENT);
+                    return;
+                }
+                if (_forcePassThrough)
+                {
+                    m.Result = new IntPtr(HTCLIENT);
+                    return;
+                }
+            }
+            if (m.Msg == Native.WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_PASS_THROUGH)
+            {
+                _forcePassThrough = !_forcePassThrough;
+                ApplyClickThroughInternal();
+                Log.Info("window", "pass-through hotkey -> " + (_forcePassThrough ? "on" : "off"));
                 return;
             }
             base.WndProc(ref m);
-            if (m.Msg == WM_EXITSIZEMOVE)
+            if (m.Msg == WM_ENTERSIZEMOVE)
             {
+                _dragging = true;
+            }
+            else if (m.Msg == WM_EXITSIZEMOVE)
+            {
+                _dragging = false;
                 if (_moveMode) OnDragFinished();
             }
             else if (m.Msg == WM_DPICHANGED || m.Msg == WM_DISPLAYCHANGE)
@@ -304,6 +351,7 @@ namespace DshPet
             if (disposing)
             {
                 _disposedInternally = true;
+                try { Native.UnregisterHotKey(Handle, HOTKEY_PASS_THROUGH); } catch { }
                 if (_badgeFont != null)
                 {
                     _badgeFont.Dispose();
@@ -351,10 +399,30 @@ namespace DshPet
             ApplyClickThroughInternal();
             ApplyTopMostInternal();
             ApplyCaptureExclusionInternal();
+            RegisterPassThroughHotkey();
             Log.Info("window", "initialized scale=" + _scale.ToString("0.00", CultureInfo.InvariantCulture) +
                                " anchor=" + _anchorX + "," + _anchorY +
-                               " pet=" + PetWidth + "x" + PetHeight);
+                               " pet=" + PetWidth + "x" + PetHeight +
+                               " move-mode=" + (_moveMode ? "1" : "0"));
             RenderNow(Clock.UtcMs());
+        }
+
+        /// <summary>
+        /// Ctrl+Alt+P toggles a temporary pass-through, so a pet parked over the
+        /// game can be made a pure picture without opening the tray.
+        /// </summary>
+        private void RegisterPassThroughHotkey()
+        {
+            try
+            {
+                int modifiers = Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT;
+                if (!Native.RegisterHotKey(Handle, HOTKEY_PASS_THROUGH, modifiers, 0x50))
+                    Log.Warn("window", "Ctrl+Alt+P is already taken; the pass-through hotkey is off");
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("window", "hotkey registration failed: " + ex.GetType().Name);
+            }
         }
 
         /// <summary>Try the configured pack once; a bad pack keeps the built-in picture.</summary>
@@ -458,7 +526,7 @@ namespace DshPet
         {
             if (!IsHandleCreated) return;
             int ex = Native.GetExStyle(Handle);
-            bool want = _clickThroughWanted && !_moveMode;
+            bool want = WantTransparent();
             bool current = (ex & Native.WS_EX_TRANSPARENT) != 0;
             if (want == current) return;
             if (want) ex |= Native.WS_EX_TRANSPARENT;
@@ -467,6 +535,58 @@ namespace DshPet
             Native.SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0,
                 Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_FRAMECHANGED);
             Log.Info("window", "click-through=" + (want ? "1" : "0"));
+        }
+
+        /// <summary>
+        /// Whether the window should ignore the mouse right now.
+        ///
+        /// In move mode only the pet's opaque pixels should catch the mouse: the
+        /// bubble must stay click-through so it never blocks the game behind it.
+        /// Windows decides hit testing from this style, so the cursor is polled
+        /// (33 ms) and the style flips when it enters or leaves the pet.
+        /// </summary>
+        private bool WantTransparent()
+        {
+            if (_forcePassThrough) return true;
+            if (_moveMode) return !_cursorOverPet && !_dragging;
+            return _clickThroughWanted;
+        }
+
+        /// <summary>Poll the cursor and flip the style when it crosses the pet.</summary>
+        private void UpdateCursorInteraction()
+        {
+            if (!_initialized || !IsHandleCreated) return;
+            if (!_moveMode || _dragging || !Visible)
+            {
+                if (_cursorOverPet)
+                {
+                    _cursorOverPet = false;
+                    ApplyClickThroughInternal();
+                }
+                return;
+            }
+            Native.POINT point;
+            bool over = Native.GetCursorPos(out point) && IsPetPixelAt(new Point(point.X, point.Y));
+            if (over == _cursorOverPet) return;            _cursorOverPet = over;
+            ApplyClickThroughInternal();
+        }
+
+        /// <summary>True when the screen point lands on an opaque pixel of the pet.</summary>
+        private bool IsPetPixelAt(Point screen)
+        {
+            if (_surface == null || !IsHandleCreated) return false;
+            Point client = PointToClient(screen);
+            if (client.X < _lastPetX || client.Y < _lastPetY) return false;
+            if (client.X >= _lastPetX + _scaledWidth || client.Y >= _lastPetY + _scaledHeight) return false;
+            try
+            {
+                Color pixel = _surface.Bitmap.GetPixel(client.X, client.Y);
+                return pixel.A > 24;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private void ApplyTopMostInternal()
@@ -492,11 +612,8 @@ namespace DshPet
             _anchorX = bounds.Left + _lastPetX;
             _anchorY = bounds.Top + _lastPetY;
             ClampAnchorToScreen();
-            _moveMode = false;
-            _core.SetMoveMode(false);
-            ApplyClickThroughInternal();
             RenderNow(Clock.UtcMs());
-            Log.Info("window", "moved anchor=" + _anchorX + "," + _anchorY + " click-through restored");
+            Log.Info("window", "moved anchor=" + _anchorX + "," + _anchorY + " (move mode stays on)");
             if (PositionChanged != null)
             {
                 try { PositionChanged(_anchorX, _anchorY); } catch { }
@@ -510,6 +627,7 @@ namespace DshPet
         private void OnDisplayChanged()
         {
             if (!_initialized) return;
+            if (_dragging) return;
             double scale = Native.GetScale(Handle);
             if (Math.Abs(scale - _scale) > 0.02)
             {
@@ -533,6 +651,9 @@ namespace DshPet
         private void RenderNow(long now)
         {
             if (!_initialized || !IsHandleCreated) return;
+            // While the user drags, the system owns the window rect: re-presenting
+            // here would fight the drag and snap the pet back (the "sudden jump").
+            if (_dragging) return;
             if (_scaledPet == null && _pack == null) RebuildScaledPet();
             if (_scaledPet == null && _pack == null) return;
 
@@ -548,23 +669,27 @@ namespace DshPet
 
             int petW = _scaledWidth;
             int petH = _scaledHeight;
-            int bubbleBlock = bubble == null ? 0 : bubble.Height + bubble.TailHeight + (int)Math.Round(4 * _scale);
+            int gap = Math.Max(2, (int)Math.Round(4 * _scale));
+            int bubbleBlock = bubble == null ? 0 : bubble.Height + bubble.TailHeight + gap;
             int contentW = Math.Max(petW, bubble == null ? 0 : bubble.Width);
             int winW = Math.Max(8, contentW + margin * 2);
             int winH = Math.Max(8, petH + margin * 2 + bubbleBlock);
             int petX = (winW - petW) / 2;
-            int petY = winH - petH - margin;
             int bubbleX = bubble == null ? 0 : (winW - bubble.Width) / 2;
-            int bubbleY = margin;
+
+            Rectangle work = Screen.FromPoint(new Point(_anchorX + petW / 2, _anchorY + petH / 2)).WorkingArea;
+            // The bubble sits above the pet unless that would clip it at the top
+            // of the screen; then it hangs below with the tail pointing up.
+            // Left/right overflow is allowed on purpose: the bubble must never
+            // push the pet around when its text grows.
+            bool flip = bubble != null
+                && _anchorY - bubbleBlock - margin < work.Top
+                && _anchorY + petH + bubbleBlock + margin <= work.Bottom;
+            int petY = flip ? margin : winH - petH - margin;
+            int bubbleY = flip ? margin + petH + gap : margin;
 
             int winX = _anchorX - (winW - petW) / 2;
-            int winY = _anchorY - (winH - petH - margin);
-            Point petCenter = new Point(_anchorX + petW / 2, _anchorY + petH / 2);
-            Rectangle work = Screen.FromPoint(petCenter).WorkingArea;
-            if (winX + winW > work.Right) winX = work.Right - winW;
-            if (winX < work.Left) winX = work.Left;
-            if (winY + winH > work.Bottom) winY = work.Bottom - winH;
-            if (winY < work.Top) winY = work.Top;
+            int winY = _anchorY - petY;
 
             Rectangle newBounds = new Rectangle(winX, winY, winW, winH);
             if (Bounds != newBounds)
@@ -579,7 +704,7 @@ namespace DshPet
             {
                 DrawPet(g, petX, petY, now, visual);
                 if (bubble != null)
-                    BubbleRenderer.Draw(g, bubble, bubbleX, bubbleY, visual.Speaking, now, visual.Muted, visual.Emotion);
+                    BubbleRenderer.Draw(g, bubble, bubbleX, bubbleY, visual.Speaking, now, visual.Muted, visual.Emotion, flip);
                 DrawEmotionBadge(g, petX, petY, visual.Emotion);
                 if (visual.Muted) DrawMuteBadge(g, petX, petY);
             }

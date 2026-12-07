@@ -216,6 +216,23 @@ namespace DshPet
         {
             return GetWindowLong(hwnd, GWL_EXSTYLE);
         }
+
+        /// <summary>Cursor position in screen pixels; false when the call failed.</summary>
+        [DllImport("user32.dll")]
+        public static extern bool GetCursorPos(out POINT point);
+
+        /** Global hotkeys: one temporary pass-through switch (Ctrl+Alt+P). */
+        public const int WM_HOTKEY = 0x0312;
+        public const int MOD_ALT = 0x0001;
+        public const int MOD_CONTROL = 0x0002;
+        public const int MOD_SHIFT = 0x0004;
+        public const int MOD_NOREPEAT = 0x4000;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool RegisterHotKey(IntPtr hwnd, int id, int modifiers, int key);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnregisterHotKey(IntPtr hwnd, int id);
     }
 
     /// <summary>

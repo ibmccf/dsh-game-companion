@@ -43,6 +43,8 @@ namespace DshPet
             _speech.Configure(cfg.Speech);
             _core = new PetCore(cfg, _events, _speech);
             _core.ServerRunning = false;
+            // The tray checkmark and the window must agree on the persisted choice.
+            _core.SetMoveMode(cfg.PetMoveMode);
 
             _window = new PetWindow(_core, cfg);
             _window.PositionChanged += OnWindowPositionChanged;
@@ -274,8 +276,13 @@ namespace DshPet
                 case "toggle-visible":
                 case "toggle-mute":
                 case "skip":
-                case "move-mode":
                     ApplyControl(command, null);
+                    break;
+                case "move-mode":
+                    // Persistent: the pet stays draggable until this is turned off.
+                    ApplyControl(command, null);
+                    _cfg.PetMoveMode = _core.GetUiState().MoveMode;
+                    SaveConfig("move-mode");
                     break;
                 case "settings":
                     OpenSettings();
@@ -426,7 +433,8 @@ namespace DshPet
 
         private void OnMoveModeFinished()
         {
-            _core.SetMoveMode(false);
+            // A drag ended; move mode itself stays on, only the position changed.
+            _cfg.PetMoveMode = true;
             SaveConfig("move-mode");
         }
 

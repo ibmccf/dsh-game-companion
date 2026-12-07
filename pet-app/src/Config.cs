@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -112,6 +112,8 @@ namespace DshPet
         public string ImagePath = "";
         /// <summary>V4 art pack directory; empty keeps the built-in picture.</summary>
         public string PetPackPath = "";
+        /// <summary>Persistent move mode: the pet is draggable until the tray turns it off.</summary>
+        public bool PetMoveMode = false;
         public int BubbleWidth = 320;
         public int SegmentChars = 36;
         public int DisplayBudgetChars = 120;
@@ -143,6 +145,7 @@ namespace DshPet
             c.PetSize = PetSize;
             c.ImagePath = ImagePath;
         c.PetPackPath = PetPackPath;
+            c.PetMoveMode = PetMoveMode;
             c.BubbleWidth = BubbleWidth;
             c.SegmentChars = SegmentChars;
             c.DisplayBudgetChars = DisplayBudgetChars;
@@ -234,6 +237,7 @@ namespace DshPet
             d["petSize"] = PetSize;
             d["imagePath"] = ImagePath;
         d["petPackPath"] = PetPackPath;
+            d["petMoveMode"] = PetMoveMode;
             d["bubbleWidth"] = BubbleWidth;
             d["segmentChars"] = SegmentChars;
             d["displayBudgetChars"] = DisplayBudgetChars;
@@ -285,6 +289,7 @@ namespace DshPet
             c.PetSize = Json.GetInt(d, "petSize", 190);
             c.ImagePath = Json.GetString(d, "imagePath", "");
         c.PetPackPath = Json.GetString(d, "petPackPath", "");
+            c.PetMoveMode = Json.GetBool(d, "petMoveMode", false);
             c.BubbleWidth = Json.GetInt(d, "bubbleWidth", 320);
             c.SegmentChars = Json.GetInt(d, "segmentChars", 36);
             c.DisplayBudgetChars = Json.GetInt(d, "displayBudgetChars", 120);
@@ -388,6 +393,7 @@ namespace DshPet
             PetSize = other.PetSize;
             ImagePath = other.ImagePath;
         PetPackPath = other.PetPackPath;
+            PetMoveMode = other.PetMoveMode;
             BubbleWidth = other.BubbleWidth;
             SegmentChars = other.SegmentChars;
             DisplayBudgetChars = other.DisplayBudgetChars;

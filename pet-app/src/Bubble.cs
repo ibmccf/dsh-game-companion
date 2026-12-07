@@ -78,6 +78,16 @@ namespace DshPet
         public static void Draw(Graphics g, BubbleLayout layout, int x, int y, bool speaking, long nowMs,
             bool muted, string emotion)
         {
+            Draw(g, layout, x, y, speaking, nowMs, muted, emotion, false);
+        }
+
+        /// <summary>
+        /// Draw the bubble; `tailUp` puts the tail on top, for a bubble that sits
+        /// below the pet because there was no room above.
+        /// </summary>
+        public static void Draw(Graphics g, BubbleLayout layout, int x, int y, bool speaking, long nowMs,
+            bool muted, string emotion, bool tailUp)
+        {
             float scale = layout.Scale1000 / 1000.0f;
             Rectangle bubbleRect = new Rectangle(x, y, layout.Width, layout.Height);
             int radius = Math.Max(6, (int)Math.Round(13 * scale));
@@ -90,7 +100,10 @@ namespace DshPet
                 g.FillPath(shadowBrush, shadow);
             }
 
-            using (GraphicsPath tail = TailPath(centerX, bubbleRect.Bottom - 1, tailHalf, layout.TailHeight))
+            int tailBaseY = tailUp ? bubbleRect.Top + 1 : bubbleRect.Bottom - 1;
+            using (GraphicsPath tail = tailUp
+                ? TailPathUp(centerX, tailBaseY, tailHalf, layout.TailHeight)
+                : TailPath(centerX, tailBaseY, tailHalf, layout.TailHeight))
             using (SolidBrush tailBrush = new SolidBrush(FillColor))
             using (Pen tailPen = new Pen(BorderColor, Math.Max(1f, 1.7f * scale)))
             {
@@ -157,6 +170,17 @@ namespace DshPet
             path.AddLine(centerX - halfWidth, bottom - 2, centerX + halfWidth, bottom - 2);
             path.AddLine(centerX + halfWidth, bottom - 2, centerX, bottom + height);
             path.AddLine(centerX, bottom + height, centerX - halfWidth, bottom - 2);
+            path.CloseFigure();
+            return path;
+        }
+
+        /// <summary>The tail when the bubble hangs below the pet.</summary>
+        public static GraphicsPath TailPathUp(int centerX, int top, int halfWidth, int height)
+        {
+            GraphicsPath path = new GraphicsPath();
+            path.AddLine(centerX - halfWidth, top + 2, centerX + halfWidth, top + 2);
+            path.AddLine(centerX + halfWidth, top + 2, centerX, top - height);
+            path.AddLine(centerX, top - height, centerX - halfWidth, top + 2);
             path.CloseFigure();
             return path;
         }

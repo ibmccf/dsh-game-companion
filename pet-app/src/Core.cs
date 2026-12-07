@@ -443,6 +443,10 @@ namespace DshPet
                         break;
                     case "move-mode":
                         _moveMode = input.HasOn ? input.On : !_moveMode;
+                        // Move mode is persisted, so a drag stays available after
+                        // a restart instead of silently reverting to click-through.
+                        _cfg.PetMoveMode = _moveMode;
+                        _configDirty = true;
                         break;
                     case "click-through":
                         _cfg.ClickThrough = input.HasOn ? input.On : !_cfg.ClickThrough;
