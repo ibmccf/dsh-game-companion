@@ -54,3 +54,8 @@ desktop.ini
 .env
 .env.*
 *.local.json
+
+# Build output and selftest scratch (recreated by build.ps1 / selftest.ps1)
+pet-app/dist/
+pet-app/.selftest-data/
+.selftest-data/
