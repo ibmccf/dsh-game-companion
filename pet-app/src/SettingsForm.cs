@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -37,6 +37,7 @@ namespace DshPet
         private Control _previewHintControl, _previewButton;
         private Label _cloudModeLabel, _endpointLabel, _keyLabel, _regionLabel, _cloudVoiceLabel, _timeoutLabel, _stubLabel, _fallbackLabel;
         private CheckBox _fallbackBox;
+        private TextBox _testTextBox;
         private TextBox _cloudVoiceBox;
         private NumericUpDown _cloudTimeoutBox;
         private NumericUpDown _cloudStubBox;
@@ -53,6 +54,12 @@ namespace DshPet
         }
 
         public AppConfig Result { get; private set; }
+
+        
+
+        /** Set by the host: speak a line now, using the values currently in the dialog. */
+
+        public Func<SpeechConfig, string, bool> OnTestSpeech;
 
         private void BuildUi()
         {
@@ -281,6 +288,15 @@ namespace DshPet
             _fallbackBox.Text = "云失败时改用本地音色";
             _fallbackBox.AutoSize = true;
             _fallbackLabel = AddRow(panel, "兜底", _fallbackBox);
+            _testTextBox = new TextBox();
+            _testTextBox.Width = 380;
+            _testTextBox.Text = "你好呀，我是这里的桌宠，语音测试成功。";
+            AddRow(panel, "测试台词", _testTextBox);
+            Button testSpeak = new Button();
+            testSpeak.Text = "语音测试";
+            testSpeak.Width = 120;
+            testSpeak.Click += OnTestSpeechClick;
+            AddRow(panel, "测试", testSpeak);
             _engineBox.SelectedIndexChanged += delegate { UpdateSpeechVisibility(); };
             _cloudModeBox.SelectedIndexChanged += delegate { UpdateSpeechVisibility(); };
 
@@ -455,6 +471,61 @@ namespace DshPet
         {
             if (label != null) label.Visible = visible;
             if (control != null) control.Visible = visible;
+        }
+
+        /// <summary>Speech settings as they stand in the dialog, without saving.</summary>
+        private SpeechConfig BuildSpeechDraft()
+        {
+            SpeechConfig draft = _config.Speech.Clone();
+            EngineItem engine = _engineBox.SelectedItem as EngineItem;
+            if (engine != null) draft.Engine = engine.Value;
+            draft.Voice = _voiceBox.Text == null ? "" : _voiceBox.Text.Trim();
+            draft.Rate = (int)_rateBox.Value;
+            draft.Volume = (int)_volumeBox.Value;
+            EngineItem mode = _cloudModeBox.SelectedItem as EngineItem;
+            if (mode != null) draft.CloudMode = mode.Value;
+            draft.CloudEndpoint = _endpointBox.Text == null ? "" : _endpointBox.Text.Trim();
+            draft.CloudKey = _keyBox.Text == null ? "" : _keyBox.Text.Trim();
+            draft.CloudRegion = _regionBox.Text == null ? "" : _regionBox.Text.Trim();
+            draft.CloudVoice = _cloudVoiceBox.Text == null ? "" : _cloudVoiceBox.Text.Trim();
+            draft.CloudTimeoutMs = (int)_cloudTimeoutBox.Value;
+            draft.CloudStubDelayMs = (int)_cloudStubBox.Value;
+            draft.CloudFallbackLocal = _fallbackBox.Checked;
+            return draft;
+        }
+
+        /// <summary>
+        /// Speak the test line through the pet: the bubble shows and the engine
+        /// currently selected in the dialog does the talking, without saving first.
+        /// </summary>
+        private void OnTestSpeechClick(object sender, EventArgs e)
+        {
+            string text = _testTextBox.Text == null ? "" : _testTextBox.Text.Trim();
+            if (text == "")
+            {
+                MessageBox.Show(this, "先写一句测试台词。", "语音测试", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            Func<SpeechConfig, string, bool> handler = OnTestSpeech;
+            if (handler == null)
+            {
+                MessageBox.Show(this, "当前没有可用的桌宠会话。", "语音测试", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            bool ok;
+            try
+            {
+                ok = handler(BuildSpeechDraft(), text);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "语音测试失败：" + ex.GetType().Name, "语音测试", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (!ok)
+            {
+                MessageBox.Show(this, "这一句没有送出去，看看日志里的 speech: 行。", "语音测试", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         private void SelectEngine(string engine)

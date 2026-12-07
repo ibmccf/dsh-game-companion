@@ -24,6 +24,7 @@ namespace DshPet
         private HttpServer _http;
         private bool _shuttingDown;
         private bool _settingsOpen;
+        private long _testSpeechSeq;
         private long _lastTraySync;
 
         private EventWaitHandle _signalShow;
@@ -321,6 +322,7 @@ namespace DshPet
                 using (SettingsForm form = new SettingsForm(_cfg.Clone(), _paths))
                 {
                     form.TopMost = true;
+                    form.OnTestSpeech = TestSpeechFromDialog;
                     DialogResult result = form.ShowDialog();
                     if (result == DialogResult.OK && form.Result != null)
                     {
@@ -335,6 +337,56 @@ namespace DshPet
             finally
             {
                 _settingsOpen = false;
+                // A test may have swapped the live engine; put the saved one back
+                // unless ApplySettings already did (it configures speech itself).
+                try { _speech.Configure(_cfg.Speech); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// Speak the dialog's test line through the real playback path: the bubble
+        /// shows, the engine currently selected in the dialog speaks, and nothing
+        /// is written to config.json until 保存 is pressed.
+        /// </summary>
+        private bool TestSpeechFromDialog(SpeechConfig draft, string text)
+        {
+            if (draft == null || string.IsNullOrEmpty(text)) return false;
+            try { _speech.Configure(draft); }
+            catch (Exception ex)
+            {
+                Log.Warn("speech", "test configure failed: " + ex.GetType().Name);
+            }
+            try
+            {
+                System.Collections.Generic.Dictionary<string, object> body =
+                    new System.Collections.Generic.Dictionary<string, object>(StringComparer.Ordinal);
+                body["messageId"] = "test-" + Clock.UtcMs().ToString(System.Globalization.CultureInfo.InvariantCulture) + "-" + (_testSpeechSeq.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                body["streamId"] = "pet-editor";
+                body["generation"] = 1;
+                body["seq"] = _testSpeechSeq;
+                body["text"] = text;
+                body["kind"] = "test";
+                body["speak"] = true;
+                body["emotion"] = "happy";
+                body["expiresAt"] = Clock.UtcMs() + 20000;
+                Validation validation = Protocol.ValidateMessageBody(Json.Serialize(body), _cfg, Clock.UtcMs());
+                if (!validation.Ok || validation.Message == null)
+                {
+                    Log.Warn("host", "test speech rejected: " + validation.Error);
+                    return false;
+                }
+                AcceptOutcome outcome = _core.Accept(validation.Message);
+                if (!outcome.Accepted)
+                {
+                    Log.Warn("host", "test speech not accepted: " + outcome.Error);
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("host", "test speech failed: " + ex.GetType().Name);
+                return false;
             }
         }
 
