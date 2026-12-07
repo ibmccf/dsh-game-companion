@@ -37,5 +37,7 @@
 ## 统一口径
 
 - **回滚**：`semanticEnabled=false` / `audioChannels=''` / `petPackPath=''`，默认值即旧行为，`tests/plan-rollbacks.test.mjs` 守着这三个默认值。
-- **离线测试**：Node 776/776；音频冒烟 8/8；嵌入冒烟 4/4；桌宠自测 111/111。
+- **离线测试**：Node **794/794**；音频侧车冒烟 **16/16**（含合成源双通道与旧单流）；嵌入侧车无模型冒烟 **4/4**；语义端到端冒烟 **8/8**（真模型）；桌宠自测 **111/111**。
+- **真机验证**：A3 取消世代（真实 Pet.exe：`droppedMessages:1`、stale-seq/stale-generation、G+2 后接受）；B1 协议（真实进程：合法 200 / 非法 400 / 旧客户端兼容）。
+- **未验证**：真实声卡人声、真实会话影子日志、桌宠窗口内的素材包绘制（无桌面会话可靠复现）。
 - **未实测**：见 `docs/SEMANTIC.md` §6、`docs/AUDIO-CHANNELS.md` §4、`docs/pet-pack.md` §5、`docs/PLAN-2026-12-07-DELIVERY.md` §3–§5。
