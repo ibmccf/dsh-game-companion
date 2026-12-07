@@ -3785,11 +3785,16 @@ export function apply(ctx, rawConfig) {
     if (petBackendKind() !== 'standalone' || !standaloneStream.active) return false
     const backend = standaloneBackend()
     if (typeof backend.updateStream !== 'function') return false
-    standaloneStream.generation = (Number(standaloneStream.generation) || 0) + 1
+    // The app rejects any generation at or below cancelledUpTo, so the cancel
+    // itself takes the next generation and the *following* message needs one
+    // more (measured on a live app: sending generation 2 after cancelling 2
+    // answered 409 stale-generation).
+    const cancelledGeneration = (Number(standaloneStream.generation) || 0) + 1
+    standaloneStream.generation = cancelledGeneration + 1
     standaloneStream.seq = (Number(standaloneStream.seq) || 0) + 1
-    void appendDecision({ t: Date.now(), kind: 'playback-interrupt', action: 'cancel', reason, generation: standaloneStream.generation })
+    void appendDecision({ t: Date.now(), kind: 'playback-interrupt', action: 'cancel', reason, generation: cancelledGeneration })
     detach(backend.updateStream({
-      generation: standaloneStream.generation,
+      generation: cancelledGeneration,
       seq: standaloneStream.seq,
       leaseMs: 0,
       cancelled: true,

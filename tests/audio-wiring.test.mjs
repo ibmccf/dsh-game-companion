@@ -35,3 +35,11 @@ test('two configured channels switch the Host to the channel API', () => {
   assert.match(host, /\/channels\/start/)
   assert.match(host, /kind: 'audio-channels'/)
 })
+
+test('a cancel skips a generation so the next message is accepted', () => {
+  // Measured on a live app: cancel at 2 makes generation 2 unusable (409
+  // stale-generation), because the rule is "greater than cancelledUpTo".
+  assert.match(host, /const cancelledGeneration = \(Number\(standaloneStream\.generation\) \|\| 0\) \+ 1/)
+  assert.match(host, /standaloneStream\.generation = cancelledGeneration \+ 1/)
+  assert.match(host, /generation: cancelledGeneration,/)
+})
