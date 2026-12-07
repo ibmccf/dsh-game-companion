@@ -291,4 +291,4 @@ show / hide / toggle-visible、mute / unmute / toggle-mute、skip、move-mode、
 pet-app\dist\Pet.exe --validate-pack "pet-app\assets\placeholder-pack"
 ```
 
-规范与字段见 `docs/pet-pack.md`。渲染（合成、眨眼、口型）仍在开发中，当前版本仍显示内置图。
+规范与字段见 `docs/pet-pack.md`。渲染（分层合成、眨眼、呼吸、口型）已落地：在配置里填 `petPackPath` 后重启即用；不填、或包校验失败时仍显示内置图。

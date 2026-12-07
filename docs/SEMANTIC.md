@@ -108,7 +108,12 @@ powershell -ExecutionPolicy Bypass -File tools/get-embed-model.ps1
 ```powershell
 python embed/service.py --port 8769
 node tools/semantic-calibrate.mjs --csv <dialogue.csv> --column text
+
+# 影子日志的阈值分布（省略 --log 就读 logs/decisions-*.jsonl 的最新一份）
+node tools/semantic-threshold-report.mjs
 ```
+
+> C4 还差什么（2026-12-08）：工具与标定都齐了，缺的是一局真实会话的 `kind:'semantic'` 候选。直方图出来后按「最低且近失带小」定档，再决定要不要关影子——在那之前 `semanticShadow=true` 保持默认。
 
 **性能实测**（同一台机器，INT8 权重，CPU）：
 

@@ -13,13 +13,28 @@
  * tool says so instead of inventing numbers.
  *
  * Usage:
+ *   node tools/semantic-threshold-report.mjs                       # newest logs/decisions-*.jsonl
  *   node tools/semantic-threshold-report.mjs --log logs/decisions-2026-12-07.jsonl
  *   node tools/semantic-threshold-report.mjs --log <file> --thresholds 0.86,0.90,0.92,0.95
  *
  * @module dsh-game-companion/tools/semantic-threshold-report
  */
 
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const DECISION_LOG_RE = /^decisions-\d{4}-\d{2}-\d{2}\.jsonl$/
+
+/** The newest decisions log in `dir`, or '' when there is none yet. */
+export function latestDecisionLog(dir) {
+  try {
+    const files = readdirSync(dir).filter((name) => DECISION_LOG_RE.test(name)).sort()
+    return files.length === 0 ? '' : join(dir, files[files.length - 1])
+  } catch {
+    return ''
+  }
+}
 
 function arg(name, fallback, argv = process.argv) {
   const index = argv.indexOf('--' + name)
