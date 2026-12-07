@@ -31,7 +31,10 @@ $ProgressPreference = 'SilentlyContinue'
 
 $root = Split-Path -Parent $PSScriptRoot
 $target = Join-Path $root 'embed\models\bge-small-zh-v1.5-int8'
-$base = if ($Mirror) { 'https://hf-mirror.com/BAAI/bge-small-zh-v1.5/resolve/main' } else { 'https://huggingface.co/BAAI/bge-small-zh-v1.5/resolve/main' }
+# BAAI's own repo ships PyTorch weights; the ONNX conversion lives in Xenova's
+# repo, which is what the sidecar needs. Official first, mirror when asked.
+$repo = if ($Mirror) { 'https://hf-mirror.com/Xenova/bge-small-zh-v1.5/resolve/main' } else { 'https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/main' }
+$base = $repo
 
 $files = @(
   @{ name = 'model.onnx'; url = "$base/onnx/model_quantized.onnx"; min = 5MB },
