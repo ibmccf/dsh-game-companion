@@ -153,7 +153,12 @@ class AsrRuntime:
             self.last_artifact = ""
             self.queue = ChannelQueue(maxsize=32)
             segmenter, note = create_segmenter(config)
+            # One segmenter per channel: a single VAD cannot keep two devices
+            # apart, so mixing them would invent dialogue nobody spoke. The
+            # game channel keeps the instance created here (the common case);
+            # others are built on first use so an unused channel costs nothing.
             self.segmenter = segmenter
+            self.segmenters = {DEFAULT_CHANNEL: segmenter}
             self.vad_engine = getattr(segmenter, "name", "energy")
             self.vad_note = note
             self.worker = threading.Thread(target=self._worker_loop, daemon=True)
@@ -166,6 +171,7 @@ class AsrRuntime:
             worker = self.worker
             self.worker = None
             self.segmenter = None
+            self.segmenters = {}
             self.tagger = None
             self.queue = None
             self.backend = None
@@ -183,8 +189,8 @@ class AsrRuntime:
         `channel` travels with the utterance so a finished line can still say
         where it came from after the worker picked it up.
         """
-        segmenter = self.segmenter
         queue_ref = self.queue
+        segmenter = self._segmenter_for(channel_name(channel))
         if segmenter is None or queue_ref is None or not self.running:
             return
         for utterance in segmenter.feed(pcm):
@@ -195,6 +201,21 @@ class AsrRuntime:
                 queue_ref.put_nowait(item)
             except queue.Full:
                 pass
+
+    def _segmenter_for(self, channel):
+        """Return the segmenter for one channel, creating it on first use."""
+        name = channel_name(channel)
+        current = getattr(self, "segmenters", None)
+        if current is None:
+            current = {}
+            self.segmenters = current
+        segmenter = current.get(name)
+        if segmenter is not None:
+            return segmenter
+        built, note = create_segmenter(self.config)
+        current[name] = built
+        self.vad_note = note or self.vad_note
+        return built
 
     # ---- worker ----------------------------------------------------------
     def _build_tagger(self):

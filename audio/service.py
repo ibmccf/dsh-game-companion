@@ -263,7 +263,11 @@ def capture_loop(stop_event, device_selector, state=None, state_lock=None, chann
     # Only the game channel feeds the shared ASR: one segmenter cannot keep two
     # devices apart, and a mixed stream would invent dialogue nobody spoke.
     # Desktop and player still produce level and tag events.
-    asr_channel = "game" if channel == "game" else None
+    # Game and player lines are worth transcribing; a desktop notification is
+    # not (it is usually a music player or a system chime, and every extra line
+    # costs a full CPU transcription pass). The player channel is off by
+    # default, so this only adds work when the player enabled the microphone.
+    asr_channel = channel if channel in ("game", "player") else None
     """Capture audio and append feature events until stop_event is set."""
     import pyaudiowpatch as pyaudio
 
