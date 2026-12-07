@@ -82,6 +82,40 @@ test('host proxies standalone status and test bubble with the watch off', async 
   }
 })
 
+test('the watch lease renews every second and the stop cancels the generation', async (t) => {
+  const stub = await startPetStub(t)
+  t.mock.method(CaptureAgent.prototype, 'start', async () => ({
+    ok: true, captureStatus: 'ok', sourceMode: 'screen', w: 640, h: 360, sampledAt: Date.now(), captureReason: '',
+  }))
+  t.mock.method(CaptureAgent.prototype, 'stop', async () => ({}))
+  t.mock.method(CaptureAgent.prototype, 'dispose', async () => {})
+  const host = harness(t, {
+    petBackend: 'standalone',
+    standalonePort: stub.port,
+    standaloneToken: stub.token,
+  })
+  try {
+    const toggle = host.routes.get('/dsh-game-companion/watch-toggle')
+    const on = await reply(toggle, 'POST', { enabled: true })
+    assert.equal(on.value.running, true)
+    await new Promise((resolve) => setTimeout(resolve, 1400))
+    const renew = stub.captured.streams.find((state) => state !== null && state.cancelled !== true)
+    assert.ok(renew, 'a lease renewal must reach the app')
+    assert.equal(renew.leaseMs, 3000)
+    assert.ok(renew.seq >= 1)
+
+    const off = await reply(toggle, 'POST', { enabled: false })
+    assert.equal(off.value.running, false)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    const cancel = stub.captured.streams.find((state) => state !== null && state.cancelled === true)
+    assert.ok(cancel, 'stopping the watch must explicitly cancel, not wait for the lease')
+    assert.ok(cancel.generation >= renew.generation, 'the cancelled generation must be the active one')
+    assert.ok(cancel.seq > renew.seq, 'stream seq must keep increasing')
+  } finally {
+    host.cleanup()
+  }
+})
+
 test('host reports token errors and a missing app without throwing', async (t) => {
   const stub = await startPetStub(t)
   const wrong = harness(t, { petBackend: 'standalone', standalonePort: stub.port, standaloneToken: 'wrong-token' })

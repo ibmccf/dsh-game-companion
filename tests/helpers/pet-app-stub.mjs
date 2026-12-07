@@ -7,7 +7,7 @@ import { createServer } from 'node:http'
 export async function startPetStub(t, options = {}) {
   const token = options.token ?? 'f'.repeat(48)
   const requireToken = options.requireToken !== false
-  const captured = { messages: [], events: [], statuses: 0, auth: [] }
+  const captured = { messages: [], events: [], streams: [], statuses: 0, auth: [] }
   const handler = (request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1')
     const authorization = String(request.headers.authorization || '')
@@ -39,6 +39,26 @@ export async function startPetStub(t, options = {}) {
         ? options.onEvents(after)
         : { events: [], next: after, last: 0, cursorReset: false, count: 0 }
       return send(200, page)
+    }
+    if (url.pathname.startsWith('/v1/streams/') && url.pathname.endsWith('/state') && request.method === 'POST') {
+      captured.auth.push(authorization)
+      let raw = ''
+      request.on('data', (chunk) => { raw += chunk })
+      request.on('end', () => {
+        let body = null
+        try { body = JSON.parse(raw) } catch { body = null }
+        captured.streams.push(body)
+        return send(200, {
+          ok: true,
+          streamId: 'dsh-game-companion',
+          generation: body.generation,
+          seq: body.seq,
+          cancelledUpTo: body.cancelled ? body.generation : -1,
+          droppedMessages: body.cancelled ? 1 : 0,
+          pending: 0,
+        })
+      })
+      return
     }
     if (url.pathname === '/v1/messages' && request.method === 'POST') {
       captured.auth.push(authorization)
