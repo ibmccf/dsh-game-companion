@@ -5178,6 +5178,9 @@ export function apply(ctx, rawConfig) {
       // The standalone pet picks its animation from this; without it every tag
       // collapsed to neutral (review: 2026-12-07 desktop-pet pass-through gap).
       emotion: entry.emotion || null,
+      // B1: the expression name is what a V4 pack draws; the emotion stays for
+      // the existing app, which ignores fields it does not know.
+      ...(entry.expression ? { expression: entry.expression } : {}),
       animation: entry.animation || null,
       meta: { source: 'game-companion', kind: entry.marker === 'puzzle' ? 'puzzle' : 'reply' },
     }
@@ -6534,10 +6537,15 @@ export function apply(ctx, rawConfig) {
     while (watcher.recentBanter.length > 5) watcher.recentBanter.shift()
     // The standalone pet takes an explicit emotion; without it every tag collapses
     // to neutral and the six tags look identical there.
-    const emotion = animation === null ? null : (tagToEmotion(tagged.tag)?.standalone || null)
+    const mood = tagToEmotion(tagged.tag)
+    const emotion = animation === null ? null : (mood?.standalone || null)
+    // The expression half of B1: a V4 pack draws this name, the current app
+    // ignores it, and a pack without that drawing falls back to neutral.
+    const expression = animation === null ? null : (mood?.expression || null)
     const sayOptions = {
       animation,
       emotion,
+      expression,
       limit: petLimit,
       marker: replyMarker === 'puzzle' ? 'puzzle' : receipt.kind === 'fact' ? 'fact' : 'fish',
     }

@@ -5,9 +5,13 @@
 
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 
 import { EMOTIONS, emotionFromReceipt, receiptSummary, tagToEmotion } from '../lib/pet-emotion.js'
+
+const here = dirname(fileURLToPath(import.meta.url))
 import { TAG_ANIMATIONS } from '../lib/pet-tag.js'
 
 test('the table holds exactly the six tags the pet whitelist accepts', () => {
@@ -33,12 +37,22 @@ test('every row keeps its dsh-pet animation and an emotion the app accepts', () 
 })
 
 test('tagToEmotion returns both backend names for a tag', () => {
-  assert.deepEqual(tagToEmotion('吓'), { tag: '吓', standalone: 'surprised', dshPet: '被吓一跳' })
-  assert.deepEqual(tagToEmotion('困'), { tag: '困', standalone: 'calm', dshPet: '哈欠连天' })
-  assert.deepEqual(tagToEmotion('吃'), { tag: '吃', standalone: 'happy', dshPet: '吃白饭' })
-  assert.deepEqual(tagToEmotion('乐'), { tag: '乐', standalone: 'happy', dshPet: '悠闲哼歌' })
-  assert.deepEqual(tagToEmotion('尬'), { tag: '尬', standalone: 'puzzled', dshPet: '女仆屈膝礼仪' })
-  assert.deepEqual(tagToEmotion('疑'), { tag: '疑', standalone: 'curious', dshPet: '东张西望' })
+  // B1 added expression/label to the row, so the contract is per-key now: the
+  // three fields that already existed must keep their exact values.
+  const expected = {
+    吓: { standalone: 'surprised', dshPet: '被吓一跳' },
+    困: { standalone: 'calm', dshPet: '哈欠连天' },
+    吃: { standalone: 'happy', dshPet: '吃白饭' },
+    乐: { standalone: 'happy', dshPet: '悠闲哼歌' },
+    尬: { standalone: 'puzzled', dshPet: '女仆屈膝礼仪' },
+    疑: { standalone: 'curious', dshPet: '东张西望' },
+  }
+  for (const tag of Object.keys(expected)) {
+    const row = tagToEmotion(tag)
+    assert.equal(row.tag, tag)
+    assert.equal(row.standalone, expected[tag].standalone)
+    assert.equal(row.dshPet, expected[tag].dshPet)
+  }
 })
 
 test('an unknown or malformed tag is null, never a guess', () => {
@@ -105,4 +119,27 @@ test('receiptSummary is one Chinese line and repeats the verdict', () => {
     assert.ok(line.endsWith('。'), line)
     assert.ok(!line.includes('\n'), line)
   }
+})
+
+test('every tag names an expression a V4 pack can draw', () => {
+  const allowed = ['neutral', 'happy', 'sad', 'angry', 'surprised', 'shy', 'thinking', 'loading', 'sleepy', 'laugh']
+  const used = new Set()
+  for (const tag of ['吓', '困', '吃', '乐', '尬', '疑']) {
+    const row = tagToEmotion(tag)
+    assert.equal(typeof row.expression, 'string', tag + ' has no expression')
+    assert.ok(allowed.includes(row.expression), tag + ' expression is not in the whitelist: ' + row.expression)
+    used.add(row.expression)
+  }
+  // Six tags plus neutral (no tag) and loading (wait state) make eight names.
+  assert.ok(used.size + 2 >= 8, 'expected at least eight reachable expression names')
+})
+
+test('the protocol whitelist and the tag table agree', () => {
+  const protocol = readFileSync(join(here, '..', 'pet-app', 'src', 'Protocol.cs'), 'utf8')
+  for (const tag of ['吓', '困', '吃', '乐', '尬', '疑']) {
+    const expression = tagToEmotion(tag).expression
+    assert.match(protocol, new RegExp('"' + expression + '"'), 'Protocol.cs is missing ' + expression)
+  }
+  assert.match(protocol, /public static readonly string\[\] Motions/)
+  assert.match(protocol, /msg\.Expression = expression;/)
 })

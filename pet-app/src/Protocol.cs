@@ -75,6 +75,21 @@ namespace DshPet
             "neutral", "happy", "curious", "surprised", "sad", "excited", "puzzled", "calm"
         };
 
+        /// <summary>
+        /// Expression and motion names a V4 pack can draw. Kept separate from
+        /// `Emotions`: an emotion is a mood the app already had, an expression
+        /// is a drawing, and a pack may be missing either without breaking.
+        /// </summary>
+        public static readonly string[] Expressions = new string[]
+        {
+            "neutral", "happy", "sad", "angry", "surprised", "shy", "thinking", "loading", "sleepy", "laugh"
+        };
+
+        public static readonly string[] Motions = new string[]
+        {
+            "idle", "nod", "shake", "jump", "wave", "sleep"
+        };
+
         public static readonly string[] ControlActions = new string[]
         {
             "show", "hide", "toggle-visible",
@@ -158,6 +173,24 @@ namespace DshPet
                 if (!Contains(Emotions, emotion)) return FailField("emotion", raw, "unknown emotion");
             }
 
+            string expression = "";
+            if (Json.TryGet(d, "expression", out raw))
+            {
+                if (!(raw is string)) return FailField("expression", raw, "expected string");
+                expression = (string)raw;
+                if (expression.Length > 24) return FailField("expression", raw, "too long");
+                if (!Contains(Expressions, expression)) return FailField("expression", raw, "unknown expression");
+            }
+
+            string motion = "";
+            if (Json.TryGet(d, "motion", out raw))
+            {
+                if (!(raw is string)) return FailField("motion", raw, "expected string");
+                motion = (string)raw;
+                if (motion.Length > 24) return FailField("motion", raw, "too long");
+                if (!Contains(Motions, motion)) return FailField("motion", raw, "unknown motion");
+            }
+
             long startBy = 0;
             if (Json.TryGet(d, "startBy", out raw))
             {
@@ -181,6 +214,8 @@ namespace DshPet
             msg.Text = rawText;
             msg.Speak = speak;
             msg.Emotion = emotion;
+            msg.Expression = expression;
+            msg.Motion = motion;
             msg.StartByMs = startBy;
             msg.ExpiresAtMs = expiresAt;
             msg.ReceivedAtMs = nowMs;

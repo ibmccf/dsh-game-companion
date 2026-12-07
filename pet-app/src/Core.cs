@@ -519,6 +519,8 @@ namespace DshPet
                     if (job.SegmentIndex >= 0 && job.SegmentIndex < job.Message.Segments.Count)
                         v.BubbleText = job.Message.Segments[job.SegmentIndex];
                     v.Emotion = job.Message.Emotion;
+            v.Expression = job.Message.Expression;
+            v.Motion = job.Message.Motion;
                     v.Muted = _cfg.Muted;
                     v.Truncated = job.Message.Truncated;
                     v.MessageId = job.Message.MessageId;

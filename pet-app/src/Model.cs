@@ -14,6 +14,10 @@ namespace DshPet
         public string Text = "";
         public bool Speak = true;
         public string Emotion = "neutral";
+        /// <summary>Facial expression name (V4 pack). Empty keeps the emotion path.</summary>
+        public string Expression = "";
+        /// <summary>Body motion name. Empty means idle.</summary>
+        public string Motion = "";
         public long StartByMs;
         public long ExpiresAtMs;
         public long ReceivedAtMs;
@@ -63,6 +67,8 @@ namespace DshPet
         public int SegmentIndex = -1;
         public int SegmentCount;
         public string Emotion = "neutral";
+        public string Expression = "";
+        public string Motion = "";
         public bool Speaking;
         public bool Muted;
         public bool Truncated;
