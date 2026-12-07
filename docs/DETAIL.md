@@ -247,9 +247,18 @@ WGC 是**第三种并列选项**，不改变前两种：旧配置（没有 `wind
   连续两次识别到同一候选区域后应用新裁剪。同一目标检测未命中时沿用最后确认的裁剪，切换目标后重新识别。
   `game_watch status` 显示当前裁剪，决策日志记录 `video-box` 的 `locked` 和 `relocated`。
   检测依赖播放器与页面背景的对比度。显式指定的字幕或线索矩形优先。
-- **不排队**：发之前先读目标会话的 `agent.inbox`（`nextTurn` / `nextStep`），队列里已有本插件的提醒就先删掉旧的，
-  只保留最新一条；队列总长 ≥4 条时干脆跳过这次唤醒（计入「已跳过」）。所以模型忙的时候最多积一条，
-  不会越积越多。`game_watch status` 会显示当前排队数。
+- **忙时合并**：发之前先读目标会话的 `agent.inbox`（`nextTurn` / `nextStep`）。队列里有本插件的旧提醒时，把它们
+  的开头并进新消息（`（刚才还提到：…）`）再删掉旧条目；队列总长 ≥4 条时不再丢弃，而是把唤醒合进一条 pending
+  （`wakeMergeWhileBusy`，默认开），等队列排空后补发（日志 `wake-merge` / `wake-merge-sent`，超过 3 分钟才记
+  为 `wake-drop`）。`game_watch status` 会显示当前排队数。
+- **文本/台词唤醒**（`textWakeEnabled`，默认开）：画面不变、但字幕/线索/语音里出现了值得说的内容时，从**已经读到**
+  的文本算 0–100 分（结构化线索、序列行、叙事线索、剧情词、疑问句、长句），≥ `textWakeMinScore`（45）才唤醒一次。
+  独立节奏 `textWakeGapSec`（30 秒）与 `textWakeMaxPer10Min`（6 条），画面唤醒后静默 `textWakeStaticSec`（20 秒），
+  同一句按 `textWakeDedupeSec` 去重；`textWakeKinds` 可选 ocr / clue / asr。它只读文本、不额外截图，因此对
+  「采集没落帧」的时段同样有效；`puzzleWakePolicy` 的 passive/quiet 同样作用于这条通道（`text-wake` 在公告梯级里
+  等同 wake）。
+- **慢变化**（`changeDrift`，默认开）：与 3–5 秒（`changeDriftSec`，默认 4）前的网格基线比较，补发「渐变」事件，
+  黑场渐亮/渐暗、缓慢推镜不再被逐帧阈值吃掉（窗口采集后端支持；全屏 tick 路径没有网格基线）。
 - 上一轮唤醒后模型没调用过任何工具 → 这一轮**扣住数据**，只发「先看图」；连续 5 次无回应就停止唤醒。
 - DSH 自己的界面重绘和小于 2% 的细微变化不会触发提醒。
 

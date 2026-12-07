@@ -432,3 +432,27 @@ test('the real spawn path speaks the JSONL protocol to a fake host', async () =>
     await agent.dispose()
   }
 })
+
+
+test('a slow fade that never crosses the pairwise threshold is recovered by the long baseline', async () => {
+  // The 2026-12-07 《星期一》 run lost the first seconds of a black-to-lit
+  // transition: each 125 ms sample moved every cell by a couple of levels, which
+  // is under the per-channel tolerance, so the pairwise diff stayed 0 for as long
+  // as the fade lasted. The long baseline compares with a sample from seconds ago.
+  const context = await startFake({}, { longBaselineMs: 3000 })
+  const frames = []
+  context.agent.onFrame((frame) => frames.push(frame))
+  let at = 1000
+  for (let step = 0; step < 32; step += 1) {
+    const level = 10 + step * 2
+    const grid = makeGrid(Object.fromEntries(Array.from({ length: 24 * 14 }, (_, index) => [index, [level, level, level]])))
+    context.child.emitLine({ ev: 'frame', seq: step + 1, t: at, w: 320, h: 180, mean: [level, level, level], hash: 'S' + step, grid, ...FRAME_IDENTITY, sampledAt: at })
+    at += 125
+  }
+  const quiet = frames.filter((frame) => frame.diff === 0)
+  assert.ok(quiet.length >= 20, 'the pairwise diff really stays quiet')
+  const drifted = frames.filter((frame) => typeof frame.longDiff === 'number' && frame.longDiff > 0.9)
+  assert.ok(drifted.length > 0, 'the long baseline sees the fade')
+  assert.ok(drifted[0].longAgeMs >= 2900, 'the baseline sample is at least the configured age')
+  assert.ok(drifted[0].longRows.length === 14, 'the long diff carries the same row profile')
+})

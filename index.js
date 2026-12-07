@@ -80,9 +80,17 @@ import {
   resolveBanterPolicy,
   resolveOcrPriority,
   resolveWakePolicy,
+  textWakeAllowed,
   wakeAllowed,
 } from './lib/overlay.js'
 import { extractNarrativeClues } from './lib/narrative-clue.js'
+import {
+  TEXT_WAKE_DEFAULTS,
+  composeTextWake,
+  mergeTextWakeLines,
+  scoreTextWake,
+  textWakeDedupeKey,
+} from './lib/text-wake.js'
 import { classifyScene, isCreditsText, isMenuText } from './lib/scene-style.js'
 import { normalizeChannels, dedupeChannels, summarizeChannels } from './lib/audio-channels.js'
 import { tagToEmotion } from './lib/pet-emotion.js'
@@ -387,7 +395,38 @@ export const Config = z === undefined
     notifyUnlimited: z.boolean().default(false).volatile(),
     notifyMaxPer10Min: z.number().default(10).volatile(),
     changeThreshold: z.number().default(0.03).volatile(),
+    /**
+     * Long-baseline diff: compare the grid with a sample 3–5 seconds old.
+     *
+     * A slow fade or a gradual pan moves every cell by a few levels per 125 ms
+     * sample, so the pairwise diff never crosses changeThreshold and the change
+     * is invisible. The 2026-12-07 《星期一》 run lost the first seconds of a
+     * black-to-lit transition this way. Window/WGC mode only; other backends
+     * simply never publish a long baseline.
+     */
+    changeDrift: z.boolean().default(true).volatile(),
+    changeDriftSec: z.number().default(4).volatile(),
     minGapMs: z.number().default(3000).volatile(),
+    /**
+     * Text/line-driven wake (the "the picture didn't move but the dialogue did"
+     * channel). Scored from OCR/clue/ASR text that is already captured: no extra
+     * screenshot, no capture lock. Off by default would hide the whole fix, but
+     * it is inert until autoNotify is on.
+     */
+    textWakeEnabled: z.boolean().default(true).volatile(),
+    textWakeMinScore: z.number().default(TEXT_WAKE_DEFAULTS.minScore).volatile(),
+    textWakeGapSec: z.number().default(TEXT_WAKE_DEFAULTS.gapSec).volatile(),
+    textWakeMaxPer10Min: z.number().default(TEXT_WAKE_DEFAULTS.maxPer10Min).volatile(),
+    textWakeKinds: z.string().default(TEXT_WAKE_DEFAULTS.kinds).volatile(),
+    textWakeStaticSec: z.number().default(TEXT_WAKE_DEFAULTS.staticSec).volatile(),
+    textWakeDedupeSec: z.number().default(TEXT_WAKE_DEFAULTS.dedupeSec).volatile(),
+    /** Shadow run for the text channel only: log what it would have said. */
+    textWakeShadow: z.boolean().default(false).volatile(),
+    /**
+     * A busy target session used to drop the wake. Merge instead: keep one
+     * pending notice, append later ones, deliver after the queue drains.
+     */
+    wakeMergeWhileBusy: z.boolean().default(true).volatile(),
     outDir: z.string().default('').volatile(),
     /**
      * 'watch' (default): the companion reacts to picture changes.
@@ -663,6 +702,8 @@ const CONFIG_PARAMETERS = {
     processName: { type: 'string', description: 'Process name to save (window mode).' },
     intervalMs: { type: 'number', description: 'Sampler interval in milliseconds (500–60000).' },
     changeThreshold: { type: 'number', description: 'Share of cells that must change before a frame is saved (0.001–1).' },
+    changeDrift: { type: 'boolean', description: 'Also detect slow fades and gradual pans by comparing with a sample a few seconds old (long-baseline diff). Window capture only; a fast cut still uses the normal path.' },
+    changeDriftSec: { type: 'number', description: 'How many seconds back the long baseline looks (3–5, default 4).' },
     changeLocalCut: { type: 'boolean', description: 'Also treat a hot 3x2 block as real motion (a small dialogue box, an item appearing). A subtitle rewrite never counts.' },
     changeAreaCut: { type: 'boolean', description: 'Also treat a scattered but wide change (about 4% of cells) as real motion.' },
     keepFrames: { type: 'number', description: 'How many PNG frames stay on disk (1–4500; 4500 frames ≈ 5 h at the measured 4 s cadence).' },
@@ -674,6 +715,15 @@ const CONFIG_PARAMETERS = {
     ocrBatchSize: { type: 'number', description: 'How many moments one OCR call reads at once (1–6). Larger covers more, but each call takes longer.' },
     muteAfter: { type: 'number', description: 'Repeat count after which a low-information line is silenced (2–20).' },
     autoNotify: { type: 'boolean', description: 'Wake the model when the scene changes (proactive reminders).' },
+    textWakeEnabled: { type: 'boolean', description: 'Also wake on lines that matter when the picture stands still (subtitle OCR, clue scan, speech). Off keeps the picture-only behaviour; inert unless autoNotify is on.' },
+    textWakeMinScore: { type: 'number', description: 'Information score a line needs before it may wake the model (20–100, default 45).' },
+    textWakeGapSec: { type: 'number', description: 'Minimum gap between two text wakes, in seconds (15–600, default 30).' },
+    textWakeMaxPer10Min: { type: 'number', description: 'Text wakes per ten-minute window; 0 means unlimited (default 6). Kept apart from notifyMaxPer10Min so picture wakes cannot starve this channel.' },
+    textWakeKinds: { type: 'string', description: 'Comma-separated text sources that may wake: ocr (dialogue band), clue (clue scan), asr (speech).' },
+    textWakeStaticSec: { type: 'number', description: 'After a picture wake, stay quiet this many seconds so the two channels never double up (0–120, default 20).' },
+    textWakeDedupeSec: { type: 'number', description: 'How long a line (or a near-identical reading) is remembered so it cannot wake twice (30–600, default 180).' },
+    textWakeShadow: { type: 'boolean', description: 'Log what the text channel would have said without sending it.' },
+    wakeMergeWhileBusy: { type: 'boolean', description: 'When the target session is backed up, merge wakes into one pending message and deliver it later instead of dropping them.' },
     wakePromptPreset: { type: 'string', enum: ['buddy', 'narrator', 'custom'], description: 'Wake instruction preset: buddy = reactive companion, narrator = detail/mechanic explainer, custom = your own wakePrompt.' },
     useCustomWakePrompt: { type: 'boolean', description: 'Legacy custom flag. Prefer wakePromptPreset=custom for new configurations.' },
     wakePrompt: { type: 'string', description: 'Custom wake instruction, up to 1200 characters. Empty falls back to the buddy preset.' },
@@ -775,8 +825,29 @@ const CONFIG_OUTPUT = {
 }
 
 /** Background sampler state; a plugin instance owns at most one watcher. */
-const watcher = {
-  running: false,
+/** Clear the text-wake and busy-merge queues between watch sessions. */
+function resetTextWakeState() {
+  const textState = watcher.textWake
+  if (textState.timer !== null) clearTimeout(textState.timer)
+  textState.timer = null
+  textState.pending = []
+  textState.recent = []
+  textState.lastSentAt = 0
+  textState.windowStart = 0
+  textState.count = 0
+  textState.lastSkip = ''
+  const busy = watcher.busyWake
+  if (busy.timer !== null) clearTimeout(busy.timer)
+  busy.timer = null
+  busy.text = ''
+  busy.since = 0
+  busy.count = 0
+  busy.inFlight = false
+  busy.options = {}
+  watcher.lastDriftAt = 0
+}
+
+const watcher = {  running: false,
   busy: false,
   samples: 0,
   changes: 0,
@@ -879,6 +950,27 @@ const watcher = {
   /** Screen text of the last wake: an identical reading is not a reason to wake. */
   lastWakeScreen: '',
   lastWakeScreenAt: 0,
+  /**
+   * Text/line wake state.
+   *
+   * `pending` collects candidate lines for the current beat (a few seconds);
+   * `recent` remembers what was already sent so the same subtitle cannot wake
+   * twice; `count`/`windowStart` are the per-10-minute budget. This channel is
+   * additive: it never replaces or rewrites the picture wake.
+   */
+  textWake: {
+    pending: [],
+    timer: null,
+    lastSentAt: 0,
+    windowStart: 0,
+    count: 0,
+    recent: [],
+    lastSkip: '',
+  },
+  /** Long-baseline drift bookkeeping: last time a drift event was raised. */
+  lastDriftAt: 0,
+  /** A merged wake waiting for the target session to drain (sendNotice busy path). */
+  busyWake: { text: '', since: 0, count: 0, timer: null, inFlight: false, options: {} },
   /** A few recent distinct subtitle lines, so a wake carries the last beats too. */
   recentScreenLines: [],
   /** Bumped on a real segment boundary (menu/credits/transition/external); queued pet lines from an older segment are dropped. */
@@ -1315,6 +1407,8 @@ export function apply(ctx, rawConfig) {
       // Sample one handle: re-matching by process name every frame is what made
       // the sampler jump to DSH's own window while the browser was in front.
       lock: lockWindow(),
+      // Long-baseline diff for slow fades: 0 disables it.
+      longBaselineMs: changeDrift() ? changeDriftSec() * 1000 : 0,
       // The pet bubble floats above the game; painting it black keeps its own
       // previous line out of both the picture and the OCR read.
       mask: masks,
@@ -1476,6 +1570,7 @@ export function apply(ctx, rawConfig) {
     watcher.wrapUpSent = false
     watcher.lastWakeScreen = ''
     watcher.lastWakeScreenAt = 0
+    resetTextWakeState()
     watcher.recentScreenLines = []
     activeDelivery = null
     removeQueuedCompanionMessages()
@@ -1779,6 +1874,11 @@ export function apply(ctx, rawConfig) {
       noteSceneText(text, at)
       noteDialogueLine(text)
       noteCandidateText(text, 'ocr')
+      noteTextForWake(text, at, 'ocr', {
+        confidence: typeof raw.score === 'number' && raw.score > 0 ? raw.score : 1,
+        evId: lineEvidence,
+        frame,
+      })
       if (!isCreditsText(text) && !isMenuText(text)) void maybeAutoCharacters(text)
     }
     // Keep the de-dupe table bounded; long sessions would otherwise grow it.
@@ -2050,6 +2150,15 @@ export function apply(ctx, rawConfig) {
         clues: clues.map((clue) => ({ kind: clue.kind, value: clue.value })),
       })
     }
+    // The clue scan is the main reader of story text in puzzle mode: a wall note
+    // or a diary page has no structured clue value but is exactly what the player
+    // should be told about while the picture stands still.
+    noteTextForWake(text, at, 'clue', {
+      confidence: typeof score === 'number' && score > 0 ? score : 1,
+      evId: evidenceEntry.evId,
+      frame: options.frame,
+      insideVideo: options.insideVideo !== false,
+    })
     // A scanned wall note is still evidence even when it contains no clue value;
     // only an actual clue deserves a decision-log line and a notice.
     if (clues.length > 0) {
@@ -2820,6 +2929,28 @@ export function apply(ctx, rawConfig) {
   const autoNotify = () => readOption(config, 'autoNotify', false) === true
   /** Attach the newest frame to the wake message, so no game_look round trip is needed. */
   const wakeWithImage = () => readOption(config, 'wakeWithImage', true) !== false
+  /**
+   * Text/line-driven wake knobs. Separate from the picture wake on purpose: the
+   * overlay must be able to tune its score without touching the watch contract.
+   */
+  const textWakeEnabled = () => readOption(config, 'textWakeEnabled', true) !== false
+  const textWakeMinScore = () => Math.round(numberOption(readOption(config, 'textWakeMinScore', TEXT_WAKE_DEFAULTS.minScore), 20, 100, TEXT_WAKE_DEFAULTS.minScore))
+  const textWakeGapSec = () => Math.round(numberOption(readOption(config, 'textWakeGapSec', TEXT_WAKE_DEFAULTS.gapSec), 15, 600, TEXT_WAKE_DEFAULTS.gapSec))
+  const textWakeMaxPer10Min = () => Math.round(numberOption(readOption(config, 'textWakeMaxPer10Min', TEXT_WAKE_DEFAULTS.maxPer10Min), 0, 30, TEXT_WAKE_DEFAULTS.maxPer10Min))
+  const textWakeStaticSec = () => Math.round(numberOption(readOption(config, 'textWakeStaticSec', TEXT_WAKE_DEFAULTS.staticSec), 0, 120, TEXT_WAKE_DEFAULTS.staticSec))
+  const textWakeDedupeSec = () => Math.round(numberOption(readOption(config, 'textWakeDedupeSec', TEXT_WAKE_DEFAULTS.dedupeSec), 30, 600, TEXT_WAKE_DEFAULTS.dedupeSec))
+  const textWakeShadow = () => readOption(config, 'textWakeShadow', false) === true
+  /** Which text sources may wake the model: ocr (subtitle band) / clue / asr. */
+  const textWakeKinds = () => {
+    const raw = String(readOption(config, 'textWakeKinds', TEXT_WAKE_DEFAULTS.kinds) || '')
+    const kinds = new Set(raw.split(',').map((kind) => kind.trim().toLowerCase()).filter((kind) => kind !== ''))
+    return kinds.size === 0 ? new Set(TEXT_WAKE_DEFAULTS.kinds.split(',')) : kinds
+  }
+  /** Long-baseline diff (slow fades / gradual pans), window capture only. */
+  const changeDrift = () => readOption(config, 'changeDrift', true) !== false
+  const changeDriftSec = () => Math.round(numberOption(readOption(config, 'changeDriftSec', 4), 3, 5, 4))
+  /** Busy target sessions merge pending wakes instead of dropping them. */
+  const wakeMergeWhileBusy = () => readOption(config, 'wakeMergeWhileBusy', true) !== false
 
   // ---- puzzle overlay knobs (all inert while the overlay is off) ---------
   const puzzleGameId = () => String(readOption(config, 'puzzleGameId', '')).trim().slice(0, 40)
@@ -3622,6 +3753,7 @@ export function apply(ctx, rawConfig) {
     watcher.wrapUpSent = false
     watcher.lastWakeScreen = ''
     watcher.lastWakeScreenAt = 0
+    resetTextWakeState()
     watcher.seenLines.clear()
     watcher.mutedRepeats.clear()
     watcher.repeatCounts.clear()
@@ -3924,6 +4056,17 @@ export function apply(ctx, rawConfig) {
       memoryByVideoTitle: key('memoryByVideoTitle') === true,
       memoryAutoCharacter: key('memoryAutoCharacter') !== false,
       autoNotify: key('autoNotify') === true || key('autoNotify') === 'on',
+      textWakeEnabled: key('textWakeEnabled') !== false,
+      textWakeMinScore: key('textWakeMinScore'),
+      textWakeGapSec: key('textWakeGapSec'),
+      textWakeMaxPer10Min: key('textWakeMaxPer10Min'),
+      textWakeKinds: String(key('textWakeKinds') || ''),
+      textWakeStaticSec: key('textWakeStaticSec'),
+      textWakeDedupeSec: key('textWakeDedupeSec'),
+      textWakeShadow: key('textWakeShadow') === true,
+      changeDrift: key('changeDrift') !== false,
+      changeDriftSec: key('changeDriftSec'),
+      wakeMergeWhileBusy: key('wakeMergeWhileBusy') !== false,
       wakePromptPreset: wakePromptPreset(),
       wakePrompt: customWakePrompt(),
       wakePromptEffective: wakePromptEffective(),
@@ -5208,6 +5351,321 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
+   * Plain text of a queued inbox message, whichever shape the Host uses.
+   * @param {object} message
+   * @returns {string}
+   */
+  function noticeTextOf(message) {
+    if (!message || typeof message !== 'object') return ''
+    if (typeof message.text === 'string') return message.text
+    const content = Array.isArray(message.content) ? message.content : []
+    return content
+      .filter((part) => part && part.type === 'text' && typeof part.text === 'string')
+      .map((part) => part.text)
+      .join('\n')
+  }
+
+  /**
+   * Collect one already-captured text line as a possible text wake.
+   *
+   * Called from the three places that already store text: the subtitle OCR
+   * recorder, the clue scan recorder and the ASR handler. No screenshot, no OCR
+   * request, no capture lock — the line is already in hand. Lines are batched for
+   * a moment so one beat becomes one wake instead of one wake per subtitle.
+   *
+   * @param {string} text
+   * @param {number} at epoch ms of the observation
+   * @param {'ocr'|'clue'|'asr'} source
+   * @param {object} [extra] confidence/emotion/insideVideo/lowConfidence/evId/frame
+   */
+  function noteTextForWake(text, at, source, extra = {}) {
+    if (!watcher.running || !autoNotify() || !textWakeEnabled()) return
+    if (!textWakeKinds().has(source)) return
+    const scored = scoreTextWake({
+      text,
+      source,
+      confidence: extra.confidence,
+      emotion: extra.emotion,
+      insideVideo: extra.insideVideo,
+      lowConfidence: extra.lowConfidence,
+    })
+    if (scored.skip !== '' || scored.score <= 0) return
+    const state = watcher.textWake
+    state.pending.push({
+      text: String(text).trim().slice(0, 160),
+      at: Number(at) || Date.now(),
+      source,
+      score: scored.score,
+      parts: scored.parts,
+      boundary: scored.boundary,
+      evId: extra.evId || '',
+      frame: extra.frame || '',
+    })
+    if (state.pending.length > 24) state.pending.splice(0, state.pending.length - 24)
+    if (state.timer !== null) return
+    state.timer = setTimeout(() => {
+      state.timer = null
+      detach(evaluateTextWakes(), 'text-wake')
+    }, 700)
+    if (typeof state.timer.unref === 'function') state.timer.unref()
+  }
+
+  /** "HH:MM:SS" in local time, for the line stamps in a text wake. */
+  function textWakeClock(at) {
+    const date = new Date(Number(at) || Date.now())
+    const pad = (value) => String(value).padStart(2, '0')
+    return pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds())
+  }
+
+  /** Was this line (or a near-identical reading) already carried by a text wake? */
+  function textWakeSeenRecently(text, now) {
+    const key = textWakeDedupeKey(text)
+    if (key === '') return true
+    const windowMs = textWakeDedupeSec() * 1000
+    const state = watcher.textWake
+    state.recent = state.recent.filter((entry) => now - entry.at < windowMs)
+    return state.recent.some((entry) => entry.key === key)
+  }
+
+  /**
+   * Decide whether the collected text deserves one wake, then send it.
+   *
+   * The picture wake is untouched: this path only adds a notice when the change
+   * detectors had nothing to say. Every refusal that the player can tune is
+   * logged, so a silent session can be explained afterwards.
+   */
+  async function evaluateTextWakes() {
+    const state = watcher.textWake
+    const batch = state.pending.splice(0, state.pending.length)
+    if (batch.length === 0) return
+    if (!watcher.running || !autoNotify() || !textWakeEnabled() || !captureValid()) return
+    const now = Date.now()
+    if (now - batch[batch.length - 1].at > 120_000) return
+
+    const fresh = batch.filter((item) => !textWakeSeenRecently(item.text, now))
+    if (fresh.length === 0) {
+      state.lastSkip = 'duplicate'
+      return
+    }
+    // Remember every fresh line: it feeds both the de-dupe table and the
+    // "several lines in one beat" bonus below.
+    for (const item of fresh) {
+      state.recent.push({ at: now, key: textWakeDedupeKey(item.text), score: item.score, text: item.text })
+    }
+    if (state.recent.length > 60) state.recent.splice(0, state.recent.length - 60)
+
+    const clusterMs = TEXT_WAKE_DEFAULTS.clusterSec * 1000
+    const cluster = state.recent.filter((entry) => now - entry.at <= clusterMs && entry.score >= 18).length
+    const clusterBonus = cluster >= 3 ? 20 : 0
+    const base = Math.max(...fresh.map((item) => item.score))
+    const score = Math.min(100, base + clusterBonus)
+    const boundary = fresh.some((item) => item.boundary)
+    const minScore = textWakeMinScore()
+    if (!boundary && score < minScore) {
+      state.lastSkip = 'low-score'
+      return
+    }
+    if (isScareMutedNow(now)) {
+      if (puzzleMode()) noteSuppress('text-wake', 'scare')
+      return
+    }
+    if (!boundary) {
+      const sceneKind = currentScene(now)
+      if (sceneKind === 'credits' || sceneKind === 'menu' || sceneKind === 'external') {
+        if (puzzleMode()) noteSuppress('text-wake', 'scene:' + sceneKind)
+        return
+      }
+      // A real picture wake just went out: the player is already being answered.
+      if (textWakeStaticSec() > 0 && watcher.lastWakeAt > 0 && now - watcher.lastWakeAt < textWakeStaticSec() * 1000) {
+        state.lastSkip = 'static-gap'
+        return
+      }
+    }
+    const policy = puzzleMode() ? puzzleWakePolicy() : 'coexist'
+    const tension = puzzleMode() && puzzleTensionQuiet() && watcher.puzzle.tension >= 0.7
+    const decision = textWakeAllowed({
+      policy,
+      score,
+      minScore,
+      gapMs: textWakeGapSec() * 1000,
+      doubled: tension,
+    })
+    if (!decision.allowed) {
+      if (puzzleMode()) noteSuppress('text-wake', decision.reason)
+      state.lastSkip = decision.reason
+      return
+    }
+    if (state.lastSentAt > 0 && now - state.lastSentAt < decision.gapMs) {
+      state.lastSkip = 'gap'
+      return
+    }
+    // Shared quota with picture wakes: honour the minimum gap so the two
+    // channels do not double up. The 10-minute count stays separate (design
+    // review): sharing it is what starved the clue notices in the 2026-12-07 run.
+    if (puzzleShareQuota() && watcher.notifyAt > 0 && now - watcher.notifyAt < notifyMinGapMs()) {
+      if (puzzleMode()) noteSuppress('text-wake', 'shared-gap')
+      state.lastSkip = 'shared-gap'
+      return
+    }
+    if (now - state.windowStart > 600_000) {
+      state.windowStart = now
+      state.count = 0
+    }
+    const cap = textWakeMaxPer10Min()
+    if (cap > 0 && state.count >= cap) {
+      state.lastSkip = 'cap'
+      return
+    }
+
+    // Only lines that carry something ride along with the winning one: a weak
+    // fragment must not be quoted back to the model just because a strong line
+    // landed in the same beat.
+    const carried = fresh.filter((item) => item.score >= 18)
+    const lines = mergeTextWakeLines(
+      (carried.length > 0 ? carried : fresh).map((item) => ({ text: item.text, at: item.at })),
+      { maxLines: 5, maxChars: 480 },
+    )
+    const composed = composeTextWake({ lines, clock: textWakeClock, source: fresh.every((item) => item.source === 'asr') ? 'asr' : '', boundary })
+    if (composed.text === '') return
+    const sources = [...new Set(fresh.map((item) => item.source))].join(',')
+    const frame = fresh.find((item) => item.frame !== '')?.frame || ''
+    if (puzzleSpoilerGuard() && vault.size() > 0 && vault.leaks(composed.text).leak) {
+      void appendDecision({ t: now, kind: 'spoiler-block', outlet: 'text-wake', puzzleId: vault.leaks(composed.text).puzzleId })
+      return
+    }
+    const bookkeeping = () => {
+      state.lastSentAt = now
+      state.count += 1
+      watcher.notifyAt = now
+      watcher.notifyCount += 1
+      void appendDecision({
+        t: now,
+        kind: 'text-wake',
+        score,
+        parts: fresh.map((item) => item.parts),
+        lines: composed.lines,
+        sources,
+        cluster,
+        boundary,
+        gapMs: decision.gapMs,
+        ...(puzzleMode() ? { wakePolicy: policy } : {}),
+        ...(frame !== '' ? { frame } : {}),
+      })
+    }
+    if (shadowMode() || textWakeShadow()) {
+      bookkeeping()
+      void appendDecision({ t: now, kind: 'text-wake-shadow', score, lines: composed.lines, preview: composed.text.slice(0, 160) })
+      return
+    }
+    if (puzzleMode()) {
+      requestNotice({
+        kind: 'text-wake',
+        text: composed.text,
+        options: { token: captureToken(), ...(frame !== '' ? { withImage: true, framePath: frame } : {}) },
+        onSent: bookkeeping,
+      })
+      return
+    }
+    if (await sendNotice(composed.text, frame !== '' ? { withImage: true, framePath: frame } : {})) bookkeeping()
+  }
+
+  /**
+   * Queue a wake whose target session is backed up.
+   *
+   * The 2026-12-07 review found wakes disappearing while the model was inside a
+   * long turn: the old code dropped them (or replaced the one queued notice).
+   * Now they are appended to one pending message and delivered when the queue
+   * drains, so a busy minute costs latency, not content.
+   */
+  function queueBusyNotice(text, options = {}) {
+    if (!wakeMergeWhileBusy()) {
+      watcher.notifySkipped += 1
+      return false
+    }
+    const body = String(text || '')
+    if (body === '') return false
+    const state = watcher.busyWake
+    const now = Date.now()
+    if (state.text === '') {
+      state.text = body
+      state.since = now
+      state.options = { ...options }
+    } else {
+      // Keep the newest two sections, cap the whole message so one busy minute
+      // cannot turn into a wall of text.
+      if (!state.text.includes(body.slice(0, 24))) state.text = state.text + '\n' + body
+      if (state.text.length > 3600) state.text = state.text.slice(-3600)
+    }
+    state.count += 1
+    void appendDecision({ t: now, kind: 'wake-merge', items: state.count, chars: state.text.length, sinceMs: now - state.since })
+    if (state.timer === null) {
+      state.timer = setTimeout(() => {
+        state.timer = null
+        detach(flushBusyNotice(), 'wake-merge')
+      }, 4000)
+      if (typeof state.timer.unref === 'function') state.timer.unref()
+    }
+    return true
+  }
+
+  /** Deliver the merged pending wake once the target session has room again. */
+  async function flushBusyNotice() {
+    const state = watcher.busyWake
+    if (state.inFlight || state.text === '') return
+    if (!watcher.running || !captureValid()) {
+      state.text = ''
+      state.since = 0
+      state.count = 0
+      return
+    }
+    const agent = await watchDialogue.resolve(() => captureValid())
+    if (!agent) return
+    const now = Date.now()
+    if (inboxDepth(agent).total >= 4) {
+      if (now - state.since > 180_000) {
+        void appendDecision({ t: now, kind: 'wake-drop', reason: 'busy-too-long', chars: state.text.length })
+        state.text = ''
+        state.since = 0
+        state.count = 0
+        return
+      }
+      state.timer = setTimeout(() => {
+        state.timer = null
+        detach(flushBusyNotice(), 'wake-merge')
+      }, 5000)
+      if (typeof state.timer.unref === 'function') state.timer.unref()
+      return
+    }
+    const text = state.text
+    state.text = ''
+    state.since = 0
+    state.count = 0
+    state.inFlight = true
+    try {
+      const options = state.options
+      state.options = {}
+      // A merged message covers several moments; pairing it with the first wake's
+      // frame would point the model at the wrong picture, so it goes out as text.
+      const sent = await sendNotice(text, { merged: true, ...(options.token ? { token: options.token } : {}) })
+      void appendDecision({ t: Date.now(), kind: sent ? 'wake-merge-sent' : 'wake-merge-failed', chars: text.length })
+      if (!sent && state.text === '') {
+        // The queue filled up again between the check and the send: keep the
+        // merged text and retry instead of losing it.
+        state.text = text
+        state.since = Date.now()
+        state.options = options
+        state.timer = setTimeout(() => {
+          state.timer = null
+          detach(flushBusyNotice(), 'wake-merge')
+        }, 5000)
+        if (typeof state.timer.unref === 'function') state.timer.unref()
+      }
+    } finally {
+      state.inFlight = false
+    }
+  }
+
+  /**
    * Build the wake message content, optionally with the newest frame attached.
    *
    * Attaching the picture saves a whole `game_look` round trip: the model can
@@ -5264,15 +5722,27 @@ export function apply(ctx, rawConfig) {
       // queued behind it; the next change will try again once it drains.
       const depth = inboxDepth(agent)
       if (depth.total >= 4) {
-        watcher.notifySkipped += 1
+        // A backed-up session gets one merged notice later instead of losing
+        // this one: the old drop is what made the 2026-12-07 session lose four
+        // wakes while the model was inside its first long turn.
+        if (options.merged === true) {
+          watcher.notifySkipped += 1
+          return false
+        }
+        queueBusyNotice(text, options)
         return false
       }
       // At most one companion notice may wait: drop the older queued ones so a
-      // finished turn never reads three stale "look now" messages in a row.
+      // finished turn never reads three stale "look now" messages in a row. What
+      // the older ones were about is merged into this message below instead of
+      // disappearing.
       const inbox = agent.inbox
+      const squeezed = []
       if (inbox && typeof inbox.remove === 'function' && Array.isArray(inbox.nextTurn)) {
         for (const message of inbox.nextTurn) {
           if (!message || !message.source || message.source.kind !== 'game-companion') continue
+          const older = noticeTextOf(message)
+          if (older !== '') squeezed.push(older)
           try {
             inbox.remove(message.id)
             pendingDeliveries.drop(message.id)
@@ -5281,9 +5751,16 @@ export function apply(ctx, rawConfig) {
           }
         }
       }
+      let body = text
+      let bodyWithImage = options.textWithImage
+      if (squeezed.length > 0) {
+        const note = '\n（刚才还提到：' + squeezed.slice(-2).map((line) => line.split('\n')[0].slice(0, 80)).join(' / ') + '）'
+        body += note
+        if (typeof bodyWithImage === 'string') bodyWithImage += note
+      }
       const built = options.withImage === true
-        ? await wakeContent(text, options.textWithImage, options.framePath)
-        : { parts: [{ type: 'text', text }], attached: false }
+        ? await wakeContent(body, bodyWithImage, options.framePath)
+        : { parts: [{ type: 'text', text: body }], attached: false }
       // The agent API stores this object verbatim as the surface `user/message`
       // event, and the persistence reader refuses a message without a stable
       // identity. Always pass a complete user message, never a bare content bag.
@@ -5421,8 +5898,11 @@ export function apply(ctx, rawConfig) {
     if (wrapUp) bits.push('【收尾】结局后已回到标题/菜单')
     if (info && typeof info.ratio === 'number') {
       // Name the kind: "换镜 41%" and "局部变化 5%" deserve different reactions,
-      // and the wake prompt only carries this one prefix.
-      const label = typeof info.kind === 'string' && info.kind !== '' ? kindLabel(info.kind) : '画面变化'
+      // and the wake prompt only carries this one prefix. A long-baseline event
+      // is a slow fade/pan: call it 渐变 instead of claiming a cut.
+      const label = info.drift === true
+        ? '渐变'
+        : (typeof info.kind === 'string' && info.kind !== '' ? kindLabel(info.kind) : '画面变化')
       bits.push(label + ' ' + (info.ratio * 100).toFixed(1) + '%')
       if (info.kind === 'cut' && Number(info.cuts) > 0) bits.push('本段第 ' + Number(info.cuts) + ' 次换镜')
     }
@@ -5914,6 +6394,15 @@ export function apply(ctx, rawConfig) {
       if (!heard.lowConfidence) maybeRecordNarrativeClue(text, speechEvidence, at, 'asr')
     }
     watcher.queue.add('speech', { text, at, ...heard })
+    // ASR is the channel that kept working through the 89-second picture gap:
+    // the confession was read aloud while no frame changed at all.
+    if (!heard.lowConfidence) {
+      noteTextForWake(text, at, 'asr', {
+        confidence: heard.confidence,
+        emotion: heard.emotion,
+        evId: speechEvidence,
+      })
+    }
     // Puzzle mode keeps a coarse tension estimate so a tense scene slows the
     // clue notices down instead of muting them.
     if (puzzleMode() && observedAudioTrusted()) {
@@ -6527,6 +7016,7 @@ export function apply(ctx, rawConfig) {
         ratio: change.ratio,
         change: change.kind,
         cuts: watcher.cuts,
+        ...(change.drift === true ? { drift: true } : {}),
         text: (change.ratio * 100).toFixed(1) + '%',
       })
     }
@@ -6655,6 +7145,30 @@ export function apply(ctx, rawConfig) {
    * flash is undone retroactively, and only a real picture change reaches
    * `maybeNotify`.
    */
+  /**
+   * Turn a long-baseline diff into a change the normal pipeline understands.
+   *
+   * The pairwise diff stayed below the threshold, so the caller would have
+   * returned early; the long baseline says the screen did change over several
+   * seconds (a fade, a slow pan, lights coming up). The event is raised at most
+   * once a second and the usual `minGapMs`/notify gates still apply, so a long
+   * fade costs one wake, not one per sample.
+   *
+   * @param {object} frame
+   * @param {number} threshold
+   * @returns {{ratio: number, rows: number[]|null, ageMs: number}|null}
+   */
+  function driftChangeOf(frame, threshold) {
+    const ratio = Number(frame.longDiff)
+    if (!Number.isFinite(ratio) || ratio < threshold) return null
+    const ageMs = Number(frame.longAgeMs) || 0
+    if (ageMs < changeDriftSec() * 1000 - 500) return null
+    const now = Date.now()
+    if (now - watcher.lastDriftAt < 1000) return null
+    watcher.lastDriftAt = now
+    return { ratio, rows: Array.isArray(frame.longRows) ? frame.longRows : null, ageMs }
+  }
+
   async function onAgentFrame(frame) {
     noteCapture(frame)
     const token = captureToken()
@@ -6665,15 +7179,21 @@ export function apply(ctx, rawConfig) {
     watcher.lastRatio = frame.diff
     if (!watcher.running || agentState.saving) return
     maybeSampleFacts(Date.now())
-    if (!boxChanged && frame.diff < watcher.settings.changeThreshold) return
-    const rows = Array.isArray(frame.rows) ? frame.rows : null
+    const threshold = watcher.settings.changeThreshold
+    // A slow fade / gradual pan never crosses the pairwise threshold. Compare
+    // against the sampled grid a few seconds back (published by the WGC backend);
+    // only reach for it when the pairwise diff itself stayed quiet.
+    const drift = changeDrift() && !boxChanged && frame.diff < threshold ? driftChangeOf(frame, threshold) : null
+    if (!boxChanged && drift === null && frame.diff < threshold) return
+    const rows = drift !== null ? drift.rows : (Array.isArray(frame.rows) ? frame.rows : null)
     const change = classifySample({
-      ratio: frame.diff,
+      ratio: drift !== null ? drift.ratio : frame.diff,
       rowCounts: rows,
       cols: Number(frame.cols) || GRID_COLS,
       rows: rows !== null && rows.length > 0 ? rows.length : GRID_ROWS,
-      back: typeof frame.back === 'number' ? frame.back : null,
+      back: drift !== null ? null : (typeof frame.back === 'number' ? frame.back : null),
     })
+    if (drift !== null) change.drift = true
     // Declared before the flash branch: the scare call once sat above this line,
     // which is a temporal-dead-zone ReferenceError on the first white flash. It
     // escaped as an unhandled rejection and killed the Host (round 7, 2026-12-05
@@ -6692,7 +7212,7 @@ export function apply(ctx, rawConfig) {
     }
     if (!boxChanged && now - watcher.lastEventAt < watcher.settings.minGapMs) return
     watcher.lastEventAt = now
-    if (!boxChanged && change.kind === 'overlay') {
+    if (!boxChanged && drift === null && change.kind === 'overlay') {
       recordMotion(change, null)
       kickOcr(now)
       return
@@ -6720,7 +7240,7 @@ export function apply(ctx, rawConfig) {
       if (watcher.frames.length > frameHistory()) watcher.frames.splice(0, watcher.frames.length - frameHistory())
       // The timeline got the event either way; only a cut or a big move is worth
       // interrupting the player for.
-      if (!boxChanged && shouldWakeWithCriteria(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts, frame: record.path, sampledAt: record.at }), 'wake')
+      if (!boxChanged && shouldWakeWithCriteria(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts, drift: change.drift === true, frame: record.path, sampledAt: record.at }), 'wake')
       await pruneFrames(framesDir(), keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
     } catch (error) {
       watcher.error = error instanceof Error ? error.message : String(error)
@@ -7300,6 +7820,7 @@ export function apply(ctx, rawConfig) {
     watcher.wrapUpSent = false
     watcher.lastWakeScreen = ''
     watcher.lastWakeScreenAt = 0
+    resetTextWakeState()
     watcher.recentScreenLines = []
     watcher.petSaid = 0
     watcher.petLastText = ''
@@ -8996,7 +9517,7 @@ export function apply(ctx, rawConfig) {
           value.values?.retentionPreset && value.values.retentionPreset !== RETENTION_CUSTOM
             ? `保留：${retentionMinutes(value.values.retentionPreset)} 分钟档（磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条）· OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`
             : `保留：自定义 · 磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条 · OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`,
-          `唤醒：${value.values?.autoNotify ? '开' : '关'} · ${WAKE_PROMPT_PRESETS[value.values?.wakePromptPreset]?.label || (value.values?.useCustomWakePrompt ? '自定义' : '搭子')}提示词${value.values?.wakePromptPreset === 'custom' && value.values?.wakePrompt ? '（' + String(value.values.wakePrompt).slice(0, 24) + '…）' : ''} · 实际 ${String(value.values?.wakePromptEffective ?? '').length} 字 · 间隔 ${Math.round(notifyMinGapMs() / 1000)} 秒${value.values?.shadowMode ? ' · 全局影子运行（不发）' : ''}`,
+          `唤醒：${value.values?.autoNotify ? '开' : '关'} · ${WAKE_PROMPT_PRESETS[value.values?.wakePromptPreset]?.label || (value.values?.useCustomWakePrompt ? '自定义' : '搭子')}提示词${value.values?.wakePromptPreset === 'custom' && value.values?.wakePrompt ? '（' + String(value.values.wakePrompt).slice(0, 24) + '…）' : ''} · 实际 ${String(value.values?.wakePromptEffective ?? '').length} 字 · 间隔 ${Math.round(notifyMinGapMs() / 1000)} 秒${value.values?.shadowMode ? ' · 全局影子运行（不发）' : ''} · 文本唤醒 ${value.values?.textWakeEnabled === false ? '关' : '开'}（阈值 ${value.values?.textWakeMinScore ?? 45}、间隔 ${value.values?.textWakeGapSec ?? 60} 秒、${value.values?.textWakeMaxPer10Min ?? 6} 条/10 分钟）${value.values?.changeDrift === false ? '' : ' · 长基线 ' + (value.values?.changeDriftSec ?? 4) + ' 秒'}${value.values?.wakeMergeWhileBusy === false ? '' : ' · 忙时合并'}`,
           `语音进唤醒 ${value.values?.wakeSpeechSec ?? '?'} 秒 / ${value.values?.wakeSpeechLines ?? '?'} 句 · 播报上限 ${value.values?.wakeMaxChars ?? '?'} 字 · OCR band ${value.values?.ocrBandRect ? value.values.ocrBandRect : (value.values?.ocrBandTop ?? '?') + '~' + (value.values?.ocrBandBottom ?? '?')} · 遮罩 ${JSON.stringify(value.values?.maskWindows ?? '')} · 锁窗 ${value.values?.lockWindow ? '开' : '关'} · 热词 ${(value.values?.asrHotwords || '(空)').slice(0, 40)}${value.values?.asrHotwordsByVideo ? '（按视频）' : ''} · 置信度 ≥${value.values?.asrMinConfidence ?? 0.55}`,
           `听觉：情绪打标 ${value.values?.asrTags === false ? '关' : '开'} · 声音事件 ${value.values?.asrSounds === false ? '关' : '开'} · 静音判定 ${value.values?.asrVad ?? 'auto'} · 编造过滤 ${value.values?.asrArtifactFilter === false ? '关' : '开'}`,
         ]
@@ -9024,6 +9545,17 @@ export function apply(ctx, rawConfig) {
         ocrBatchSize: ocrBatchSize(),
         muteAfter: muteAfter(),
         autoNotify: autoNotify(),
+        changeDrift: changeDrift(),
+        changeDriftSec: changeDriftSec(),
+        textWakeEnabled: textWakeEnabled(),
+        textWakeMinScore: textWakeMinScore(),
+        textWakeGapSec: textWakeGapSec(),
+        textWakeMaxPer10Min: textWakeMaxPer10Min(),
+        textWakeKinds: String(readOption(config, 'textWakeKinds', TEXT_WAKE_DEFAULTS.kinds) || ''),
+        textWakeStaticSec: textWakeStaticSec(),
+        textWakeDedupeSec: textWakeDedupeSec(),
+        textWakeShadow: textWakeShadow(),
+        wakeMergeWhileBusy: wakeMergeWhileBusy(),
         wakePromptPreset: wakePromptPreset(),
         useCustomWakePrompt: useCustomWakePrompt(),
         wakePrompt: customWakePrompt(),
@@ -9143,6 +9675,8 @@ export function apply(ctx, rawConfig) {
       if (typeof args.processName === 'string') patch.processName = args.processName
       if (typeof args.intervalMs === 'number') patch.intervalMs = Math.round(numberOption(args.intervalMs, 500, 60000, 1500))
       if (typeof args.changeThreshold === 'number') patch.changeThreshold = numberOption(args.changeThreshold, 0.001, 1, 0.03)
+      if (typeof args.changeDrift === 'boolean') patch.changeDrift = args.changeDrift
+      if (typeof args.changeDriftSec === 'number') patch.changeDriftSec = Math.round(numberOption(args.changeDriftSec, 3, 5, 4))
       if (typeof args.keepFrames === 'number') patch.keepFrames = Math.round(numberOption(args.keepFrames, 1, 4500, 60))
       if (typeof args.frameHistory === 'number') patch.frameHistory = Math.round(numberOption(args.frameHistory, 2, 4500, 60))
       if (typeof args.eventCapacity === 'number') patch.eventCapacity = Math.round(numberOption(args.eventCapacity, 50, 9000, 500))
@@ -9158,6 +9692,18 @@ export function apply(ctx, rawConfig) {
       if (typeof args.ocrBatchSize === 'number') patch.ocrBatchSize = Math.round(numberOption(args.ocrBatchSize, 1, 6, 3))
       if (typeof args.muteAfter === 'number') patch.muteAfter = Math.round(numberOption(args.muteAfter, 2, 20, 3))
       if (typeof args.autoNotify === 'boolean') patch.autoNotify = args.autoNotify
+      if (typeof args.textWakeEnabled === 'boolean') patch.textWakeEnabled = args.textWakeEnabled
+      if (typeof args.textWakeMinScore === 'number') patch.textWakeMinScore = Math.round(numberOption(args.textWakeMinScore, 20, 100, TEXT_WAKE_DEFAULTS.minScore))
+      if (typeof args.textWakeGapSec === 'number') patch.textWakeGapSec = Math.round(numberOption(args.textWakeGapSec, 15, 600, TEXT_WAKE_DEFAULTS.gapSec))
+      if (typeof args.textWakeMaxPer10Min === 'number') patch.textWakeMaxPer10Min = Math.round(numberOption(args.textWakeMaxPer10Min, 0, 30, TEXT_WAKE_DEFAULTS.maxPer10Min))
+      if (typeof args.textWakeKinds === 'string') {
+        const kinds = args.textWakeKinds.split(',').map((kind) => kind.trim().toLowerCase()).filter((kind) => ['ocr', 'clue', 'asr'].includes(kind))
+        patch.textWakeKinds = [...new Set(kinds)].join(',') || TEXT_WAKE_DEFAULTS.kinds
+      }
+      if (typeof args.textWakeStaticSec === 'number') patch.textWakeStaticSec = Math.round(numberOption(args.textWakeStaticSec, 0, 120, TEXT_WAKE_DEFAULTS.staticSec))
+      if (typeof args.textWakeDedupeSec === 'number') patch.textWakeDedupeSec = Math.round(numberOption(args.textWakeDedupeSec, 30, 600, TEXT_WAKE_DEFAULTS.dedupeSec))
+      if (typeof args.textWakeShadow === 'boolean') patch.textWakeShadow = args.textWakeShadow
+      if (typeof args.wakeMergeWhileBusy === 'boolean') patch.wakeMergeWhileBusy = args.wakeMergeWhileBusy
       if (['buddy', 'narrator', 'custom'].includes(args.wakePromptPreset)) {
         patch.wakePromptPreset = args.wakePromptPreset
         patch.useCustomWakePrompt = args.wakePromptPreset === 'custom'
@@ -9260,7 +9806,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.puzzleShareQuota === 'boolean') patch.puzzleShareQuota = args.puzzleShareQuota
       if (typeof args.puzzleTotalWritesPer10Min === 'number') patch.puzzleTotalWritesPer10Min = Math.round(numberOption(args.puzzleTotalWritesPer10Min, 1, 200, 20))
       if (Object.keys(patch).length === 0) {
-        throw new Error('nothing to set: pass captureMode, windowCaptureBackend, windowTitle, processName, standalonePort, standaloneToken, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, shadowMode, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, captureRect, autoVideoBox, videoBoxIntervalSec, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota or puzzleTotalWritesPer10Min')
+        throw new Error('nothing to set: pass captureMode, windowCaptureBackend, windowTitle, processName, standalonePort, standaloneToken, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, textWakeEnabled, textWakeMinScore, textWakeGapSec, textWakeMaxPer10Min, textWakeKinds, textWakeStaticSec, textWakeDedupeSec, textWakeShadow, wakeMergeWhileBusy, changeDrift, changeDriftSec, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, shadowMode, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, captureRect, autoVideoBox, videoBoxIntervalSec, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota or puzzleTotalWritesPer10Min')
       }
 
       const editor = ctx.get('configEditor')

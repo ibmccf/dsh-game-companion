@@ -351,6 +351,13 @@ bench/                    语料回放基准（漏报/误报/污染/自听），
 | `memoryWritesPer10Min` | 3 | 每 10 分钟最多新增几条记忆 |
 | `autoNotify` | `false` | 打开才会主动唤醒 |
 | `notifyMinGapMs` | 45000 | 两条提醒的最小间隔（0 = 不限） |
+| `textWakeEnabled` | `true` | 画面不变、但字幕/线索/语音有内容时也唤醒（只读已有文本，不额外截图） |
+| `textWakeMinScore` | 45 | 文本唤醒的信息量分数线（20–100） |
+| `textWakeGapSec` | 30 | 两条文本唤醒的最小间隔（15–600 秒） |
+| `textWakeMaxPer10Min` | 6 | 每 10 分钟文本唤醒条数上限（0 = 不限，独立于画面唤醒配额） |
+| `textWakeStaticSec` | 20 | 画面唤醒后文本通道先静默多少秒 |
+| `changeDrift` / `changeDriftSec` | `true` / 4 | 长基线 diff：与 3–5 秒前的网格比较，捕捉渐亮/渐暗/缓慢推镜 |
+| `wakeMergeWhileBusy` | `true` | 目标会话忙时把唤醒合并成一条、队列排空后补发，而不是丢弃 |
 | `petBackend` | `off` | `off` / `dsh-pet` / `webhook` / `standalone`（独立桌宠 standalone-pet） |
 | `standalonePort` | 17890 | 独立桌宠端口（只监听 127.0.0.1） |
 | `standaloneToken` | `''` | 独立桌宠配对令牌；留空自动读取 `%LOCALAPPDATA%\dsh-standalone-pet\config.json` |

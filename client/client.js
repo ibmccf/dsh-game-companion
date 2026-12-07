@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'captureRect', 'autoVideoBox', 'videoBoxIntervalSec', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'standalonePort', 'standaloneToken', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min', 'petSplitSegments', 'banterPace', 'memoryFactsPerCharacter', 'audioChannels', 'changeLocalCut', 'changeAreaCut', 'sceneRegions', 'sceneIconMap', 'visionVlm', 'visionVlmModel', 'visionVlmMaxPer10Min', 'visionVlmPort']
+    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'captureRect', 'autoVideoBox', 'videoBoxIntervalSec', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'textWakeEnabled', 'textWakeMinScore', 'textWakeGapSec', 'textWakeMaxPer10Min', 'textWakeStaticSec', 'changeDrift', 'changeDriftSec', 'wakeMergeWhileBusy', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'standalonePort', 'standaloneToken', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min', 'petSplitSegments', 'banterPace', 'memoryFactsPerCharacter', 'audioChannels', 'changeLocalCut', 'changeAreaCut', 'sceneRegions', 'sceneIconMap', 'visionVlm', 'visionVlmModel', 'visionVlmMaxPer10Min', 'visionVlmPort']
 
     /**
      * Only the preset labels live here. The preview text is whatever the Host
@@ -1570,6 +1570,77 @@ window.__ModuleLoader__.load({
 
         draft.values.autoNotify === true
           ? h(Row, {
+            label: '台词/线索也提醒',
+            hint: '画面几乎没有变化、但台词或线索讲到要紧处时也唤醒我：从已经读到的字幕、线索和语音里打分，够分才叫一次，不额外截图。关掉就退回只看画面变化。',
+          },
+            h('label', {
+              style: {
+                display: 'flex', alignItems: 'center', gap: '8px',
+                fontSize: '13px', color: text.primary, cursor: disabled ? 'default' : 'pointer',
+              },
+            },
+              h('input', {
+                type: 'checkbox',
+                checked: draft.values.textWakeEnabled !== false,
+                disabled,
+                onChange: (event) => update('textWakeEnabled', event.target.checked),
+              }),
+              '画面不动、台词有信息也叫醒我',
+            )) : null,
+        draft.values.autoNotify === true && draft.values.textWakeEnabled !== false
+          ? h(Row, {
+            label: '文本唤醒的节奏',
+            hint: '分数 20–100：线索数字、告别、死亡这类词得分高，普通寒暄不到线。间隔默认 30 秒（15–600）；每 10 分钟条数填 0 表示不限；静默指画面唤醒后先让位多少秒。',
+          },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', maxWidth: '560px' } },
+              h('input', {
+                type: 'number',
+                min: 20,
+                max: 100,
+                step: 5,
+                value: String(draft.values.textWakeMinScore ?? 45),
+                disabled,
+                onChange: (event) => update('textWakeMinScore', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '分；间隔'),
+              h('input', {
+                type: 'number',
+                min: 15,
+                max: 600,
+                step: 5,
+                value: String(draft.values.textWakeGapSec ?? 30),
+                disabled,
+                onChange: (event) => update('textWakeGapSec', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '秒；每 10 分钟最多'),
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 30,
+                step: 1,
+                value: String(draft.values.textWakeMaxPer10Min ?? 6),
+                disabled,
+                onChange: (event) => update('textWakeMaxPer10Min', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '条；画面唤醒后静默'),
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 120,
+                step: 5,
+                value: String(draft.values.textWakeStaticSec ?? 20),
+                disabled,
+                onChange: (event) => update('textWakeStaticSec', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '秒')))
+          : null,
+
+        draft.values.autoNotify === true
+          ? h(Row, {
             label: '唤醒时附带画面',
             hint: '把当前帧直接放进唤醒消息，我睁眼就能看，省掉一次 game_look 往返（约 1–2 秒）；关掉则退回“先看图再看”。',
           },
@@ -2549,6 +2620,14 @@ window.__ModuleLoader__.load({
       if (!Number.isFinite(next.wakeSpeechSec)) next.wakeSpeechSec = 15
       if (!Number.isFinite(next.wakeSpeechLines)) next.wakeSpeechLines = 4
       if (next.autoNotify === undefined) next.autoNotify = false
+      if (next.textWakeEnabled === undefined) next.textWakeEnabled = true
+      if (!Number.isFinite(next.textWakeMinScore)) next.textWakeMinScore = 45
+      if (!Number.isFinite(next.textWakeGapSec)) next.textWakeGapSec = 30
+      if (!Number.isFinite(next.textWakeMaxPer10Min)) next.textWakeMaxPer10Min = 6
+      if (!Number.isFinite(next.textWakeStaticSec)) next.textWakeStaticSec = 20
+      if (next.changeDrift === undefined) next.changeDrift = true
+      if (!Number.isFinite(next.changeDriftSec)) next.changeDriftSec = 4
+      if (next.wakeMergeWhileBusy === undefined) next.wakeMergeWhileBusy = true
       if (next.notifyMinGapMs === undefined) next.notifyMinGapMs = 45000
       if (next.notifyUnlimited === undefined) next.notifyUnlimited = false
       if (!Number.isFinite(next.notifyMaxPer10Min)) next.notifyMaxPer10Min = 10
@@ -2702,6 +2781,14 @@ window.__ModuleLoader__.load({
         if (key === 'wakeSpeechSec') value = clamp(Number(value), 5, 120, 15)
         if (key === 'wakeSpeechLines') value = clamp(Number(value), 1, 10, 4)
         if (key === 'autoNotify') value = value === true
+        if (key === 'textWakeEnabled') value = value !== false
+        if (key === 'textWakeMinScore') value = clamp(Number(value), 20, 100, 45)
+        if (key === 'textWakeGapSec') value = clamp(Number(value), 15, 600, 30)
+        if (key === 'textWakeMaxPer10Min') value = clamp(Number(value), 0, 30, 6)
+        if (key === 'textWakeStaticSec') value = clamp(Number(value), 0, 120, 20)
+        if (key === 'changeDrift') value = value !== false
+        if (key === 'changeDriftSec') value = clamp(Number(value), 3, 5, 4)
+        if (key === 'wakeMergeWhileBusy') value = value !== false
         if (key === 'keepFrames') value = clamp(Number(value), 1, 4500, 60)
         if (key === 'frameHistory') value = clamp(Number(value), 2, 4500, 60)
         if (key === 'eventCapacity') value = clamp(Number(value), 50, 9000, 500)
