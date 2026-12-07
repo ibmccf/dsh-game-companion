@@ -36,7 +36,9 @@ test('channels, scene facts and the small VLM are wired but off by default', () 
   assert.match(source, /if \(!config\.enabled\) return null/)
 })
 
-test('the standalone pet gets an explicit emotion', () => {
-  assert.match(source, /tagToEmotion\(tagged\.tag\)\?\.standalone/)
+test('the standalone pet gets an explicit emotion and expression', () => {
+  // B1 moved the tag lookup into one value so emotion and expression cannot drift.
+  assert.match(source, /const mood = tagToEmotion\(tagged\.tag\)/)
+  assert.match(source, /expression: options\.expression \|\| null/)
   assert.match(source, /emotion: options\.emotion \|\| null/)
 })

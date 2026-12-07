@@ -393,8 +393,7 @@ const rhythmTree = render(() => tab.component(), false)
 const rhythmText = (node) => collectText(node).some(t => typeof t === 'string' && t.includes('攒够就说'))
 const rhythmSelect = findAll(rhythmTree, 'select').find(rhythmText)
 if (!rhythmSelect) throw new Error('banter rhythm select missing')
-const isScoreInput = (node) => Boolean(node.props) && node.props.type === 'number' && node.props.min === 20 && node.props.max === 100
-console.log('DEBUG', JSON.stringify(findAll(rhythmTree, 'input').filter(isScoreInput).map((n) => ({ v: n.props.value, l: n.props['aria-label'], min: n.props.min, max: n.props.max }))))
+const isScoreInput = (node) => Boolean(node.props) && node.props['aria-label'] === '开腔门槛'
 const noScoreInput = findAll(rhythmTree, 'input').every(node => !isScoreInput(node))
 rhythmSelect.props.onChange({ target: { value: 'events' } })
 const eventsTree = render(() => tab.component(), false)

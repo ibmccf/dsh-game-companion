@@ -2509,6 +2509,7 @@ window.__ModuleLoader__.load({
                       min: 20,
                       max: 100,
                       step: 5,
+                      'aria-label': '开腔门槛',
                       value: String(draft.values.banterMinScore ?? 50),
                       disabled,
                       onChange: (event) => update('banterMinScore', Number(event.target.value)),
