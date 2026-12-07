@@ -352,6 +352,36 @@ test('kind mapping covers the six app kinds and sanitizes unknown values', async
   assert.deepEqual(stub.captured.messages.map((message) => message.kind), mapping.map((pair) => pair[1]))
 })
 
+test('a bubbleShown emitted before the HTTP reply is still found', async (t) => {
+  const stub = await startStub(t, {
+    onMessage: (body, send) => send(200, {
+      accepted: true,
+      messageId: body.messageId,
+      streamId: body.streamId,
+      generation: body.generation,
+      status: 'queued',
+      lastEventId: 10,
+    }),
+    onEvents: (after) => {
+      const messageId = stub.captured.messages[0]?.messageId
+      if (messageId === undefined) return { events: [], next: after, last: 10, cursorReset: false, count: 0 }
+      if (after >= 10) return { events: [], next: after, last: 10, cursorReset: false, count: 0 }
+      return {
+        events: [{ id: 9, ts: 3333, type: 'bubbleShown', messageId }],
+        next: 10,
+        last: 10,
+        cursorReset: false,
+        count: 1,
+      }
+    },
+  })
+  const backend = createPetBackend({ kind: 'standalone', port: stub.port, token: stub.token, timeoutMs: 500 })
+  const result = await backend.say({ text: '回声时序' })
+  const delivery = await backend.waitForDelivery(result, { timeoutMs: 600, intervalMs: 10, needSpeech: false })
+  assert.equal(delivery.ok, true, 'the cursor past the event must not hide the bubbleShown')
+  assert.equal(delivery.shownAt, 3333)
+})
+
 test('an app-side invalid-kind rejection is surfaced, not retried', async (t) => {
   const stub = await startStub(t, {
     onMessage: (body, send) => send(400, { ok: false, error: 'invalid-kind', detail: 'unknown kind' }),
