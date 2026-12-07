@@ -95,16 +95,18 @@ namespace DshPet
                 using (PetPackRuntime runtime = new PetPackRuntime(renderPack))
                 {
                     System.Collections.Generic.List<string> written = new System.Collections.Generic.List<string>();
-                    string[] moments = new string[] { "idle", "speaking" };
+                    string[] moments = new string[] { "idle", "speaking", "blink" };
                     for (int m = 0; m < moments.Length; m++)
                     {
                         bool speaking = moments[m] == "speaking";
+                        // 7800 ms is the first blink for a run whose first frame is
+                        // drawn at 5000 ms (next blink = now + 2800).
                         using (System.Drawing.Bitmap frame = new System.Drawing.Bitmap(256, 256, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
                         {
                             using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(frame))
                             {
                                 g.Clear(System.Drawing.Color.Transparent);
-                                runtime.Compose(g, new System.Drawing.Rectangle(0, 0, 256, 256), "surprised", speaking, 5000 + m * 400);
+                                runtime.Compose(g, new System.Drawing.Rectangle(0, 0, 256, 256), "surprised", speaking, moments[m] == "blink" ? 7800 : 5000 + m * 400);
                             }
                             string outPath = System.IO.Path.GetFullPath(prefix + "-" + moments[m] + ".png");
                             string outDir = System.IO.Path.GetDirectoryName(outPath);

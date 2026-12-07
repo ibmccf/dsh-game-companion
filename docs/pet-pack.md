@@ -61,7 +61,7 @@ pet-app\dist\Pet.exe --validate-pack "pet-app\assets\placeholder-pack"
 | 占位包 | `pet-app/assets/placeholder-pack`：body 10 态、mouth 3 态、eyes 2 态，`--validate-pack` 返回 `ok:true` |
 | 缺文件 | 返回 `ok:false` + `layer body art missing: body/missing.png`，退出码 1 |
 | 目录不存在 | 返回 `ok:false` + `pack directory not found`，退出码 1 |
-| 无头渲染 | `Pet.exe --pack-render <pack> <prefix>` 合成两帧：本体取到表情色 (250,180,90)，口型 idle=(60,60,60) / speaking=(90,60,60)，眼睛在未到眨眼时刻保持 open |
+| 无头渲染 | `Pet.exe --pack-render <pack> <prefix>` 合成三帧：本体取到表情色 (250,180,90)；口型 idle=(60,60,60) / speaking=(90,60,60)；**眨眼帧眼睛变 (120,120,120)**（常态 open=(40,40,40)），证明眨眼状态机在无桌面环境下也能验证 |
 | 既有行为 | 桌宠自测 111/111 仍通过（素材包关闭时走内置图） |
 
 ## 4.1 真机协议验证（2026-12-07）
