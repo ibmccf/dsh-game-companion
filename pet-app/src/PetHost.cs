@@ -1,6 +1,5 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -25,6 +24,8 @@ namespace DshPet
         private bool _shuttingDown;
         private bool _settingsOpen;
         private long _testSpeechSeq;
+        private string _testSpeechMessageId;
+        private SettingsForm _settingsForm;
         private long _lastTraySync;
 
         private EventWaitHandle _signalShow;
@@ -38,7 +39,7 @@ namespace DshPet
             _cfg = cfg;
             _paths = paths;
             Log.Info("app", "data=" + paths.DataDir + " config=" + paths.ConfigFile + " audioDevices=" + Native.waveOutGetNumDevs().ToString(System.Globalization.CultureInfo.InvariantCulture));
-            ClickSound.Warmup();
+
             _quiet = quiet;
 
             _events = new EventStore(cfg.MaxEventHistory);
@@ -214,6 +215,7 @@ namespace DshPet
             try
             {
                 _core.Tick(now);
+                UpdateSpeechTestResult();
                 ApplyUiState(_core.GetUiState());
                 _window.ApplyVisual(_core.GetVisual(), now);
                 if (now - _lastTraySync > 900)
@@ -324,7 +326,9 @@ namespace DshPet
                 using (SettingsForm form = new SettingsForm(_cfg.Clone(), _paths))
                 {
                     form.TopMost = true;
+                    _settingsForm = form;
                     form.OnTestSpeech = TestSpeechFromDialog;
+                    form.PersistSettings = SaveSettingsFromDialog;
                     DialogResult result = form.ShowDialog();
                     if (result == DialogResult.OK && form.Result != null)
                     {
@@ -339,6 +343,8 @@ namespace DshPet
             finally
             {
                 _settingsOpen = false;
+                _settingsForm = null;
+                _testSpeechMessageId = null;
                 // A test may have swapped the live engine; put the saved one back
                 // unless ApplySettings already did (it configures speech itself).
                 try { _speech.Configure(_cfg.Speech); } catch { }
@@ -353,6 +359,7 @@ namespace DshPet
         private bool TestSpeechFromDialog(SpeechConfig draft, string text)
         {
             if (draft == null || string.IsNullOrEmpty(text)) return false;
+            draft.NormalizeCloudTimeout();
             try { _speech.Configure(draft); }
             catch (Exception ex)
             {
@@ -360,6 +367,7 @@ namespace DshPet
             }
             try
             {
+                ++_testSpeechSeq;
                 System.Collections.Generic.Dictionary<string, object> body =
                     new System.Collections.Generic.Dictionary<string, object>(StringComparer.Ordinal);
                 body["messageId"] = "test-" + Clock.UtcMs().ToString(System.Globalization.CultureInfo.InvariantCulture) + "-" + (_testSpeechSeq.ToString(System.Globalization.CultureInfo.InvariantCulture));
@@ -383,12 +391,35 @@ namespace DshPet
                     Log.Warn("host", "test speech not accepted: " + outcome.Error);
                     return false;
                 }
+                _testSpeechMessageId = validation.Message.MessageId;
                 return true;
             }
             catch (Exception ex)
             {
                 Log.Warn("host", "test speech failed: " + ex.GetType().Name);
                 return false;
+            }
+        }
+
+        private void UpdateSpeechTestResult()
+        {
+            if (_settingsForm == null || string.IsNullOrEmpty(_testSpeechMessageId)) return;
+            List<PetEvent> events = _events.Recent(24);
+            for (int i = events.Count - 1; i >= 0; i--)
+            {
+                PetEvent entry = events[i];
+                if (entry.MessageId != _testSpeechMessageId) continue;
+                if (entry.Type == "speechFailed" || entry.Type == "speechSkipped" || entry.Type == "dropped")
+                {
+                    _settingsForm.ShowSpeechTestStatus("语音未播放（" + entry.Reason + "）");
+                    _testSpeechMessageId = null;
+                    return;
+                }
+                if (entry.Type == "speechStarted")
+                {
+                    _settingsForm.ShowSpeechTestStatus("已开始播放");
+                    return;
+                }
             }
         }
 
@@ -404,6 +435,28 @@ namespace DshPet
                 OpenSettings();
             };
             _openSettingsTimer.Start();
+        }
+
+        private string SaveSettingsFromDialog(AppConfig updated)
+        {
+            try
+            {
+                updated.Profile = _cfg.Profile;
+                updated.InstallId = _cfg.InstallId;
+                updated.Token = _cfg.Token;
+                updated.PositionX = _cfg.PositionX;
+                updated.PositionY = _cfg.PositionY;
+                updated.Visible = _cfg.Visible;
+                updated.Muted = _cfg.Muted;
+                updated.PetMoveMode = _cfg.PetMoveMode;
+                updated.Save(_paths.ConfigFile);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Log.Error("config", "settings save failed: " + ex.GetType().Name);
+                return "无法保存配置。\r\n" + _paths.ConfigFile + "\r\n" + ex.Message;
+            }
         }
 
         private void ApplySettings(AppConfig updated)
@@ -444,11 +497,36 @@ namespace DshPet
         {
             try
             {
-                Process.Start("explorer.exe", "\"" + _paths.LogDir + "\"");
+                using (Form viewer = new Form())
+                using (TextBox text = new TextBox())
+                {
+                    viewer.Text = "桌宠日志 · " + _paths.LogFile;
+                    viewer.Width = 850;
+                    viewer.Height = 520;
+                    viewer.StartPosition = FormStartPosition.CenterScreen;
+                    viewer.TopMost = true;
+                    text.Dock = DockStyle.Fill;
+                    text.Multiline = true;
+                    text.ReadOnly = true;
+                    text.WordWrap = false;
+                    text.ScrollBars = ScrollBars.Both;
+                    using (System.IO.FileStream stream = new System.IO.FileStream(_paths.LogFile, System.IO.FileMode.Open,
+                        System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete))
+                    using (System.IO.StreamReader reader = new System.IO.StreamReader(stream))
+                    {
+                        stream.Seek(Math.Max(0, stream.Length - 256 * 1024), System.IO.SeekOrigin.Begin);
+                        text.Text = reader.ReadToEnd();
+                    }
+                    viewer.Controls.Add(text);
+                    viewer.Shown += delegate { text.SelectionStart = text.TextLength; text.ScrollToCaret(); };
+                    viewer.ShowDialog();
+                }
             }
             catch (Exception ex)
             {
-                Log.Warn("host", "cannot open log dir: " + ex.GetType().Name);
+                Log.Warn("host", "cannot read log: " + ex.GetType().Name);
+                MessageBox.Show("无法读取日志。\r\n" + _paths.LogFile + "\r\n" + ex.Message,
+                    "桌宠日志", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 

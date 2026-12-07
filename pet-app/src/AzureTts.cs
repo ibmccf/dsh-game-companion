@@ -27,64 +27,61 @@ namespace DshPet
 
         private const int SND_ASYNC = 0x0001;
         private const int SND_NODEFAULT = 0x0002;
-        private const int SND_FILENAME = 0x00020000;
-        private const int SND_PURGE = 0x0040;
+        private const int SND_MEMORY = 0x0004;
+        private const int SND_NOSTOP = 0x0010;
+        private static GCHandle _voiceBuffer;
+        private static readonly object PlaybackGate = new object();
 
-        [DllImport("winmm.dll", CharSet = CharSet.Unicode)]
-        private static extern bool PlaySound(string sound, IntPtr module, int flags);
+        [DllImport("winmm.dll", EntryPoint = "PlaySoundW")]
+        private static extern bool PlaySoundBuffer(IntPtr sound, IntPtr module, int flags);
 
-        /// <summary>Hard-stop whatever PlaySound is currently playing.</summary>
-        public static void StopPlayback()
+        internal static bool PlayClick(IntPtr data)
         {
-            try { PlaySound(null, IntPtr.Zero, SND_PURGE); } catch { }
-        }
-
-        /// <summary>Play a WAV asynchronously; StopPlayback or the next Play ends it.</summary>
-        public static bool Play(string path)
-        {
-            try { return PlaySound(path, IntPtr.Zero, SND_FILENAME | SND_ASYNC | SND_NODEFAULT); }
+            try { return PlaySoundBuffer(data, IntPtr.Zero, SND_MEMORY | SND_NODEFAULT | SND_NOSTOP); }
             catch { return false; }
         }
 
-        /// <summary>Where rendered lines are kept between runs.</summary>
+        internal static bool PlayVoice(byte[] wav)
+        {
+            lock (PlaybackGate)
+            {
+                StopVoiceBuffer();
+                GCHandle pin = GCHandle.Alloc(wav, GCHandleType.Pinned);
+                try
+                {
+                    if (!PlaySoundBuffer(pin.AddrOfPinnedObject(), IntPtr.Zero, SND_MEMORY | SND_ASYNC | SND_NODEFAULT)) return false;
+                    _voiceBuffer = pin;
+                    return true;
+                }
+                finally { if (!_voiceBuffer.IsAllocated) pin.Free(); }
+            }
+        }
+
+        private static void StopVoiceBuffer()
+        {
+            if (!_voiceBuffer.IsAllocated) return;
+            PlaySoundBuffer(IntPtr.Zero, IntPtr.Zero, 0);
+            _voiceBuffer.Free();
+        }
+
+        public static void StopPlayback()
+        {
+            lock (PlaybackGate) { StopVoiceBuffer(); }
+        }
+
+        internal static string DataDir;
+
+        /// <summary>Optional cache under the active profile.</summary>
         public static string CacheDir()
         {
             // DSH_PET_TTS_CACHE exists for tests and CI: a sandboxed run cannot
             // create folders under %LOCALAPPDATA%, and the cache must still work.
             string overrideDir = Environment.GetEnvironmentVariable("DSH_PET_TTS_CACHE");
-            if (!string.IsNullOrEmpty(overrideDir) && Usable(overrideDir)) return overrideDir;
+            if (!string.IsNullOrEmpty(overrideDir) && AppPaths.Writable(overrideDir)) return overrideDir;
 
-            string root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (!string.IsNullOrEmpty(root))
-            {
-                string dir = Path.Combine(Path.Combine(root, "dsh-standalone-pet"), "tts-cache");
-                if (Usable(dir)) return dir;
-            }
-            // A locked-down profile can refuse %LOCALAPPDATA%; the temp folder is
-            // the next best thing and keeps the click sound working.
-            string fallback = Path.Combine(Path.GetTempPath(), "dsh-standalone-pet-tts-cache");
-            Usable(fallback);
-            return fallback;
-        }
-
-        /// <summary>True when a probe file can actually be written there.</summary>
-        private static bool Usable(string dir)
-        {
-            try
-            {
-                Directory.CreateDirectory(dir);
-                string probe = Path.Combine(dir, ".probe");
-                using (FileStream fs = new FileStream(probe, FileMode.Create, FileAccess.Write, FileShare.None))
-                {
-                    fs.WriteByte(0);
-                }
-                File.Delete(probe);
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
+            if (string.IsNullOrEmpty(DataDir)) return null;
+            string dir = Path.Combine(DataDir, "tts-cache");
+            return AppPaths.Writable(dir) ? dir : null;
         }
 
         /// <summary>Map the pet's emotion word onto an Azure style, degree and pitch.</summary>
@@ -112,7 +109,8 @@ namespace DshPet
                 byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(raw));
                 StringBuilder name = new StringBuilder(hash.Length * 2);
                 for (int i = 0; i < hash.Length; i++) name.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
-                return Path.Combine(CacheDir(), name.ToString() + ".wav");
+                string directory = CacheDir();
+                return directory == null ? null : Path.Combine(directory, name.ToString() + ".wav");
             }
         }
 
@@ -121,9 +119,9 @@ namespace DshPet
         /// failure; the caller then falls back to the local voice.
         /// </summary>
         public static bool Synthesize(string text, string voice, string style, string degree, string pitch,
-            string key, string region, int timeoutMs, out string path, out string error)
+            string key, string region, int timeoutMs, out byte[] audio, out string error)
         {
-            path = null;
+            audio = null;
             error = null;
             if (text == null) text = "";
             if (text.Trim() == "")
@@ -136,15 +134,20 @@ namespace DshPet
                 error = "no-key";
                 return false;
             }
-            if (string.IsNullOrEmpty(region)) region = DefaultRegion;
+            region = string.IsNullOrWhiteSpace(region) ? DefaultRegion : region.Trim().ToLowerInvariant();
+            if (!System.Text.RegularExpressions.Regex.IsMatch(region, "\\A[a-z][a-z0-9]{0,31}\\z"))
+            {
+                error = "azure-invalid-region";
+                return false;
+            }
 
             string cached = CachePath(voice, style, degree, pitch, text);
             try
             {
-                if (File.Exists(cached) && new FileInfo(cached).Length > 1024)
+                if (File.Exists(cached) && new FileInfo(cached).Length <= 8L * 1024 * 1024)
                 {
-                    path = cached;
-                    return true;
+                    audio = File.ReadAllBytes(cached);
+                    if (DurationMs(audio) > 0) return true;
                 }
             }
             catch { /* fall through to a fresh request */ }
@@ -183,27 +186,35 @@ namespace DshPet
                         error = "azure-http-" + status.ToString(CultureInfo.InvariantCulture);
                         return false;
                     }
-                    string tmp = cached + ".part";
                     using (Stream rs = response.GetResponseStream())
-                    using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                    using (MemoryStream buffer = new MemoryStream())
                     {
-                        byte[] buffer = new byte[16384];
-                        int read;
-                        while (rs != null && (read = rs.Read(buffer, 0, buffer.Length)) > 0)
+                        byte[] chunk = new byte[16384];
+                        int count;
+                        while (rs != null && (count = rs.Read(chunk, 0, chunk.Length)) > 0)
                         {
-                            fs.Write(buffer, 0, read);
-                            if (fs.Length > 8L * 1024L * 1024L) break;
+                            if (buffer.Length + count > 8L * 1024 * 1024)
+                            {
+                                error = "azure-audio-too-large";
+                                return false;
+                            }
+                            buffer.Write(chunk, 0, count);
                         }
+                        audio = buffer.ToArray();
                     }
-                    if (new FileInfo(tmp).Length < 1024)
+                    if (DurationMs(audio) <= 0)
                     {
-                        try { File.Delete(tmp); } catch { }
-                        error = "azure-empty-audio";
+                        error = "azure-invalid-audio";
                         return false;
                     }
-                    try { if (File.Exists(cached)) File.Delete(cached); } catch { }
-                    File.Move(tmp, cached);
-                    path = cached;
+                    try
+                    {
+                        if (cached != null)
+                        using (FileStream file = new FileStream(cached, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                            file.Write(audio, 0, audio.Length);
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
                     return true;
                 }
             }
@@ -250,11 +261,11 @@ namespace DshPet
         }
 
         /// <summary>Length of a PCM WAV in milliseconds; 0 when the header is not readable.</summary>
-        public static long DurationMs(string path)
+        public static long DurationMs(byte[] audio)
         {
             try
             {
-                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (MemoryStream fs = new MemoryStream(audio, false))
                 using (BinaryReader reader = new BinaryReader(fs))
                 {
                     if (fs.Length < 44) return 0;
@@ -268,7 +279,8 @@ namespace DshPet
                         string id = new string(reader.ReadChars(4));
                         int size = reader.ReadInt32();
                         long chunkStart = fs.Position;
-                        if (id == "fmt ")
+                        if (size < 0 || size > fs.Length - chunkStart) return 0;
+                        if (id == "fmt " && size >= 16)
                         {
                             reader.ReadInt16();          // audio format
                             reader.ReadInt16();          // channels

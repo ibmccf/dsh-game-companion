@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -14,6 +14,8 @@ namespace DshPet
         public string ConfigFile;
         public string LogDir;
         public string LogFile;
+        private string _migrationSource;
+        private string _previousConfig;
 
         public static AppPaths Create(string profile, string dataDirOverride)
         {
@@ -34,43 +36,29 @@ namespace DshPet
             {
                 dir = Path.Combine(root, "profiles", profile);
             }
-            // A profile can end up unwritable (antivirus, controlled folder access,
-            // a half-created folder). Fall back to a directory that actually takes
-            // a file, so settings, logs and the click sound still work.
             string originalDir = dir;
-            string chosen = dir;
-            if (!Writable(chosen))
+            string legacy = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dsh-pet-data", "config.json");
+            bool automatic = string.IsNullOrEmpty(dataDirOverride);
+            if (automatic && !Writable(dir))
             {
+                // Some machines refuse writes outside the app's own folder (an
+                // antivirus rule or a locked-down profile), so walk the candidates
+                // in order: roaming profile, next to the exe, then temp.
+                string roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
                 string[] candidates = new string[]
                 {
-                    // Next to the exe first: a packaged copy sits in a normal folder
-                    // and survives temp cleanups, unlike %TEMP%.
+                    string.IsNullOrEmpty(roaming) ? null : (profile == "default"
+                        ? Path.Combine(roaming, "dsh-standalone-pet")
+                        : Path.Combine(roaming, "dsh-standalone-pet", "profiles", profile)),
                     Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dsh-pet-data"),
                     Path.Combine(Path.GetTempPath(), "dsh-standalone-pet" + (profile == "default" ? "" : "-" + profile))
                 };
                 for (int c = 0; c < candidates.Length; c++)
                 {
+                    if (candidates[c] == null || candidates[c] == dir) continue;
                     if (!Writable(candidates[c])) continue;
-                    chosen = candidates[c];
+                    dir = candidates[c];
                     break;
-                }
-            }
-            dir = chosen;
-            if (!string.Equals(chosen, originalDir, StringComparison.OrdinalIgnoreCase))
-            {
-                // Keep whatever the user already configured in the old place.
-                try
-                {
-                    string oldConfig = Path.Combine(originalDir, "config.json");
-                    string newConfig = Path.Combine(chosen, "config.json");
-                    if (File.Exists(oldConfig) && !File.Exists(newConfig))
-                    {
-                        Directory.CreateDirectory(chosen);
-                        File.Copy(oldConfig, newConfig, false);
-                    }
-                }
-                catch
-                {
                 }
             }
             AppPaths p = new AppPaths();
@@ -79,31 +67,50 @@ namespace DshPet
             p.ConfigFile = Path.Combine(dir, "config.json");
             p.LogDir = Path.Combine(dir, "logs");
             p.LogFile = Path.Combine(p.LogDir, "pet.log");
-            return p;
-            }
-
-            /// <summary>True when a probe file can be created and deleted in dir.</summary>
-            public static bool Writable(string dir)
+            if (automatic)
             {
-                if (string.IsNullOrEmpty(dir)) return false;
-                try
-                {
-                    Directory.CreateDirectory(dir);
-                    string probe = Path.Combine(dir, ".write-probe");
-                    using (FileStream fs = new FileStream(probe, FileMode.Create, FileAccess.Write, FileShare.None)) fs.WriteByte(0);
-                    File.Delete(probe);
-                    return true;
-                }
-                catch
-                {
-                    return false;
-                }
+                p._migrationSource = profile == "default" ? legacy : null;
+                if (!string.Equals(dir, originalDir, StringComparison.OrdinalIgnoreCase))
+                    p._previousConfig = Path.Combine(originalDir, "config.json");
+            }
+            return p;
+        }
+
+        public static bool Writable(string dir)
+        {
+            try { VerifyWritable(dir); return true; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        private static void VerifyWritable(string dir)
+        {
+            Directory.CreateDirectory(dir);
+            string probe = Path.Combine(dir, ".write-probe-" + Guid.NewGuid().ToString("N"));
+            File.WriteAllBytes(probe, new byte[] { 0 });
+            File.Delete(probe);
         }
 
         public void Ensure()
         {
-            Directory.CreateDirectory(DataDir);
-            Directory.CreateDirectory(LogDir);
+            VerifyWritable(DataDir);
+            VerifyWritable(LogDir);
+        }
+
+        public void MigrateConfig()
+        {
+            if (File.Exists(ConfigFile)) return;
+            string source = File.Exists(_migrationSource) ? _migrationSource : _previousConfig;
+            if (!File.Exists(source)) return;
+            string staging = Path.Combine(DataDir, ".config-migration-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                File.Copy(source, staging, false);
+                File.SetAttributes(staging, FileAttributes.Normal);
+                try { File.Move(staging, ConfigFile); }
+                catch (IOException) { if (!File.Exists(ConfigFile)) throw; }
+            }
+            finally { if (File.Exists(staging)) File.Delete(staging); }
         }
 
         public static string SanitizeProfile(string profile)
@@ -139,6 +146,12 @@ namespace DshPet
         public int CloudStubDelayMs = 2600;
         /// <summary>When the cloud voice fails, finish the line with the local SAPI voice.</summary>
         public bool CloudFallbackLocal = false;
+
+        public void NormalizeCloudTimeout()
+        {
+            int minimum = CloudMode == "azure" ? 3000 : 100;
+            CloudTimeoutMs = Math.Max(minimum, Math.Min(15000, CloudTimeoutMs));
+        }
 
         public SpeechConfig Clone()
         {
@@ -268,23 +281,16 @@ namespace DshPet
         public void Save(string path)
         {
             string json = Json.Serialize(ToJson(), true);
-            string temp = path + ".tmp";
+            string temp = path + ".tmp-" + Guid.NewGuid().ToString("N");
             string dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(temp, json + "\r\n", new UTF8Encoding(false));
-            if (File.Exists(path))
+            try
             {
-                try
-                {
-                    File.Replace(temp, path, null);
-                    return;
-                }
-                catch
-                {
-                }
+                File.WriteAllText(temp, json + "\r\n", new UTF8Encoding(false));
+                if (File.Exists(path)) File.Replace(temp, path, null);
+                else File.Move(temp, path);
             }
-            File.Copy(temp, path, true);
-            try { File.Delete(temp); } catch { }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
         }
 
         public IDictionary<string, object> ToJson()
@@ -414,7 +420,7 @@ namespace DshPet
             MaxEventHistory = ClampInt(MaxEventHistory, 100, 10000, 1000);
             Speech.Rate = ClampInt(Speech.Rate, -10, 10, 0);
             Speech.Volume = ClampInt(Speech.Volume, 0, 100, 90);
-            Speech.CloudTimeoutMs = ClampInt(Speech.CloudTimeoutMs, 100, 15000, 3000);
+            Speech.NormalizeCloudTimeout();
             if (string.IsNullOrEmpty(Speech.CloudRegion)) Speech.CloudRegion = "eastasia";
             Speech.CloudStubDelayMs = ClampInt(Speech.CloudStubDelayMs, 0, 30000, 2600);
             if (Speech.Engine != "sapi" && Speech.Engine != "silent" && Speech.Engine != "cloud") Speech.Engine = "sapi";

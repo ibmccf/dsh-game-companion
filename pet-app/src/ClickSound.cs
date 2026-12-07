@@ -1,6 +1,6 @@
-﻿using System;
-using System.Globalization;
-using System.IO;
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace DshPet
 {
@@ -11,68 +11,39 @@ namespace DshPet
     /// </summary>
     internal static class ClickSound
     {
-        private static string _path;
-        private static bool _failed;
+        private static readonly byte[] Audio = BuildWav();
+        private static int _playing;
         private static bool _warned;
-        /// <summary>Render the wav up front so the first click is not silent.</summary>
-        public static void Warmup()
+
+        internal static bool PlayTest()
         {
-            if (_failed) return;
-            if (_path == null)
-            {
-                _path = EnsureFile();
-                if (_path == null)
-                {
-                    _failed = true;
-                    Log.Warn("sound", "click.wav unavailable: " + (AzureTts.CacheDir() ?? "no cache dir"));
-                }
-            }
+            GCHandle pin = GCHandle.Alloc(Audio, GCHandleType.Pinned);
+            try { return AzureTts.PlayClick(pin.AddrOfPinnedObject()); }
+            finally { pin.Free(); }
         }
 
         public static void Play()
         {
-            try
+            if (Interlocked.Exchange(ref _playing, 1) != 0) return;
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                if (_failed) return;
-                if (_path == null || !File.Exists(_path))
+                try
                 {
-                    _path = EnsureFile();
-                    if (_path == null)
+                    if (!PlayTest() && !_warned)
                     {
-                        _failed = true;
-                        return;
+                        _warned = true;
+                        Log.Warn("sound", "click playback declined by Windows (output unavailable or another sound is playing)");
                     }
                 }
-                if (!AzureTts.Play(_path) && !_warned)
+                finally
                 {
-                    _warned = true;
-                    Log.Warn("sound", "click.wav did not play (no audio output device?)");
+                    Interlocked.Exchange(ref _playing, 0);
                 }
-            }
-            catch
-            {
-                _failed = true;
-            }
-        }
-
-        private static string EnsureFile()
-        {
-            try
-            {
-                string dir = AzureTts.CacheDir();
-                string path = Path.Combine(dir, "click.wav");
-                if (File.Exists(path) && new FileInfo(path).Length > 1024) return path;
-                WriteWav(path);
-                return File.Exists(path) ? path : null;
-            }
-            catch
-            {
-                return null;
-            }
+            });
         }
 
         /// <summary>220 ms, 24 kHz mono 16-bit, 1100 Hz falling to 320 Hz.</summary>
-        private static void WriteWav(string path)
+        private static byte[] BuildWav()
         {
             const int rate = 24000;
             const double seconds = 0.22;
@@ -106,15 +77,10 @@ namespace DshPet
                 pcm[i * 2] = (byte)(sample & 0xFF);
                 pcm[i * 2 + 1] = (byte)((sample >> 8) & 0xFF);
             }
-            string temp = path + ".tmp";
-            using (FileStream fs = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                fs.Write(header, 0, header.Length);
-                fs.Write(pcm, 0, pcm.Length);
-            }
-            try { if (File.Exists(path)) File.Delete(path); } catch { }
-            File.Move(temp, path);
-            Log.Info("sound", "click.wav written " + new FileInfo(path).Length.ToString(CultureInfo.InvariantCulture) + " B");
+            byte[] wav = new byte[header.Length + pcm.Length];
+            Buffer.BlockCopy(header, 0, wav, 0, header.Length);
+            Buffer.BlockCopy(pcm, 0, wav, header.Length, pcm.Length);
+            return wav;
         }
 
         private static void WriteAscii(byte[] buffer, int offset, string text)

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Globalization;
 using System.Threading;
 using System.Windows.Forms;
@@ -149,23 +149,23 @@ namespace DshPet
                 if (args[i] != "--tts-test") continue;
                 CliOptions ttsOptions = CliOptions.Parse(args);
                 AppPaths ttsPaths = AppPaths.Create(ttsOptions.Profile, ttsOptions.DataDir);
-                ttsPaths.Ensure();
+                AzureTts.DataDir = ttsPaths.DataDir;
                 AppConfig ttsConfig = AppConfig.Load(ttsPaths.ConfigFile, ttsPaths.Profile);
                 string style = ValueAfter(args, "--style") ?? "";
                 string text = ValueAfter(args, "--text") ?? "你终于回来了，我等了好久好久。";
                 string mapped, degree, pitch;
                 AzureTts.StyleFor(style, out mapped, out degree, out pitch);
-                string path;
+                byte[] audio;
                 string error;
                 bool ok = AzureTts.Synthesize(text, ttsConfig.Speech.CloudVoice, mapped, degree, pitch,
                     ttsConfig.Speech.CloudKey, ttsConfig.Speech.CloudRegion, Math.Max(2000, ttsConfig.Speech.CloudTimeoutMs),
-                    out path, out error);
-                long duration = ok ? AzureTts.DurationMs(path) : 0;
+                    out audio, out error);
+                long duration = ok ? AzureTts.DurationMs(audio) : 0;
                 if (ok)
                 {
                     Console.WriteLine("ok style=" + mapped + " voice=" + ttsConfig.Speech.CloudVoice +
-                                      " durationMs=" + duration + " path=" + path);
-                    AzureTts.Play(path);
+                                      " durationMs=" + duration);
+                    if (!AzureTts.PlayVoice(audio)) { Console.WriteLine("failed error=audio-output-playback-rejected"); return 1; }
                     System.Threading.Thread.Sleep((int)Math.Min(15000, Math.Max(800, duration + 400)));
                     AzureTts.StopPlayback();
                 }
@@ -197,16 +197,17 @@ namespace DshPet
                 {
                     say("ensure=FAILED " + ex.GetType().Name + ": " + ex.Message);
                 }
+                say("write=" + (AppPaths.Writable(checkPaths.DataDir) ? "ok" : "FAILED"));
                 try
                 {
-                    string probe = System.IO.Path.Combine(checkPaths.DataDir, "probe.tmp");
+                    string probe = System.IO.Path.Combine(checkPaths.DataDir, ".selfcheck-" + Guid.NewGuid().ToString("N"));
                     System.IO.File.WriteAllText(probe, "x");
                     System.IO.File.Delete(probe);
-                    say("write=ok");
+                    say("writeDirect=ok");
                 }
                 catch (Exception ex)
                 {
-                    say("write=FAILED " + ex.GetType().Name + ": " + ex.Message);
+                    say("writeDirect=FAILED " + ex.GetType().Name + ": " + ex.Message);
                 }
                 say("configExists=" + System.IO.File.Exists(checkPaths.ConfigFile));
                 if (System.IO.File.Exists(checkPaths.ConfigFile))
@@ -223,10 +224,27 @@ namespace DshPet
                     }
                 }
                 say("audioDevices=" + Native.waveOutGetNumDevs().ToString(System.Globalization.CultureInfo.InvariantCulture));
-                say("cache=" + AzureTts.CacheDir());
+                AzureTts.DataDir = checkPaths.DataDir;
+                say("cache=" + (AzureTts.CacheDir() ?? "disabled"));
                 say("writable.local=" + AppPaths.Writable(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dsh-standalone-pet")).ToString());
-                say("writable.temp=" + AppPaths.Writable(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "dsh-standalone-pet")).ToString());
-                say("writable.exe=" + AppPaths.Writable(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dsh-pet-data")).ToString());
+                if (Array.IndexOf(args, "--audio") >= 0)
+                {
+                    say("clickPlayback=" + (ClickSound.PlayTest() ? "accepted" : "rejected"));
+                    using (ISpeechBackend local = new SapiBackend(new SpeechConfig()))
+                    {
+                        say("sapiReady=" + (local.Available ? "yes (" + local.VoiceName + ")" : local.LastError));
+                        if (local.Available)
+                        {
+                            string spoken = null;
+                            ManualResetEvent done = new ManualResetEvent(false);
+                            local.Speak("本地语音测试", null, null, null,
+                                delegate (object t, long ms) { done.Set(); },
+                                delegate (object t, string reason) { spoken = reason ?? "failed"; done.Set(); });
+                            bool finished = done.WaitOne(8000);
+                            say("sapiSpeak=" + (!finished ? "timeout" : (spoken == null ? "ok" : spoken)));
+                        }
+                    }
+                }
                 try
                 {
                     System.Collections.Generic.List<string> voices = SpeechCatalog.GetInstalledVoices();
@@ -282,6 +300,8 @@ namespace DshPet
 
             try
             {
+                paths.MigrateConfig();
+                AzureTts.DataDir = paths.DataDir;
                 AppConfig cfg = AppConfig.Load(paths.ConfigFile, paths.Profile);
                 if (options.Port > 0) cfg.Port = options.Port;
                 if (!string.IsNullOrEmpty(options.LogLevel)) cfg.LogLevel = options.LogLevel;

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -721,7 +721,12 @@ namespace DshPet
                 else
                 {
                     SpeechRuntimeInfo info = _speech.Runtime;
-                    if (!info.Available)
+                    if (job.Message.StreamId == "pet-editor")
+                    {
+                        // The worker applies the settings draft before this queued speech command.
+                        StartSpeechLocked(job, next, text, now, info);
+                    }
+                    else if (!info.Available)
                     {
                         EmitSpeechSkippedLocked(job, next, "speech-unavailable" +
                             (string.IsNullOrEmpty(info.LastError) ? "" : ":" + info.LastError));

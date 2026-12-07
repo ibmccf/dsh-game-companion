@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -38,6 +38,12 @@ namespace DshPet
         private Label _cloudModeLabel, _endpointLabel, _keyLabel, _regionLabel, _cloudVoiceLabel, _timeoutLabel, _stubLabel, _fallbackLabel;
         private CheckBox _fallbackBox;
         private TextBox _testTextBox;
+        private Label _speechTestStatus;
+
+        public void ShowSpeechTestStatus(string text)
+        {
+            if (_speechTestStatus != null) _speechTestStatus.Text = text;
+        }
         private TextBox _cloudVoiceBox;
         private NumericUpDown _cloudTimeoutBox;
         private NumericUpDown _cloudStubBox;
@@ -61,10 +67,11 @@ namespace DshPet
         /** Set by the host: speak a line now, using the values currently in the dialog. */
 
         public Func<SpeechConfig, string, bool> OnTestSpeech;
+        public Func<AppConfig, string> PersistSettings;
 
         private void BuildUi()
         {
-            Text = "肥鱼桌宠 · 设置";
+            // Keep the active profile path set by the constructor.
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -298,6 +305,10 @@ namespace DshPet
             testSpeak.Width = 120;
             testSpeak.Click += OnTestSpeechClick;
             AddRow(panel, "测试", testSpeak);
+            _speechTestStatus = new Label();
+            _speechTestStatus.AutoSize = true;
+            _speechTestStatus.MaximumSize = new Size(400, 0);
+            AddRow(panel, "测试结果", _speechTestStatus);
             _engineBox.SelectedIndexChanged += delegate { UpdateSpeechVisibility(); };
             _cloudModeBox.SelectedIndexChanged += delegate { UpdateSpeechVisibility(); };
 
@@ -523,6 +534,7 @@ namespace DshPet
                 MessageBox.Show(this, "语音测试失败：" + ex.GetType().Name, "语音测试", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
+            ShowSpeechTestStatus(ok ? "等待播放…" : "测试消息未进入队列");
             if (!ok)
             {
                 MessageBox.Show(this, "这一句没有送出去，看看日志里的 speech: 行。", "语音测试", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -661,6 +673,12 @@ namespace DshPet
 
             updated.Port = (int)_portBox.Value;
             updated.Clamp();
+            string error = PersistSettings == null ? null : PersistSettings(updated);
+            if (error != null)
+            {
+                MessageBox.Show(this, error, "无法保存", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             Result = updated;
             DialogResult = DialogResult.OK;
             Close();
