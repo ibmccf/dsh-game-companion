@@ -57,6 +57,15 @@ docs/SEMANTIC.md        # 本文件
 | 侧车无模型降级 | `python embed/test_service.py` 四项 PASS：`/health` 返回 `model:null`、`/info` 有字段、`/embed` 返回 503 `no-model`、进程存活 |
 | 关闭即回旧行为 | `semanticEnabled=false` 时不启动侧车、不进任何闸门（配置默认 false） |
 
+## 5.0 端到端冒烟（真侧车 + 真模型）
+
+```powershell
+python embed/service.py --port 8769
+node tools/semantic-smoke.mjs --endpoint http://127.0.0.1:8769
+```
+
+八项检查：`/health` 可达、512 维、条数一致、单位范数、缓存同值、0.92 不误判同义句、0.60 判为重复、召回把相关行排在最前且不超预算。全部依赖真实向量，跑的是 `lib/embed-client.js` + `lib/semantic.js` 的组合，而不是 mock。
+
 ## 5.1 怎么验证
 
 ```powershell
