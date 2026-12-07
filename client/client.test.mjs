@@ -274,7 +274,7 @@ const tierShowsSummary = tierText.includes('保留时长') && tierText.includes(
 accepted = { ...accepted, retentionPreset: 'custom' }
 for (const listener of listeners) listener()
 const backToCustom = collectText(render(() => tab.component(), false)).includes('磁盘保留帧数')
-const sectionTitles = ['画面与采样', '恐怖解谜扩展', '画面文字（OCR）', '声音与语音（ASR）', '唤醒与提醒', '剧情记忆', '缓存与保留', '桌宠与吐槽', '环境自检']
+const sectionTitles = ['画面与采样', '非文字画面（可选）', '恐怖解谜扩展', '画面文字（OCR）', '声音与语音（ASR）', '唤醒与提醒', '剧情记忆', '缓存与保留', '桌宠与吐槽', '环境自检']
 const sections = sectionTitles.map(label => collectText(tierTree).includes(label))
 const boxes = findAll(tierTree, 'section').length
 console.log('custom numbers:', customShowsNumbers, '| tier hides them:', tierHidesNumbers, '| summary:', tierShowsSummary, '| back to custom:', backToCustom, '| sections:', sections.join(','), '| boxes:', boxes)
@@ -423,6 +423,30 @@ if (!factsLabels.includes('HUD 区域') || !factsLabels.includes('影子验证')
   throw new Error('fact-mode settings missing')
 }
 if (!findAll(factsTree, 'input').some((node) => node.props.value === '0,0,800,180')) throw new Error('HUD crop was not read back')
+// 2026-12-07 新增的可调项必须真的出现在页面上，并且保存时写回 Host。
+// 「节奏」只在按台词吐槽时出现，先切回该模式再断言。
+accepted = { ...accepted, banterMode: 'lines', memoryEnabled: true }
+for (const listener of listeners) listener()
+const tuningTree = render(() => tab.component())
+for (const label of ['长回复拆条', '节奏', '人物事实条数', '多通道（实验）', '局部突变也唤醒', '面积变化也唤醒', '场景区域', '图标替换', '小 VLM 描述']) {
+  if (!textIncludes(tuningTree, label)) throw new Error('config page is missing: ' + label)
+}
+const visionToggle = findAll(tuningTree, 'label').find((node) => collectText(node).includes('启用小 VLM'))
+if (!visionToggle) throw new Error('vision toggle missing')
+findAll(visionToggle, 'input')[0].props.onChange({ target: { checked: true } })
+const visionTree = render(() => tab.component(), false)
+const visionSave = find(visionTree, 'button', '保存')
+if (!visionSave || visionSave.props.disabled) throw new Error('enabling the VLM must count as a change')
+const beforeVisionSave = writes.length
+await visionSave.props.onClick()
+await new Promise((resolve) => setTimeout(resolve, 10))
+const visionOps = writes[beforeVisionSave] || []
+console.log('tuning save ops:', JSON.stringify(visionOps.map((op) => [op.path[0], op.value])))
+if (!visionOps.some((op) => op.path[0] === 'visionVlm' && op.value === true)) {
+  throw new Error('vision toggle did not persist')
+}
+console.log('CLIENT TUNING OK')
+
 console.log('CLIENT RENDER OK')
 
 // ---------- 旧配置：缺省 windowCaptureBackend 就是 bitblt ----------

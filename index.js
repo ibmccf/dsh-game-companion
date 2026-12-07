@@ -48,10 +48,12 @@ import {
 } from './lib/wgc-capture.js'
 import { composeFactMessage, createFactTracker } from './lib/banter-facts.js'
 import { composeBanterMessage } from './lib/banter.js'
-import { isNoiseLine as isChromeLine, scoreBeat } from './lib/banter-trigger.js'
+import { isNoiseLine as isChromeLine, nextGapMsFromConfig, scoreBeat } from './lib/banter-trigger.js'
 import { createPetQueue } from './lib/pet-queue.js'
-import { PET_FACT_CAP, PET_LINE_CAP, PET_PUZZLE_CAP, shapePetLine, speechPlan } from './lib/pet-contract.js'
+import { PET_FACT_CAP, PET_LINE_CAP, PET_PUZZLE_CAP, graphemeLength, shapePetLine, splitPetText, speechPlan } from './lib/pet-contract.js'
 import { IDLE_ANIMATIONS, PET_MARKER, PUZZLE_MARKER, TAG_ANIMATIONS, TAG_HINT, splitMarker, splitTag } from './lib/pet-tag.js'
+import { endingMarkerOf } from './lib/ending-marker.js'
+import { isEndingWakeFresh, isRepeatedScreenOnly, isSceneSuppressed, isWrapUpDue } from './lib/wake-gate.js'
 import {
   appendEvent,
   formatDigest,
@@ -82,6 +84,10 @@ import {
 } from './lib/overlay.js'
 import { extractNarrativeClues } from './lib/narrative-clue.js'
 import { classifyScene, isCreditsText, isMenuText } from './lib/scene-style.js'
+import { normalizeChannels, dedupeChannels, summarizeChannels } from './lib/audio-channels.js'
+import { tagToEmotion } from './lib/pet-emotion.js'
+import { buildFacts, describeFacts, normalizeRegions } from './lib/scene-parse.js'
+import { buildCaptionRequest, parseCaptionResponse, shouldCaption, normalizeVisionConfig } from './lib/vision-client.js'
 import { createSceneEvidence } from './lib/scene-evidence.js'
 import { isBoundaryState, sceneStateOf } from './lib/scene-state.js'
 import { createVisualEvents } from './lib/visual-events.js'
@@ -139,6 +145,7 @@ import {
 import { createEventQueue } from './lib/event-queue.js'
 import {
   classifyChange,
+  classifyChange2,
   kindLabel,
   rowCountsFromCells,
   shouldWake,
@@ -346,6 +353,25 @@ export const Config = z === undefined
     /** Banter instruction: empty means the built-in one; the 🐟 rule is always appended. */
     useCustomBanterPrompt: z.boolean().default(false).volatile(),
     banterPrompt: z.string().default('').volatile(),
+    /** 'adaptive' lets scene, player activity and the last line length space the beats. */
+    banterPace: z.string().default('adaptive').volatile(),
+    /** Split a long reply into at most N bubbles instead of cutting it; 0 keeps cutting. */
+    petSplitSegments: z.number().default(3).volatile(),
+    /** How many remembered facts ride next to each character in the digest. */
+    memoryFactsPerCharacter: z.number().default(2).volatile(),
+    /** Audio channels: a legacy source string, or JSON [{channel,source,enabled,weight}]. */
+    audioChannels: z.string().default('').volatile(),
+    /** Extra change criteria: a hot local block or a changed area also counts. */
+    changeLocalCut: z.boolean().default(true).volatile(),
+    changeAreaCut: z.boolean().default(true).volatile(),
+    /** Scene regions (JSON {hud,inventory,map}) and icon replacement map. */
+    sceneRegions: z.string().default('').volatile(),
+    sceneIconMap: z.string().default('').volatile(),
+    /** Small VLM: off by default; captions only on demand, never on every frame. */
+    visionVlm: z.boolean().default(false).volatile(),
+    visionVlmModel: z.string().default('').volatile(),
+    visionVlmMaxPer10Min: z.number().default(6).volatile(),
+    visionVlmPort: z.number().default(8768).volatile(),
     /** Story memory: one space per game, written by the model, read on every wake. */
     memoryEnabled: z.boolean().default(true).volatile(),
     memorySpace: z.string().default('').volatile(),
@@ -637,6 +663,8 @@ const CONFIG_PARAMETERS = {
     processName: { type: 'string', description: 'Process name to save (window mode).' },
     intervalMs: { type: 'number', description: 'Sampler interval in milliseconds (500–60000).' },
     changeThreshold: { type: 'number', description: 'Share of cells that must change before a frame is saved (0.001–1).' },
+    changeLocalCut: { type: 'boolean', description: 'Also treat a hot 3x2 block as real motion (a small dialogue box, an item appearing). A subtitle rewrite never counts.' },
+    changeAreaCut: { type: 'boolean', description: 'Also treat a scattered but wide change (about 4% of cells) as real motion.' },
     keepFrames: { type: 'number', description: 'How many PNG frames stay on disk (1–4500; 4500 frames ≈ 5 h at the measured 4 s cadence).' },
     frameHistory: { type: 'number', description: 'How many frame records stay in memory; the pool game_look frames:N draws from (2–4500).' },
     eventCapacity: { type: 'number', description: 'Event queue capacity (50–9000; 9000 ≈ 5 h). Read when the queue is created: on plugin load and on each 盯屏 switch-on.' },
@@ -668,6 +696,8 @@ const CONFIG_PARAMETERS = {
     shadowMode: { type: 'boolean', description: 'Shadow run: compose wakes and banter, log what would have been said, but never send it. Use for a first pass after tuning.' },
     trustAudioSource: { type: 'boolean', description: 'Use configured audio as story material only if you have verified it belongs to the capture target.' },
     banterEverySec: { type: 'number', description: 'Minimum gap between two banter beats, in seconds (30–600).' },
+    banterPace: { type: 'string', enum: ['adaptive', 'fixed'], description: 'adaptive spaces beats by scene, recent player activity and the last line length; fixed keeps banterEverySec exactly.' },
+    petSplitSegments: { type: 'number', description: 'Split a long reply into at most N complete bubbles instead of cutting it mid-sentence (0–3). 0 keeps the historical cut.' },
     banterWindowSec: { type: 'number', description: 'How much recent dialogue a beat is built from, in seconds (10–120).' },
     banterTrigger: { type: 'string', enum: ['lines', 'events'], description: 'Beat rhythm. lines = chatty: two lines of real dialogue is enough. events = quiet: the moment must clear banterMinScore (dialogue volume + picture change + a spike in the audio).' },
     banterMinScore: { type: 'number', description: 'Only for banterTrigger=events: the 0–100 salience threshold a beat must clear (20–100). Default 50.' },
@@ -676,6 +706,7 @@ const CONFIG_PARAMETERS = {
     memoryEnabled: { type: 'boolean', description: 'Keep story memory for this game: who is who, what happened, what is still unresolved. The digest rides in front of every wake.' },
     memorySpace: { type: 'string', description: 'Folder name for this game\'s memory, up to 40 characters. Empty derives one from processName/windowTitle, or from the real window title when memoryByVideoTitle is on.' },
     memoryByVideoTitle: { type: 'boolean', description: 'Use the real capture-window title as the memory partition. Window mode only; intended for videos whose titles change less often than game titles. Default false.' },
+    memoryFactsPerCharacter: { type: 'number', description: 'How many remembered facts ride next to each character in the digest (0–2). 0 keeps the four-line digest.' },
     memoryWritesPer10Min: { type: 'number', description: 'How many NEW memory entries may be created per 10 minutes (1–20). Updates and thread closures are always allowed.' },
     notifyMinGapMs: { type: 'number', description: 'Minimum gap between two proactive reminders, in milliseconds (0–3600000). 0 means no minimum: every qualifying change may wake the model.' },
     notifyUnlimited: { type: 'boolean', description: 'Drop the per-window reminder cap entirely: real-time mode, one wake per change.' },
@@ -756,6 +787,18 @@ const watcher = {
   cells2: null,
   lastPath: '',
   lastRatio: 0,
+  /** Gap before the next beat, rolled once per beat when banterPace is adaptive. */
+  banterGapMs: 0,
+  /** Cast names used to mark third-person speech lines, cached per few seconds. */
+  castNames: [],
+  castNamesAt: 0,
+  /** Last region OCR read (only this path keeps each line's y) for scene facts. */
+  sceneLines: [],
+  sceneLinesAt: 0,
+  /** Timestamps of recent VLM calls, so the per-10-minute budget is enforced. */
+  visionCalls: [],
+  /** Length of the last line sent, so a long paragraph buys a longer silence. */
+  lastBanterChars: 0,
   /** What the last change was: cuts, partial motion, overlay text or a flash. */
   lastKind: '',
   /** Scene cuts seen since the switch was turned on. */
@@ -821,6 +864,23 @@ const watcher = {
   recentBanter: [],
   /** Current scene policy for reply style and auto-silence. */
   scene: { kind: 'dialogue', state: 'narrative', until: 0, reason: '' },
+  /**
+   * Ending-card bookkeeping (lib/ending-marker.js).
+   *
+   * `endingSeenAt` marks the run as finished. A title/menu screen after it earns
+   * one wrap-up wake (`wrapUpPending` → `wrapUpSent`), because the 2026-12-07
+   * 《黑暗小红帽》 session went silent for the last 40 seconds — ending, return to
+   * title and the streamer's goodbye all happened after the final wake.
+   */
+  endingSeenAt: 0,
+  lastEndingWakeAt: 0,
+  wrapUpPending: false,
+  wrapUpSent: false,
+  /** Screen text of the last wake: an identical reading is not a reason to wake. */
+  lastWakeScreen: '',
+  lastWakeScreenAt: 0,
+  /** A few recent distinct subtitle lines, so a wake carries the last beats too. */
+  recentScreenLines: [],
   /** Bumped on a real segment boundary (menu/credits/transition/external); queued pet lines from an older segment are dropped. */
   segmentSeq: 0,
   /** TTS is rate-limited/failing; skip speech but keep the bubble until this passes. */
@@ -1410,6 +1470,13 @@ export function apply(ctx, rawConfig) {
     watcher.linesSinceBanter = 0
     watcher.peakMotion = 0
     watcher.lastWakeAt = 0
+    watcher.endingSeenAt = 0
+    watcher.lastEndingWakeAt = 0
+    watcher.wrapUpPending = false
+    watcher.wrapUpSent = false
+    watcher.lastWakeScreen = ''
+    watcher.lastWakeScreenAt = 0
+    watcher.recentScreenLines = []
     activeDelivery = null
     removeQueuedCompanionMessages()
     pendingDeliveries.clear()
@@ -1708,6 +1775,7 @@ export function apply(ctx, rawConfig) {
       watcher.textEvents.push({ at, text })
       if (watcher.textEvents.length > keepTextEvents()) watcher.textEvents.shift()
       accepted.push(text)
+      noteScreenLine(text, at)
       noteSceneText(text, at)
       noteDialogueLine(text)
       noteCandidateText(text, 'ocr')
@@ -1863,6 +1931,10 @@ export function apply(ctx, rawConfig) {
       void appendDecision({ t: now, kind: 'scare-reaction', candidateId, status: 'suppressed', trigger, reason: 'pet-send-failed' })
       return
     }
+    // A long line buys a longer silence before the next one, and the gap is
+    // rolled here because this is the only place that knows the line's length.
+    watcher.lastBanterChars = graphemeLength(line)
+    scheduleNextBanterGap(currentScene())
     watcher.recentBanter.push(line)
     while (watcher.recentBanter.length > 5) watcher.recentBanter.shift()
     void appendDecision({
@@ -3370,6 +3442,83 @@ export function apply(ctx, rawConfig) {
   /** Shadow run: compose, log, never deliver. */
   const shadowMode = () => readOption(config, 'shadowMode', false) === true
   const banterEverySec = () => Math.round(numberOption(readOption(config, 'banterEverySec', 90), 30, 600, 90))
+  /** 'fixed' keeps the old knob; 'adaptive' asks lib/banter-trigger for a beat gap. */
+  const banterPace = () => (readOption(config, 'banterPace', 'adaptive') === 'fixed' ? 'fixed' : 'adaptive')
+  /**
+   * The gap before the next beat.
+   *
+   * Until the first beat of a session there is no sampled gap, so the configured
+   * minimum still applies; after that the gap is rolled once per beat from the
+   * scene, the player's recent activity and the length of the last line.
+   */
+  const banterGapMs = () => {
+    if (banterPace() === 'fixed') return Math.max(0, banterEverySec()) * 1000
+    const sampled = Number(watcher.banterGapMs)
+    if (Number.isFinite(sampled) && sampled > 0) return sampled
+    return Math.max(0, banterEverySec()) * 1000
+  }
+  /** Roll the next gap after a beat: adaptive only, so 'fixed' stays deterministic. */
+  function scheduleNextBanterGap(sceneKind = 'dialogue') {
+    if (banterPace() === 'fixed') {
+      watcher.banterGapMs = 0
+      return 0
+    }
+    const rolled = nextGapMsFromConfig({
+      sceneKind,
+      now: Date.now(),
+      playerBusyAt: watcher.puzzle.lastPlayerAskAt,
+      lastLineChars: watcher.lastBanterChars,
+      baseSec: banterEverySec(),
+      maxSec: Math.max(banterEverySec(), 130),
+    })
+    watcher.banterGapMs = rolled.gapMs
+    return rolled.gapMs
+  }
+  /** 0 disables splitting, which restores the historical cut-at-budget behaviour. */
+  const petSplitSegments = () => Math.round(numberOption(readOption(config, 'petSplitSegments', 3), 0, 3, 3))
+  const memoryFactsPerCharacter = () => Math.round(numberOption(readOption(config, 'memoryFactsPerCharacter', 2), 0, 2, 2))
+  const changeLocalCut = () => readOption(config, 'changeLocalCut', true) !== false
+  const changeAreaCut = () => readOption(config, 'changeAreaCut', true) !== false
+  /** Channels are normalized once per read; a bad JSON string never disables audio. */
+  const audioChannels = () => {
+    const raw = readOption(config, 'audioChannels', '')
+    let parsed = raw
+    if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+      try {
+        parsed = JSON.parse(raw)
+      } catch {
+        parsed = readOption(config, 'audioSource', '')
+      }
+    }
+    if (parsed === undefined || parsed === null || parsed === '') parsed = readOption(config, 'audioSource', '')
+    return normalizeChannels(parsed)
+  }
+  const sceneRegions = () => {
+    const raw = readOption(config, 'sceneRegions', '')
+    if (typeof raw !== 'string' || raw.trim() === '') return normalizeRegions({})
+    try {
+      return normalizeRegions(JSON.parse(raw))
+    } catch {
+      return normalizeRegions({})
+    }
+  }
+  const sceneIconMap = () => {
+    const raw = readOption(config, 'sceneIconMap', '')
+    if (raw === null || raw === undefined || raw === '') return {}
+    if (typeof raw === 'object') return raw
+    try {
+      const parsed = JSON.parse(String(raw))
+      return parsed !== null && typeof parsed === 'object' ? parsed : {}
+    } catch {
+      return {}
+    }
+  }
+  const visionConfig = () => normalizeVisionConfig({
+    enabled: readOption(config, 'visionVlm', false) === true,
+    model: readOption(config, 'visionVlmModel', ''),
+    maxPer10Min: readOption(config, 'visionVlmMaxPer10Min', 6),
+    port: readOption(config, 'visionVlmPort', 8768),
+  })
   const banterWindowSec = () => Math.round(numberOption(readOption(config, 'banterWindowSec', 30), 10, 120, 30))
   /** Beat rhythm: 'events' only when the moment scores high enough. */
   const banterTrigger = () => (String(readOption(config, 'banterTrigger', 'lines')).toLowerCase() === 'events' ? 'events' : 'lines')
@@ -3466,6 +3615,13 @@ export function apply(ctx, rawConfig) {
     stopNoticeQueue()
     watcher.textEvents = []
     watcher.lastText = ''
+    watcher.recentScreenLines = []
+    watcher.endingSeenAt = 0
+    watcher.lastEndingWakeAt = 0
+    watcher.wrapUpPending = false
+    watcher.wrapUpSent = false
+    watcher.lastWakeScreen = ''
+    watcher.lastWakeScreenAt = 0
     watcher.seenLines.clear()
     watcher.mutedRepeats.clear()
     watcher.repeatCounts.clear()
@@ -3570,13 +3726,44 @@ export function apply(ctx, rawConfig) {
   }
 
   /** The digest that rides in front of every wake and banter message. */
+  /**
+   * Names the digest already knows, for the third-person mark on speech lines.
+   *
+   * Cached for a few seconds because the wake path reads it and the digest reads
+   * the same file a moment later; two reads per beat is not worth saving, but
+   * two reads per line of a five-line block would be.
+   *
+   * @returns {Promise<string[]>}
+   */
+  async function memoryCastNames() {
+    const now = Date.now()
+    if (watcher.castNamesAt > 0 && now - watcher.castNamesAt < 5000) return watcher.castNames
+    if (!memoryEnabled() || !canUseObservedMemory()) return []
+    try {
+      const state = await loadMemory(memoryDir())
+      const names = (Array.isArray(state.characters) ? state.characters : [])
+        .filter((item) => item && item.known !== false && item.name)
+        .map((item) => String(item.name))
+        .slice(0, 12)
+      watcher.castNames = names
+      watcher.castNamesAt = now
+      return names
+    } catch {
+      return watcher.castNames
+    }
+  }
+
   async function memoryDigest() {
     if (!memoryEnabled() || !canUseObservedMemory()) return ''
     const token = captureToken()
     const dir = memoryDir()
     try {
       const state = await loadMemory(dir)
-      return captureValid(token) && dir === memoryDir() ? formatDigest(state) : ''
+      // Facts ride next to each character, so 「华音(病人)：只记得名字」 is available
+      // without a second round trip; 0 keeps the old digest shape exactly.
+      return captureValid(token) && dir === memoryDir()
+        ? formatDigest(state, { maxFactsPerCharacter: memoryFactsPerCharacter() })
+        : ''
     } catch {
       return ''
     }
@@ -4084,6 +4271,86 @@ export function apply(ctx, rawConfig) {
    *
    * @returns {Array<{clock: string, text: string}>} oldest first
    */
+  /**
+   * Drop the same sentence heard twice because two channels captured it.
+   *
+   * A device-level desktop loopback is a superset of the game loopback, so with
+   * both enabled every line arrives twice; the heavier channel wins.
+   *
+   * @param {object[]} lines
+   * @returns {object[]}
+   */
+  function dedupeSpeechByChannel(lines) {
+    const list = Array.isArray(lines) ? lines : []
+    const plan = audioChannels()
+    if (plan.channels.length <= 1 || list.length < 2) return list
+    const weights = new Map(plan.channels.map((item) => [item.channel, Number(item.weight) || 0]))
+    const weightOf = (channel) => (weights.has(channel) ? weights.get(channel) : 0)
+    const mapped = list.map((line) => {
+      const channel = typeof line.channel === 'string' && line.channel !== '' ? line.channel : 'game'
+      return { ...line, channel, weight: weightOf(channel), at: Number(line.at) || 0 }
+    })
+    const { kept, dropped } = dedupeChannels(mapped, { windowMs: 1500, similarity: 0.6 })
+    if (dropped.length > 0) {
+      void appendDecision({ t: Date.now(), kind: 'channel-dedupe', dropped: dropped.length, channels: summarizeChannels(plan.channels) })
+    }
+    return kept
+  }
+
+  /**
+   * Remember one subtitle line for the wake's short replay block.
+   *
+   * A wake only carries the *newest* screen text, which is why the 2026-12-07
+   * session answered 「无」 to wakes whose text was the load screen ("记录 3")
+   * while the actual twist line had appeared two reads earlier. Five distinct
+   * lines is enough to keep the last beats in view without turning the prompt
+   * into a transcript.
+   *
+   * @param {string} text
+   * @param {number} at
+   */
+  function noteScreenLine(text, at) {
+    const clean = String(text || '').trim().slice(0, 60)
+    if (clean === '') return
+    const list = watcher.recentScreenLines
+    if (list.length > 0 && list[list.length - 1].text === clean) return
+    list.push({ at, text: clean })
+    while (list.length > 6) list.shift()
+  }
+
+  /**
+   * The replay block: the last few subtitle lines, oldest first.
+   *
+   * @returns {string} '' when there is only the current line
+   */
+  function recentScreenBlock() {
+    const list = watcher.recentScreenLines.slice(-5)
+    if (list.length < 2) return ''
+    return '【近期字幕】' + list.map((item) => item.text).join(' / ') + '\n'
+  }
+
+  /**
+   * An ending card may arrive split across OCR lines.
+   *
+   * 2026-12-07 recorded `TRUE`, `END3` and `「狼一+` as three separate readings of
+   * the same card, and the newest line alone was the mangled title — so looking
+   * only at the current text would have missed the ending again. Scan the last
+   * few seconds of accepted lines instead.
+   *
+   * @param {number} now
+   * @param {number} [windowMs]
+   * @returns {{marker: string, matched: string} | null}
+   */
+  function endingFromRecentLines(now, windowMs = 20_000) {
+    const list = watcher.recentScreenLines
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      if (now - (Number(list[index].at) || 0) > windowMs) break
+      const hit = endingMarkerOf(list[index].text)
+      if (hit !== null) return hit
+    }
+    return null
+  }
+
   function recentSpeechLines() {
     if (watcher.queue === null) return []
     const recent = recentSummary(wakeSpeechSec())
@@ -4169,7 +4436,7 @@ export function apply(ctx, rawConfig) {
       return
     }
     const sceneKind = currentScene()
-    if (sceneKind === 'scare' || sceneKind === 'credits' || sceneKind === 'menu' || sceneKind === 'revelation') {
+    if (sceneKind === 'scare' || sceneKind === 'credits' || sceneKind === 'menu' || sceneKind === 'revelation' || sceneKind === 'emotional') {
       if (puzzleMode()) noteSuppress('banter', 'scene:' + sceneKind)
       return
     }
@@ -4189,7 +4456,7 @@ export function apply(ctx, rawConfig) {
     }
     if (watcher.banterBusy) return
     const now = Date.now()
-    if (now - watcher.lastBanterAt < banterEverySec() * 1000) return
+    if (now - watcher.lastBanterAt < banterGapMs()) return
     if (inboxDepth().total >= 4) return
 
     // Two rhythms share everything below; only the "is this moment worth it"
@@ -4215,7 +4482,7 @@ export function apply(ctx, rawConfig) {
       .map((line) => (line.at > 0 ? '[' + clockOf(line.at) + '] ' : '') + line.text)
       .join(' / ')
     const earlier = watcher.recentBanter.slice(-5)
-    const instruction = (useCustomBanterPrompt() ? banterPrompt() : '') + ' ' + classifyScene({}).style
+    const instruction = (useCustomBanterPrompt() ? banterPrompt() : '') + ' ' + classifyScene({ text: material }).style
     let text = composeBanterMessage({
       windowSec: banterWindowSec(),
       material,
@@ -4274,7 +4541,7 @@ export function apply(ctx, rawConfig) {
       } else {
         // Not delivered (inbox full, agent gone): the moment is still current for
         // a few more seconds, so allow one earlier retry instead of a full gap.
-        watcher.lastBanterAt = now - banterEverySec() * 1000 + banterRetryMs()
+        watcher.lastBanterAt = now - banterGapMs() + banterRetryMs()
       }
     } finally {
       watcher.banterBusy = false
@@ -4318,8 +4585,15 @@ export function apply(ctx, rawConfig) {
       const reason = String(text || '').slice(0, 80)
       // An ending is narrative, not a staff roll: it may be commented on, while a
       // real credits list still goes quiet (and is confirmed by scene evidence).
-      if (segment.boundary === 'ending') setScene('ending-narrative', 0, reason)
-      else setScene('transition', at + 15_000, reason)
+      if (segment.boundary === 'ending') {
+        setScene('ending-narrative', 0, reason)
+        watcher.endingSeenAt = Date.now()
+      } else if (segment.boundary === 'title' && watcher.endingSeenAt > 0) {
+        // Ending then title: the run is over. One wrap-up wake is owed so the
+        // session's last words are not silence (2026-12-07: 40s of nothing).
+        watcher.wrapUpPending = true
+        setScene('transition', at + 15_000, reason)
+      } else setScene('transition', at + 15_000, reason)
       void appendDecision({ t: Date.now(), kind: 'segment', boundary: segment.boundary, seq: segment.seq, reason })
       noteVisualCandidate('segment', segment.boundary, at)
       return
@@ -4353,7 +4627,9 @@ export function apply(ctx, rawConfig) {
       noteVisualCandidate('scene', scene.kind + ':' + text, at)
       return
     }
-    const duration = scene.kind === 'revelation' ? 20_000 : 6_000
+    // An emotional beat lasts as long as a revelation: a farewell is not a
+    // six-second remark, and the banter gate must stay shut for the whole scene.
+    const duration = scene.kind === 'revelation' || scene.kind === 'emotional' ? 20_000 : 6_000
     setScene(scene.kind, at + duration, String(text || '').slice(0, 80))
   }
 
@@ -4417,6 +4693,11 @@ export function apply(ctx, rawConfig) {
 
   /** A normal companion line stops being useful quickly. */
   const PET_LINE_TTL_MS = 10_000
+  /**
+   * An ending card may not wait behind the reminder cadence, but it also must not
+   * re-wake on every OCR re-read of the same screen. One ending wake per window.
+   */
+  const ENDING_WAKE_GAP_MS = 45_000
   /** A puzzle hint may stay valid while the same puzzle is still on screen. */
   const PET_HINT_TTL_MS = 18_000
 
@@ -4730,6 +5011,86 @@ export function apply(ctx, rawConfig) {
    * @param {object|null} receipt activeDelivery receipt
    * @param {object} [options] `{ animation, limit, priority, ttlMs, marker, speak }`
    */
+  /**
+   * Ask the local small VLM for a one-line description, when the player turned it on.
+   *
+   * Off by default: this is the only place the plugin talks to a second model, and
+   * it exists for the frames OCR cannot read. Every refusal path is logged; a
+   * missing model is not an error, it is the normal state of a fresh install.
+   *
+   * @param {'clue-scan'|'no-text-change'|'player-ask'} trigger
+   * @param {string} framePath
+   * @param {string[]} ocrLines
+   * @returns {Promise<object|null>}
+   */
+  async function maybeCaption(trigger, framePath, ocrLines = []) {
+    const config = visionConfig()
+    if (!config.enabled) return null
+    const now = Date.now()
+    const calls = (Array.isArray(watcher.visionCalls) ? watcher.visionCalls : []).filter((at) => now - at < 600000)
+    watcher.visionCalls = calls
+    const decision = shouldCaption({
+      config,
+      trigger,
+      ocrLines: Array.isArray(ocrLines) ? ocrLines : [],
+      frameAgeMs: 0,
+      callsInWindow: calls.length,
+      now,
+    })
+    if (!decision.use) {
+      void appendDecision({ t: now, kind: 'vision-caption', trigger, status: 'skipped', reason: decision.reason })
+      return null
+    }
+    watcher.visionCalls.push(now)
+    try {
+      const request = buildCaptionRequest({ framePath, prompt: '用一句话描述这个游戏画面里发生了什么，不要猜剧情。' })
+      const response = await fetch('http://127.0.0.1:' + config.port + '/caption', {
+        method: 'POST',
+        headers: request.headers,
+        body: JSON.stringify(request.body),
+        signal: AbortSignal.timeout(config.timeoutMs),
+      })
+      const json = await response.json().catch(() => null)
+      const parsed = parseCaptionResponse(json)
+      void appendDecision({ t: Date.now(), kind: 'vision-caption', trigger, status: parsed.ok ? 'ok' : 'empty', reason: parsed.reason, chars: parsed.caption.length })
+      return parsed.ok ? parsed : null
+    } catch (error) {
+      void appendDecision({ t: Date.now(), kind: 'vision-caption', trigger, status: 'unavailable', reason: error instanceof Error ? error.message.slice(0, 80) : String(error).slice(0, 80) })
+      return null
+    }
+  }
+
+  /** How long one bubble of a split reply stays up before the next one. */
+  const PET_SEGMENT_HOLD_MS = 2600
+  /** Gap between two bubbles of the same reply: long enough to read, short enough to stay one thought. */
+  const PET_SEGMENT_GAP_MS = 1800
+
+  /**
+   * Send one reply as a short sequence of complete bubbles.
+   *
+   * The 2026-12-07 review: 8 of 55 replies were cut mid-sentence, and a bubble
+   * that stops at 「更让…」 is worse than a quiet companion. Splitting keeps every
+   * sentence whole; only the first bubble speaks, because three TTS calls in a
+   * row is exactly what trips the provider's 429.
+   *
+   * @param {string[]} segments
+   * @param {object|null} receipt
+   * @param {object} [options] same as petSay
+   * @returns {Promise<boolean>} whether the first bubble was accepted
+   */
+  async function petSaySequence(segments, receipt = null, options = {}) {
+    const list = (Array.isArray(segments) ? segments : []).map((item) => String(item || '').trim()).filter((item) => item !== '')
+    if (list.length === 0) return false
+    let accepted = await petSay(list[0], receipt, { ...options, holdMs: PET_SEGMENT_HOLD_MS })
+    for (const segment of list.slice(1)) {
+      await new Promise((resolve) => setTimeout(resolve, PET_SEGMENT_GAP_MS))
+      if (receipt !== null && typeof receipt.token === 'string' && receipt.token !== '' && !captureValid(receipt.token)) break
+      const sent = await petSay(segment, receipt, { ...options, animation: null, speak: false, holdMs: PET_SEGMENT_HOLD_MS })
+      accepted = accepted || sent
+    }
+    return accepted
+  }
+
   async function petSay(text, receipt = null, options = {}) {
     if (petBackendKind() === 'off') return false
     const marker = options.marker || (receipt?.kind === 'fact' ? 'fact' : 'fish')
@@ -4762,9 +5123,11 @@ export function apply(ctx, rawConfig) {
       sourceAt,
       expiresAt: sourceAt + ttlMs,
       priority: Number(options.priority) || (marker === 'puzzle' || marker === 'fact' ? 2 : 1),
+      holdMs: Number(options.holdMs) || 0,
       marker,
       petWindow: marker === 'puzzle' ? 'puzzle' : (receipt?.kind === 'wake' ? 'wake' : 'reply'),
       animation: options.animation || null,
+      emotion: options.emotion || null,
       speak: options.speak !== false,
       shortened: shaped.shortened,
     }
@@ -4970,16 +5333,32 @@ export function apply(ctx, rawConfig) {
     if (!autoNotify() || watcher.notifyExhausted || banterMode() === 'facts') return
     if (!captureValid()) return
     const token = captureToken()
+    const now = Date.now()
     if (isScareMutedNow()) {
       if (puzzleMode()) noteSuppress('wake', 'scare')
       return
     }
+    const rawText = String((info && info.text) || '')
+    // A completion card outranks the cadence and the scene gate. The 2026-12-07
+    // 《黑暗小红帽》 run treated `TRUE END 3 「狼一样的男人」` as an ordinary cut, and
+    // the wrap-up after it never went out because the title screen counts as a
+    // menu. One ending wake per card, and one wrap-up wake per run.
+    // The card can be split over several OCR lines, so look back a few seconds.
+    const ending = endingMarkerOf(rawText) || endingFromRecentLines(now)
+    const endingFresh = isEndingWakeFresh({
+      marker: ending === null ? null : ending.marker,
+      lastEndingWakeAt: watcher.lastEndingWakeAt,
+      now,
+      gapMs: ENDING_WAKE_GAP_MS,
+    })
+    if (ending !== null && watcher.endingSeenAt === 0) watcher.endingSeenAt = now
+    const wrapUp = isWrapUpDue({ pending: watcher.wrapUpPending, sent: watcher.wrapUpSent })
+    const priority = endingFresh || wrapUp
     const sceneKind = currentScene()
-    if (sceneKind === 'scare' || sceneKind === 'credits' || sceneKind === 'menu') {
+    if (isSceneSuppressed({ sceneKind, priority })) {
       if (puzzleMode()) noteSuppress('wake', 'scene:' + sceneKind)
       return
     }
-    const now = Date.now()
     // Overlay policy: the wake still exists in coexist mode; passive/quiet only
     // decide whether *this* wake goes out, and every refusal is logged.
     if (puzzleMode()) {
@@ -4996,15 +5375,14 @@ export function apply(ctx, rawConfig) {
         return
       }
     }
-    if (now - watcher.notifyAt < notifyMinGapMs()) return
+    if (!priority && now - watcher.notifyAt < notifyMinGapMs()) return
     if (now - watcher.notifyWindowStart > 600000) {
       watcher.notifyWindowStart = now
       watcher.notifyCount = 0
     }
     const cap = notifyUnlimited() ? 0 : notifyMaxPer10Min()
-    if (cap > 0 && watcher.notifyCount >= cap) return
+    if (!priority && cap > 0 && watcher.notifyCount >= cap) return
 
-    const rawText = String((info && info.text) || '')
     // Full-screen capture also sees DSH's own UI (task badge, sidebar, composer).
     // Those repaints are not game content, so they never deserve a wake-up.
     if (isHostUi(rawText)) return
@@ -5017,13 +5395,30 @@ export function apply(ctx, rawConfig) {
       .map((line) => line.trim())
       .filter((line) => line !== '' && !isChromeLine(line) && !isNoiseLine(line) && !isEchoOfSelf(line))
       .join('；')
-    const speechLines = recentSpeechLines()
+    const speechLines = dedupeSpeechByChannel(recentSpeechLines())
     if (watcher.frames.length > 0) {
       const newest = watcher.frames[watcher.frames.length - 1]
       if (newest && typeof newest.ratio === 'number' && newest.ratio > 0 && newest.ratio < 0.02 && uiText.length === 0 && speechLines.length === 0) return
     }
+    // A repeated screen text is not news. The 2026-12-07 session was woken 15
+    // times by the load screen's 「记录 3」, which is exactly what pushed the model
+    // into describing scenery. Keep the wake only when something else moved (a
+    // cut, new speech) or when this line ends / wraps up the run.
+    const screenKey = uiText.slice(0, 80)
+    if (isRepeatedScreenOnly({
+      screenKey,
+      lastWakeScreen: watcher.lastWakeScreen,
+      speechCount: speechLines.length,
+      changeKind: String((info && info.kind) || ''),
+      priority,
+    })) {
+      if (puzzleMode()) noteSuppress('wake', 'repeat-screen')
+      return
+    }
 
     const bits = []
+    if (endingFresh) bits.push('【结局标记】' + ending.marker + '：这一局已经走到结局')
+    if (wrapUp) bits.push('【收尾】结局后已回到标题/菜单')
     if (info && typeof info.ratio === 'number') {
       // Name the kind: "换镜 41%" and "局部变化 5%" deserve different reactions,
       // and the wake prompt only carries this one prefix.
@@ -5070,18 +5465,26 @@ export function apply(ctx, rawConfig) {
     // One reaction, not a report. The old two-paragraph instruction ("第一段
     // 事件标题，第二段补细节") produced picture-observation reports instead of a
     // companion sitting next to the player; the few-shot pair anchors the tone.
-    const defaultInstruction = '你是坐在玩家旁边的看剧搭子，不是解说员，也不是复盘作者。'
-      + '只说当下这一下的反应：一句话，尽量少于24字，硬上限28字；'
-      + '禁止复述台词或画面内容、禁止解释人物心理和剧情作用、禁止列举外观和场景布局、禁止使用「画面/旁白/字幕/主播/主角」这类词；'
-      + '台词后面括号里的「害怕·喊」是听出来的语气，用来决定你怎么说，不要把括号念出来；'
-      + '优先吐槽、玩梗、短问句、轻微拆台；没把握就只回「无」。'
-    const fewShot = sceneKind === 'revelation'
-      ? '示例——好：' + PET_MARKER + ' 两条新闻不是重复，是两个世界各死了一个人。'
-      : '示例——好：' + PET_MARKER + ' 这哪是工作电话，这是心动来电。 好：' + PET_MARKER + ' 电话还没拨，先把日语判死刑了。'
+    // The built-in preset is the single source of truth: the inline copy used to
+    // describe a different companion, so the two could drift apart.
+    const defaultInstruction = WAKE_PROMPT_PRESETS.buddy.text
+    // Two emotional pairs anchor the tone, one joke proves the companion can
+    // still be funny, one bad example names the failure the 2026-12-07 review
+    // found: a deathbed line read as a horror beat.
+    const fewShot = sceneKind === 'emotional' || sceneKind === 'revelation'
+      ? '示例——好：' + PET_MARKER + ' 她一直在说对不起，可该道歉的好像不是她。 好：' + PET_MARKER + ' 有些话，到了墓前才说得出口。'
+        + ' 坏：' + PET_MARKER + ' 「一起走」这句话，听得人心里发凉。（把遗言当恐怖桥段，不要学）'
+      : '示例——好：' + PET_MARKER + ' 这哪是工作电话，这是心动来电。 好：' + PET_MARKER + ' 她一直在说对不起，可该道歉的好像不是她。'
         + ' 坏：' + PET_MARKER + ' 画面切回拨号那一拍了：工位旁冒出个气泡…（复述画面，不要学）'
     const selectedInstruction = wakePrompt()
+    // The style sentence is chosen from what is on screen *and* what was just
+    // said. A farewell and a threat share vocabulary ("一起走", "死亡"), so the
+    // recent dialogue is what tells an elegy from a warning.
+    const sceneText = sceneKind === 'revelation' || sceneKind === 'emotional'
+      ? watcher.scene.reason
+      : speechLines.slice(-3).map((line) => line.text).join(' ')
     const sceneStyle = classifyScene({
-      text: sceneKind === 'revelation' ? watcher.scene.reason : '',
+      text: sceneText,
       audio: watcher.lastAudioTag,
       tension: watcher.puzzle.tension,
     }).style
@@ -5093,7 +5496,16 @@ export function apply(ctx, rawConfig) {
     const prefix = '[肥鱼实况] ' + bits.join('；') + '。'
     // The dialogue itself, newest last. Timestamps let the model tie a line to
     // the picture it is looking at, and 48 chars per line keeps the prompt small.
-    const speechBlock = formatSpeechBlock(speechLines, { maxChars: 48 })
+    // Mark a line that only mentions a character as a report: the 2026-12-07
+    // review had a third-person sentence answered as if that person spoke it.
+    const castNames = await memoryCastNames()
+    const speechBlock = formatSpeechBlock(speechLines, { maxChars: 48, names: castNames })
+    // What the model said last never reached the wake path, so the same opening
+    // ("X 一出来就…") could repeat all session. Three lines is enough to break it.
+    const recentlySaid = watcher.recentBanter.slice(-3).map((line) => String(line).slice(0, 24))
+    const saidBlock = recentlySaid.length === 0
+      ? ''
+      : '（你刚说过：' + recentlySaid.join(' / ') + '。不要重复这些梗或句式。）'
     // The marker rule is what keeps the pet quiet: only a marked line is shown,
     // so "无" and other chatter never reach it.
     const markerRule = '（如果值得说，把这句话以 ' + PET_MARKER + ' 开头；没什么值得说的就只回「无」，不要加 ' + PET_MARKER + '。）' + TAG_HINT
@@ -5115,11 +5527,18 @@ export function apply(ctx, rawConfig) {
       ? ''
       : '（第一次见到的专有名词候选：' + freshNouns.map((candidate) => candidate.term).join('、')
         + '。先用 game_memory action=candidates 看它出现的原句，确认是人名/地名再记；普通词不要记。）'
-    const text = memo + prefix + speechBlock + instruction + '\n' + fewShot + markerRule + memoryHint + nounBlock
+    const sceneBlock = sceneFactBlock()
+    // The last few subtitle lines, so the wake carries the last beats instead of
+    // only the newest OCR reading. This is what keeps 「刚才那句」 available when
+    // the screen has already moved on to a load screen.
+    const screenBlock = recentScreenBlock()
+    // A wrap-up wake has one job: close the session instead of describing a menu.
+    const wrapUpHint = wrapUp ? '（这一局要收了：说一句告别或总结，别报画面。）' : ''
+    const text = memo + prefix + speechBlock + screenBlock + sceneBlock + instruction + '\n' + fewShot + saidBlock + markerRule + wrapUpHint + memoryHint + nounBlock
     // With a frame attached the model does not need the game_look round trip.
     // The note goes last so it wins over a custom instruction that still says
     // "call game_look first".
-    const textWithImage = memo + prefix + speechBlock + instruction + '\n' + fewShot + '（本条消息已附图，直接看，不必再调 game_look。）' + markerRule + memoryHint + nounBlock
+    const textWithImage = memo + prefix + speechBlock + screenBlock + sceneBlock + instruction + '\n' + fewShot + '（本条消息已附图，直接看，不必再调 game_look。）' + saidBlock + markerRule + wrapUpHint + memoryHint + nounBlock
     // Overlay appendix: appended after the untouched watch contract, trimmed by
     // its own budget. With the overlay off this is '' and the prompt is exactly
     // the historical string.
@@ -5144,6 +5563,13 @@ export function apply(ctx, rawConfig) {
       watcher.dataNoticeAt = now
       watcher.lastWakeAt = now
       watcher.notifyCount += 1
+      watcher.lastWakeScreen = screenKey
+      watcher.lastWakeScreenAt = now
+      if (endingFresh) watcher.lastEndingWakeAt = now
+      if (wrapUp) {
+        watcher.wrapUpPending = false
+        watcher.wrapUpSent = true
+      }
       // Only now are the candidates "mentioned": a wake that never arrived must
       // not swallow the one hint that would have introduced a character.
       nounTracker.markAnnounced(freshNouns.map((candidate) => candidate.term))
@@ -5159,6 +5585,8 @@ export function apply(ctx, rawConfig) {
         ...(info.sampledAt ? { observedAt: info.sampledAt } : {}),
         digest: digest.length,
         promptChars: composed.text.length,
+        ...(ending === null ? {} : { ending: ending.marker }),
+        ...(wrapUp ? { wrapUp: true } : {}),
         ...(puzzleMode() ? { wakePolicy: puzzleWakePolicy(), appendixChars: composed.appendixChars } : {}),
       })
     }
@@ -5170,6 +5598,13 @@ export function apply(ctx, rawConfig) {
       watcher.dataNoticeAt = now
       watcher.lastWakeAt = now
       watcher.notifyCount += 1
+      watcher.lastWakeScreen = screenKey
+      watcher.lastWakeScreenAt = now
+      if (endingFresh) watcher.lastEndingWakeAt = now
+      if (wrapUp) {
+        watcher.wrapUpPending = false
+        watcher.wrapUpSent = true
+      }
       nounTracker.markAnnounced(freshNouns.map((candidate) => candidate.term))
       void appendDecision({
         t: now,
@@ -5180,6 +5615,8 @@ export function apply(ctx, rawConfig) {
         image: wakeWithImage(),
         digest: digest.length,
         promptChars: composed.text.length,
+        ...(ending === null ? {} : { ending: ending.marker }),
+        ...(wrapUp ? { wrapUp: true } : {}),
         preview: composed.text.slice(0, 160),
       })
       return
@@ -5197,6 +5634,9 @@ export function apply(ctx, rawConfig) {
     }
     if (await sendNotice(text, { withImage: true, textWithImage, token, beatId, sourceAt: info.sampledAt, framePath: info.frame })) {
       wakeBookkeeping()
+      // A picture with no text is exactly what OCR cannot describe. The caption
+      // is fire-and-forget: it must never delay the bubble or the next wake.
+      detach(maybeCaption('no-text-change', info.frame, uiText === '' ? [] : [uiText]), 'vision-caption')
     }
   }
 
@@ -5270,7 +5710,14 @@ export function apply(ctx, rawConfig) {
     const petLimit = replyMarker === 'puzzle'
       ? PET_PUZZLE_CAP
       : receipt.kind === 'fact' ? Math.min(PET_FACT_CAP, petMaxChars()) : Math.min(PET_LINE_CAP, petMaxChars())
-    const shaped = shapeForPet(value, petLimit)
+    // A long reply used to be cut at the budget; the player saw half a sentence.
+    // Now it becomes up to N complete bubbles instead.
+    const splitMax = petSplitSegments()
+    const split = splitMax > 1 ? splitPetText(value, { limit: petLimit, maxSegments: splitMax }) : null
+    const pieces = split !== null && split.ok && split.segments.length > 1 ? split.segments : null
+    const shaped = split !== null && split.ok
+      ? { ok: true, text: split.segments[0] || '', reason: '', limit: petLimit, shortened: split.shortened, chars: split.chars }
+      : shapeForPet(value, petLimit)
     if (!shaped.ok) {
       void appendDecision({ t: Date.now(), kind: 'reply', beatId: receipt.beatId, status: 'filtered', reason: shaped.reason, chars: 0, marker: replyMarker })
       return
@@ -5304,11 +5751,17 @@ export function apply(ctx, rawConfig) {
     // this exact string back out of the bubble a second from now.
     watcher.recentBanter.push(value)
     while (watcher.recentBanter.length > 5) watcher.recentBanter.shift()
-    detach(petSay(value, receipt, {
+    // The standalone pet takes an explicit emotion; without it every tag collapses
+    // to neutral and the six tags look identical there.
+    const emotion = animation === null ? null : (tagToEmotion(tagged.tag)?.standalone || null)
+    const sayOptions = {
       animation,
-      limit: shaped.limit,
+      emotion,
+      limit: petLimit,
       marker: replyMarker === 'puzzle' ? 'puzzle' : receipt.kind === 'fact' ? 'fact' : 'fish',
-    }), 'pet-say')
+    }
+    if (pieces !== null) detach(petSaySequence(pieces, receipt, sayOptions), 'pet-say')
+    else detach(petSay(value, receipt, sayOptions), 'pet-say')
     void appendDecision({
       t: Date.now(),
       kind: 'reply',
@@ -5843,7 +6296,29 @@ export function apply(ctx, rawConfig) {
         score: line && typeof line.score === 'number' ? line.score : 0,
       }))
       .filter((line) => line.text.length >= 2 && line.score >= 0.4)
+    // Keep the last region read: it is the only OCR path that preserves the
+    // vertical position, which is what scene regions need.
+    watcher.sceneLines = lines
+    watcher.sceneLinesAt = Date.now()
     return lines
+  }
+
+  /**
+   * Structured facts for the configured HUD / inventory / map regions.
+   *
+   * Empty unless the player configured regions *and* a region read happened in
+   * the last minute; a stale layout would describe the previous room.
+   *
+   * @returns {string} one line, or ''
+   */
+  function sceneFactBlock() {
+    const regions = sceneRegions()
+    if (regions.hud === null && regions.inventory === null && regions.map === null) return ''
+    if (!Array.isArray(watcher.sceneLines) || watcher.sceneLines.length === 0) return ''
+    if (Date.now() - watcher.sceneLinesAt > 60000) return ''
+    const { facts } = buildFacts({ lines: watcher.sceneLines, regions, iconMap: sceneIconMap() })
+    const line = describeFacts(facts)
+    return line === '' ? '' : '[场景] ' + line + '\n'
   }
 
   /**
@@ -5977,9 +6452,9 @@ export function apply(ctx, rawConfig) {
   }
 
   /** Classify one sample's change against the configured dialogue band. */
-  function classifySample({ ratio, rowCounts = null, cols = GRID_COLS, rows = GRID_ROWS, back = null }) {
+  function classifySample({ ratio, rowCounts = null, cols = GRID_COLS, rows = GRID_ROWS, back = null, cellsBefore = null, cellsAfter = null }) {
     const range = bandFractionRange()
-    return classifyChange({
+    const base = classifyChange2({
       ratio,
       rowCounts,
       cols,
@@ -5987,7 +6462,30 @@ export function apply(ctx, rawConfig) {
       bandTop: range.floor,
       bandBottom: range.ceiling,
       back,
+      cellsBefore,
+      cellsAfter,
     })
+    // An overlay is text, and OCR already covers it. Even when two rewritten
+    // subtitle rows fill a whole block, this stays a subtitle — otherwise every
+    // line of dialogue would earn a wake.
+    if (base.kind === 'overlay') return { ...base, localCut: false, areaCut: false }
+    const localCut = changeLocalCut() && base.localCut === true
+    const areaCut = changeAreaCut() && base.areaCut === true
+    return { ...base, localCut, areaCut }
+  }
+
+  /**
+   * The extra criteria count only for a picture that is already moving: a hot
+   * block or a changed area is a reason to look, not a reason to look twice.
+   *
+   * @param {{kind: string, ratio: number, localCut?: boolean, areaCut?: boolean}} change
+   * @returns {boolean}
+   */
+  function shouldWakeWithCriteria(change) {
+    if (shouldWake(change)) return true
+    if (change === null || typeof change !== 'object') return false
+    if (change.kind === 'overlay' || change.kind === 'flash' || change.kind === 'none') return false
+    return change.localCut === true || change.areaCut === true
   }
 
   /**
@@ -6115,7 +6613,7 @@ export function apply(ctx, rawConfig) {
     if (watcher.puzzle.lastPlayerAskAt > 0 && now - watcher.puzzle.lastPlayerAskAt < 30_000) return
     if (puzzleMode() && !banterAllowed({ policy: puzzleBanterPolicy(), now,
       lastPuzzleChangeAt: watcher.puzzle.lastPuzzleChangeAt, lastPlayerAskAt: watcher.puzzle.lastPlayerAskAt }).allowed) return
-    if (['scare', 'credits', 'menu', 'revelation'].includes(currentScene()) || now - watcher.lastBanterAt < banterEverySec() * 1000) return
+    if (['scare', 'credits', 'menu', 'revelation', 'emotional'].includes(currentScene()) || now - watcher.lastBanterAt < banterGapMs()) return
     const fact = factTracker.next(now)
     if (!fact || (!banterShadow() && !shadowMode() && petBackendKind() === 'off')) return
     if (!banterShadow() && !shadowMode()) {
@@ -6222,7 +6720,7 @@ export function apply(ctx, rawConfig) {
       if (watcher.frames.length > frameHistory()) watcher.frames.splice(0, watcher.frames.length - frameHistory())
       // The timeline got the event either way; only a cut or a big move is worth
       // interrupting the player for.
-      if (!boxChanged && shouldWake(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts, frame: record.path, sampledAt: record.at }), 'wake')
+      if (!boxChanged && shouldWakeWithCriteria(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts, frame: record.path, sampledAt: record.at }), 'wake')
       await pruneFrames(framesDir(), keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
     } catch (error) {
       watcher.error = error instanceof Error ? error.message : String(error)
@@ -6796,6 +7294,13 @@ export function apply(ctx, rawConfig) {
     watcher.wakeImages = 0
     watcher.lastImageWakeAt = 0
     watcher.lastWakeAt = 0
+    watcher.endingSeenAt = 0
+    watcher.lastEndingWakeAt = 0
+    watcher.wrapUpPending = false
+    watcher.wrapUpSent = false
+    watcher.lastWakeScreen = ''
+    watcher.lastWakeScreenAt = 0
+    watcher.recentScreenLines = []
     watcher.petSaid = 0
     watcher.petLastText = ''
     watcher.lastIdleAnimAt = 0
@@ -9530,12 +10035,18 @@ export function apply(ctx, rawConfig) {
       const ratio = changedRatio(previous, probe.cells)
       watcher.lastRatio = ratio
       if (ratio < settings.changeThreshold) return
+      // Three criteria instead of one: a hot 3x2 block (a small dialogue box, an
+      // item appearing) or a changed area both count, but a subtitle rewrite must
+      // stay an overlay — measured on 24x14, two rewritten subtitle rows fill a
+      // whole block and would otherwise fire on every line.
       const change = classifySample({
         ratio,
         rowCounts: rowCountsFromCells(previous, probe.cells, GRID_COLS, GRID_ROWS),
         cols: GRID_COLS,
         rows: GRID_ROWS,
         back: previous2 === null ? null : changedRatio(previous2, probe.cells),
+        cellsBefore: previous,
+        cellsAfter: probe.cells,
       })
       if (change.kind === 'flash') {
         // Only a picture change can be undone: a subtitle blinking back out is
@@ -9575,7 +10086,7 @@ export function apply(ctx, rawConfig) {
       kickOcr(watcher.lastFrameAt)
       // The timeline got the event either way; only a cut or a big move is worth
       // interrupting the player for.
-      if (shouldWake(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts, frame: record.path, sampledAt: record.at }), 'wake')
+      if (shouldWakeWithCriteria(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts, frame: record.path, sampledAt: record.at }), 'wake')
       await pruneFrames(framesDir(), keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
     } catch (error) {
       if (generation !== watcher.generation) return

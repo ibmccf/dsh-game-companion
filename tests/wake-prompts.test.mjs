@@ -20,6 +20,18 @@ test('wake prompt presets default to buddy and expose readable built-ins', () =>
   assert.match(WAKE_PROMPT_PRESETS.buddy.text, /不要用「画面\/字幕\/旁白显示」/)
 })
 
+test('the prompts carry story-first rules that work for any game', () => {
+  for (const preset of ['buddy', 'narrator']) {
+    const text = WAKE_PROMPT_PRESETS[preset].text
+    assert.match(text, /剧情优先/)
+    assert.match(text, /结局处理/)
+    assert.match(text, new RegExp('END'))
+  }
+  // The improvement must not smuggle one game's cast into the shared prompt.
+  const added = WAKE_PROMPT_PRESETS.buddy.text
+  assert.doesNotMatch(added, /外婆|猎人|奴隶|小红帽/)
+})
+
 test('legacy custom flag still selects custom when no preset is stored', () => {
   assert.equal(resolveWakePromptPreset('', true), 'custom')
   assert.equal(resolveWakePrompt({ useCustom: true, custom: '  保留旧配置  ' }), '保留旧配置')

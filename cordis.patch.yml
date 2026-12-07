@@ -114,6 +114,34 @@
         # the "do not repeat" note and the 🐟 marker rule are appended by the plugin.
         useCustomBanterPrompt: false
         banterPrompt: ''
+        # 'adaptive' spaces beats by scene, player activity and the last line's
+        # length; 'fixed' keeps banterEverySec exactly as before.
+        banterPace: adaptive
+        # Split a long reply into at most N complete bubbles instead of cutting it
+        # mid-sentence; 0 restores the historical cut-at-budget behaviour.
+        petSplitSegments: 3
+        # Remembered facts shown next to each character in the digest (0 = none).
+        memoryFactsPerCharacter: 2
+        # Audio channels: a legacy source string, or JSON
+        # [{"channel":"game","source":"loopback","enabled":true,"weight":1}, ...]
+        # with channel in game|desktop|player. player is off unless set explicitly.
+        audioChannels: ''
+        # Extra change criteria: a hot 3x2 block or a changed area also wakes.
+        # A subtitle rewrite never counts, however large the block.
+        changeLocalCut: true
+        changeAreaCut: true
+        # Scene regions as JSON {"hud":"x,y,w,h","inventory":"...","map":"..."} in
+        # fractions of the frame, plus an icon replacement map
+        # {"@key":"钥匙"}. Facts ride in front of a wake as [场景] ...; both empty = off.
+        sceneRegions: ''
+        sceneIconMap: ''
+        # Small VLM: off by default. Captions are on demand only (no-text frames,
+        # clue scans, a player question) and never delay a bubble. Needs
+        # vision/service.py running with VISION_MODEL pointing at local weights.
+        visionVlm: false
+        visionVlmModel: ''
+        visionVlmMaxPer10Min: 6
+        visionVlmPort: 8768
         # Story memory: one space per game or video. Empty memorySpace derives from
         # processName/windowTitle, or the real window title in video-title mode.
         memoryEnabled: true

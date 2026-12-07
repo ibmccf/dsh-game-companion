@@ -38,6 +38,20 @@ test('plain text is returned unchanged', () => {
   assert.deepEqual(splitTag(undefined), { text: '', anim: null, tag: null })
 })
 
+test('a tag followed by sentence punctuation is still stripped', () => {
+  // 2026-12-07 《黑暗小红帽》: the model wrote 「……（疑）。」 and the pet's TTS
+  // read 「疑」 aloud (the transcript recorded 「咦?」). The full stop stays, the
+  // tag disappears, and the animation still fires.
+  const result = splitTag('🐟 一圈树桩围过来，这片林子像被人剃过一遍（疑）。')
+  assert.deepEqual(result, {
+    text: '🐟 一圈树桩围过来，这片林子像被人剃过一遍。',
+    anim: '东张西望',
+    tag: '疑',
+  })
+  assert.equal(splitTag('有点怕（吓）！').text, '有点怕！')
+  assert.equal(splitTag('他睡着了(困)…').text, '他睡着了…')
+})
+
 test('every whitelisted tag maps to a real animation name', () => {
   for (const [tag, anim] of Object.entries(TAG_ANIMATIONS)) {
     assert.equal(typeof anim, 'string')

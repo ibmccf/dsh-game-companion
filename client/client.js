@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'captureRect', 'autoVideoBox', 'videoBoxIntervalSec', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'standalonePort', 'standaloneToken', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min']
+    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'captureRect', 'autoVideoBox', 'videoBoxIntervalSec', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'standalonePort', 'standaloneToken', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min', 'petSplitSegments', 'banterPace', 'memoryFactsPerCharacter', 'audioChannels', 'changeLocalCut', 'changeAreaCut', 'sceneRegions', 'sceneIconMap', 'visionVlm', 'visionVlmModel', 'visionVlmMaxPer10Min', 'visionVlmPort']
 
     /**
      * Only the preset labels live here. The preview text is whatever the Host
@@ -1193,6 +1193,59 @@ window.__ModuleLoader__.load({
             style: inputStyle(disabled),
           })),
 
+        h(Row, { label: '局部突变也唤醒', hint: '除了整体比例，某个 3×2 小块突然变了也算一次事件（小对话框、道具出现）。整行字幕改写不算。' },
+          h(Toggle, { label: '局部块判据', checked: draft.values.changeLocalCut !== false, disabled, onChange: (on) => update('changeLocalCut', on) })),
+
+        h(Row, { label: '面积变化也唤醒', hint: '分散但覆盖面够大的变化（约 4% 格子）也算事件；动画多的游戏会更吵，介意就关。' },
+          h(Toggle, { label: '面积判据', checked: draft.values.changeAreaCut !== false, disabled, onChange: (on) => update('changeAreaCut', on) })),
+
+        h(SectionMark, { title: '非文字画面（可选）', hint: '没有台词时靠什么看懂' }),
+
+        h(Row, { label: '场景区域', hint: 'JSON，分率坐标，例如 {"inventory":"0.02,0.55,0.30,0.40","map":"0.60,0.60,0.38,0.38"}。只对线索扫描帧生效；留空关闭。' },
+          h('input', {
+            type: 'text',
+            placeholder: '{"inventory":"0.02,0.55,0.30,0.40"}',
+            value: String(draft.values.sceneRegions || ''),
+            disabled,
+            onChange: (event) => update('sceneRegions', event.target.value),
+            style: inputStyle(disabled),
+          })),
+
+        h(Row, { label: '图标替换', hint: 'JSON，把难认的图标换成文字，例如 {"@key":"钥匙","*":"宝石"}。' },
+          h('input', {
+            type: 'text',
+            placeholder: '{"@key":"钥匙"}',
+            value: String(draft.values.sceneIconMap || ''),
+            disabled,
+            onChange: (event) => update('sceneIconMap', event.target.value),
+            style: inputStyle(disabled),
+          })),
+
+        h(Row, { label: '小 VLM 描述', hint: '只对「画面变了但没有文字」的帧按需调用本地小模型，补一句画面描述；默认关闭。需要 vision/service.py 运行且 VISION_MODEL 指向本地权重，缺失时静默跳过。' },
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: '460px' } },
+            h(Toggle, { label: '启用小 VLM', checked: draft.values.visionVlm === true, disabled, onChange: (on) => update('visionVlm', on) }),
+            h('input', {
+              type: 'text',
+              placeholder: '模型名或路径（仅备注，实际路径由 VISION_MODEL 决定）',
+              value: String(draft.values.visionVlmModel || ''),
+              disabled,
+              onChange: (event) => update('visionVlmModel', event.target.value),
+              style: inputStyle(disabled),
+            }),
+            h('div', { style: { display: 'flex', gap: '8px' } },
+              h('input', {
+                type: 'number', min: 1, max: 60, step: 1, 'aria-label': '每 10 分钟调用上限', disabled,
+                value: String(draft.values.visionVlmMaxPer10Min ?? 6),
+                onChange: (event) => update('visionVlmMaxPer10Min', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('input', {
+                type: 'number', min: 1024, max: 65535, step: 1, 'aria-label': '侧车端口', disabled,
+                value: String(draft.values.visionVlmPort ?? 8768),
+                onChange: (event) => update('visionVlmPort', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })))),
+
         h(Row, { label: '自动裁黑边', hint: '游戏是 4:3、窗口更长时会上下留黑边；开启后保存的截图会裁掉纯黑边条，省一半 image token。' },
           h('label', {
             style: {
@@ -1723,6 +1776,16 @@ window.__ModuleLoader__.load({
             (draft.values.audioSource || '') !== '' ? h(AudioMeter) : null,
           )),
 
+        h(Row, { label: '多通道（实验）', hint: 'JSON 数组，例如 [{"channel":"game","source":"loopback","weight":1},{"channel":"desktop","source":"loopback","weight":0.4}]；channel 取 game/desktop/player。留空 = 用上面的单路设置。player（麦克风）默认关闭，需要显式写 enabled:true。' },
+          h('input', {
+            type: 'text',
+            placeholder: '[{"channel":"game","source":"loopback","weight":1}]',
+            value: String(draft.values.audioChannels || ''),
+            disabled,
+            onChange: (event) => update('audioChannels', event.target.value),
+            style: inputStyle(disabled),
+          })),
+
         h(Row, { label: '使用此音源作为素材', hint: '窗口采集不会自动隔离声音；仅在确认音源属于目标时开启。关闭仍可看转写诊断。' },
           h(Toggle, { label: '信任当前音源', checked: draft.values.trustAudioSource === true, disabled, onChange: (on) => update('trustAudioSource', on) })),
 
@@ -1959,6 +2022,18 @@ window.__ModuleLoader__.load({
                 style: inputStyle(disabled),
               })),
 
+            h(Row, { label: '人物事实条数', hint: '唤醒摘要里每个人物后面带几条记忆事实（0–2）；0 = 只留名字与身份。' },
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 2,
+                step: 1,
+                value: String(draft.values.memoryFactsPerCharacter ?? 2),
+                disabled,
+                onChange: (event) => update('memoryFactsPerCharacter', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
             h(Row, { label: '写入上限', hint: '每 10 分钟最多新增几条记忆，默认 3。改动已有条目、关闭已解开的伏笔不受这个限制。' },
               h('input', {
                 type: 'number',
@@ -2143,6 +2218,18 @@ window.__ModuleLoader__.load({
                 style: inputStyle(disabled),
               })),
 
+            h(Row, { label: '长回复拆条', hint: '超长回复按句拆成最多几条完整气泡，而不是截断；0 = 退回旧行为（按句子断点裁掉）。' },
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 3,
+                step: 1,
+                value: String(draft.values.petSplitSegments ?? 3),
+                disabled,
+                onChange: (event) => update('petSplitSegments', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
             h(Row, { label: '只发有料的', hint: '打开后，只有模型以 🐟 开头标记的回复才会进气泡；「无」和普通闲聊都不发。' },
               h(Toggle, {
                 label: '只播报值得说的',
@@ -2210,6 +2297,17 @@ window.__ModuleLoader__.load({
                     onChange: (event) => update('banterEverySec', Number(event.target.value)),
                     style: inputStyle(disabled),
                   })),
+
+                h(Row, { label: '节奏', hint: '自适应：按场景、你是否刚在操作、上一句多长来决定下一次开口；固定：完全按上面的间隔。' },
+                  h('select', {
+                    value: draft.values.banterPace === 'fixed' ? 'fixed' : 'adaptive',
+                    disabled,
+                    onChange: (event) => update('banterPace', event.target.value),
+                    style: inputStyle(disabled),
+                  }, [
+                    { value: 'adaptive', label: '自适应（推荐）' },
+                    { value: 'fixed', label: '固定间隔' },
+                  ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
 
                 h(Row, { label: '什么时候开口', hint: '攒够就说：每两句像样的台词就能开口，热闹但难免有几句子废话。有戏才说：还要画面变化够大或音效够炸，安静、更准，但剧情平的时候可能几分钟不出声。浏览器界面文字不算台词。' },
                   h('select', {
@@ -2455,6 +2553,18 @@ window.__ModuleLoader__.load({
       if (next.notifyUnlimited === undefined) next.notifyUnlimited = false
       if (!Number.isFinite(next.notifyMaxPer10Min)) next.notifyMaxPer10Min = 10
       if (!Number.isFinite(next.keepFrames)) next.keepFrames = 60
+      if (!Number.isFinite(next.petSplitSegments)) next.petSplitSegments = 3
+      if (next.banterPace !== 'fixed' && next.banterPace !== 'adaptive') next.banterPace = 'adaptive'
+      if (!Number.isFinite(next.memoryFactsPerCharacter)) next.memoryFactsPerCharacter = 2
+      if (next.audioChannels === undefined) next.audioChannels = ''
+      if (next.changeLocalCut === undefined) next.changeLocalCut = true
+      if (next.changeAreaCut === undefined) next.changeAreaCut = true
+      if (next.sceneRegions === undefined) next.sceneRegions = ''
+      if (next.sceneIconMap === undefined) next.sceneIconMap = ''
+      if (next.visionVlm === undefined) next.visionVlm = false
+      if (next.visionVlmModel === undefined) next.visionVlmModel = ''
+      if (!Number.isFinite(next.visionVlmMaxPer10Min)) next.visionVlmMaxPer10Min = 6
+      if (!Number.isFinite(next.visionVlmPort)) next.visionVlmPort = 8768
       if (!Number.isFinite(next.frameHistory)) next.frameHistory = 60
       if (!Number.isFinite(next.eventCapacity)) next.eventCapacity = 500
       if (!Number.isFinite(next.keepTextEvents)) next.keepTextEvents = 200
@@ -2558,6 +2668,13 @@ window.__ModuleLoader__.load({
       for (const key of FIELDS) {
         if (sameField(key, draft[key], values[key])) continue
         let value = draft[key]
+        if (key === 'petSplitSegments') value = clamp(Number(value), 0, 3, 3)
+        if (key === 'banterPace') value = value === 'fixed' ? 'fixed' : 'adaptive'
+        if (key === 'memoryFactsPerCharacter') value = clamp(Number(value), 0, 2, 2)
+        if (key === 'audioChannels' || key === 'sceneRegions' || key === 'sceneIconMap' || key === 'visionVlmModel') value = String(value ?? '')
+        if (key === 'changeLocalCut' || key === 'changeAreaCut' || key === 'visionVlm') value = value !== false
+        if (key === 'visionVlmMaxPer10Min') value = clamp(Number(value), 1, 60, 6)
+        if (key === 'visionVlmPort') value = clamp(Number(value), 1024, 65535, 8768)
         if (key === 'intervalMs') value = clamp(Number(value), 500, 60000, 1500)
         if (key === 'changeThreshold') value = clamp(fromPercent(Number(value)), 0.001, 1, 0.03)
         if (key === 'captureMode') value = value === 'window' ? 'window' : 'screen'
