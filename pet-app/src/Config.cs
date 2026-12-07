@@ -78,7 +78,7 @@ namespace DshPet
         /// <summary>Azure region, e.g. eastasia; only used when cloudMode=azure.</summary>
         public string CloudRegion = "eastasia";
         public string CloudVoice = "zh-CN-XiaoxiaoNeural";
-        public int CloudTimeoutMs = 1200;
+        public int CloudTimeoutMs = 3000;
         public int CloudStubDelayMs = 2600;
 
         public SpeechConfig Clone()
@@ -346,7 +346,7 @@ namespace DshPet
             MaxEventHistory = ClampInt(MaxEventHistory, 100, 10000, 1000);
             Speech.Rate = ClampInt(Speech.Rate, -10, 10, 0);
             Speech.Volume = ClampInt(Speech.Volume, 0, 100, 90);
-            Speech.CloudTimeoutMs = ClampInt(Speech.CloudTimeoutMs, 100, 15000, 1200);
+            Speech.CloudTimeoutMs = ClampInt(Speech.CloudTimeoutMs, 100, 15000, 3000);
             if (string.IsNullOrEmpty(Speech.CloudRegion)) Speech.CloudRegion = "eastasia";
             Speech.CloudStubDelayMs = ClampInt(Speech.CloudStubDelayMs, 0, 30000, 2600);
             if (Speech.Engine != "sapi" && Speech.Engine != "silent" && Speech.Engine != "cloud") Speech.Engine = "sapi";

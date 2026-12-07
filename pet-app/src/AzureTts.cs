@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -139,8 +139,8 @@ namespace DshPet
                 request = (HttpWebRequest)WebRequest.Create(url);
                 request.Method = "POST";
                 request.Proxy = null;
-                request.Timeout = Math.Max(1000, timeoutMs);
-                request.ReadWriteTimeout = Math.Max(1000, timeoutMs);
+                request.Timeout = Math.Max(3000, timeoutMs);
+                request.ReadWriteTimeout = Math.Max(3000, timeoutMs);
                 request.ContentType = "application/ssml+xml";
                 request.UserAgent = AppInfo.UserAgent;
                 request.Headers["Ocp-Apim-Subscription-Key"] = key;
