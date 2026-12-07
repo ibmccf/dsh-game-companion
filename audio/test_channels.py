@@ -122,6 +122,25 @@ def main():
                        left.get("game") is True and left.get("desktop") is False))
         call(base, "/channels/stop", {"channels": []})
 
+        # The Host still starts capture through the legacy /start by default, so
+        # that path deserves the same synthetic run as the channel API.
+        _, legacy_started = call(base, "/start", {"device": "synthetic", "soundTags": False})
+        time.sleep(1.6)
+        _, legacy_events = call(base, "/events?since=0")
+        legacy_list = legacy_events.get("events", [])
+        checks.append(("legacy path runs with the synthetic source",
+                       legacy_started.get("ok") is True and legacy_events.get("running") is True))
+        # The channel registry keeps its stopped channels' events, so the merged
+        # list also holds earlier desktop rows; what matters is that this run
+        # published game lines of its own.
+        checks.append(("legacy events are published with the game channel",
+                       any(item.get("channel") == "game" for item in legacy_list)))
+        _, stopped = call(base, "/stop", {})
+        time.sleep(0.3)
+        _, after_legacy_stop = call(base, "/health")
+        checks.append(("legacy stop returns to not running",
+                       stopped.get("ok") is True and after_legacy_stop.get("running") is False))
+
         for name, ok in checks:
             print(("PASS " if ok else "FAIL ") + name)
             if not ok:

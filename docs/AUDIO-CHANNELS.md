@@ -32,7 +32,7 @@ GET  /health                   -> 旧字段 + "channels"
 | ASR 优先队列 | `ChannelQueue` 入队 desktop/player/game，出队顺序 `game, player, desktop`；未知标签归一为 game |
 | Host 侧 | 通道标签透传、时钟偏差 150ms、提问打断均有断言（`tests/audio-wiring.test.mjs`、`tests/audio-channels.test.mjs`，共 21 例） |
 | 分段器隔离 | 假分段器自测：`game`/`player` 各自实例、同名复用、出队顺序 `game→player→desktop` |
-| 合成声源 | `source: "synthetic"`（440Hz 正弦，无需设备）跑通完整采集：两条通道并行、事件带 `channel`、id 全局递增、停一条另一条继续；共 13 项冒烟全 PASS |
+| 合成声源 | `source: "synthetic"`（440Hz 正弦，无需设备）跑通完整采集：两条通道并行、事件带 `channel`、id 全局递增、停一条另一条继续；**旧单流 `/start` 路径同样跑通**（事件带 game 通道、`/stop` 复位）；共 16 项冒烟全 PASS |
 
 ## 3.1 取消请求为什么会被接受（静态核对）
 

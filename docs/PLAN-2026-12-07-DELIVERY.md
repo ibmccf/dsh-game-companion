@@ -24,7 +24,7 @@
 | 项 | 结果 |
 |---|---|
 | Node 全量 | **774 / 774 通过**（含本轮新增 107 项：语义 36、音频 20、桌宠 14、唤醒/门控等） |
-| 音频侧车 | `audio/test_channels.py` **13/13 PASS**：除无设备路径外，新增合成声源跑通双通道并行采集（事件带 channel、id 全局递增、单停不影响另一条） |
+| 音频侧车 | `audio/test_channels.py` **16/16 PASS**：无设备路径 + 合成声源下的双通道并行采集（事件带 channel、id 全局递增、单停不影响另一条）+ 旧单流 `/start`/`/stop` 真实采集与复位 |
 | 嵌入侧车 | `embed/test_service.py` **4/4 PASS**（无模型降级：model:null、/embed 503、进程存活） |
 | 桌宠自测 | `pet-app/selftest.ps1` **111/111 PASS**（含 B1 与 V4 改动） |
 | 素材包 | 占位包 `--validate-pack` → `ok:true`；缺文件/缺目录 → exit 1 且不崩；`--pack-render` 合成两帧，本体取色与口型差异均正确 |
