@@ -375,6 +375,12 @@ OCR 那三个调参项（一次读几帧、对话带缓冲、重复静音阈值�
   桌宠后显示端口、配对令牌、连接状态与「测试气泡」按钮。状态与测试气泡经 Host 的两个回环路由
   `/dsh-game-companion/pet-standalone/status|test` 代理（浏览器不能直连应用），**不要求盯屏开启**。
 - 插件**不调用** `/v1/control`；静音/跳过只走应用托盘。
+- **本机联调（2026-12-07）**：启动 `standalone-pet/dist/Pet.exe`（默认配置，令牌从应用 config.json 读取）后，
+  后端直发一条消息：`/v1/status` 返回 `connected`（`readyAt` 有值、`protocol=dsh-pet-protocol`），
+  `POST /v1/messages` 返回 `playing`，`/v1/events` 收到该 messageId 的 `bubbleShown`，回声按
+  `bubbleShown` 时刻登记一次；该次启动 `speechAvailable=false`、事件为 `speechSkipped`，所以登记为
+  非 spoken（没有假装收到 `speechStarted`）。错误路径：错误令牌返回 401 且不发送，离线端口 2ms
+  内返回 `ECONNREFUSED`，都不阻塞调用方。
 
 **触发方式（方案 B）**：不是播报机械摘要，而是**回显模型自己那句回复**。机制是监听宿主的
 `session/event`：一次唤醒打开 90 秒窗口，窗口内该会话的第一段 `assistant/message` 文本会被发给宠物；
