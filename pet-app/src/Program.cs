@@ -79,6 +79,15 @@ namespace DshPet
         [STAThread]
         private static int Main(string[] args)
         {
+            // V4-1: a pack can be validated without starting the pet.
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] != "--validate-pack") continue;
+                string packDir = i + 1 < args.Length ? args[i + 1] : "";
+                PetPack pack = PetPack.Load(packDir);
+                Console.WriteLine(Json.Serialize(pack.ToReport(), true));
+                return pack.Ok ? 0 : 1;
+            }
             CliOptions options = CliOptions.Parse(args);
             Native.EnableBestDpiAwareness();
             AppPaths paths = AppPaths.Create(options.Profile, options.DataDir);

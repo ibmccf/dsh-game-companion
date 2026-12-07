@@ -1,0 +1,80 @@
+{
+  "name": "占位素材包（几何）",
+  "author": "dsh-game-companion",
+  "license": "self-made",
+  "canvas": {
+    "width": 256,
+    "height": 256
+  },
+  "fps": 12,
+  "layers": [
+    {
+      "id": "body",
+      "z": 0,
+      "art": {
+        "neutral": "body/neutral.png",
+        "happy": "body/happy.png",
+        "sad": "body/sad.png",
+        "angry": "body/angry.png",
+        "surprised": "body/surprised.png",
+        "shy": "body/shy.png",
+        "thinking": "body/thinking.png",
+        "loading": "body/loading.png",
+        "sleepy": "body/sleepy.png",
+        "laugh": "body/laugh.png"
+      }
+    },
+    {
+      "id": "mouth",
+      "z": 10,
+      "anchor": [
+        0.5,
+        0.72
+      ],
+      "art": {
+        "closed": "mouth/closed.png",
+        "half": "mouth/half.png",
+        "open": "mouth/open.png"
+      }
+    },
+    {
+      "id": "eyes",
+      "z": 20,
+      "anchor": [
+        0.5,
+        0.42
+      ],
+      "art": {
+        "open": "eyes/open.png",
+        "closed": "eyes/closed.png"
+      }
+    }
+  ],
+  "blink": {
+    "layer": "eyes",
+    "closedMs": 90,
+    "everyMs": [
+      2800,
+      6500
+    ]
+  },
+  "speak": {
+    "layer": "mouth",
+    "fps": 8,
+    "pattern": [
+      "closed",
+      "half",
+      "open",
+      "half"
+    ]
+  },
+  "idle": {
+    "breath": {
+      "scale": [
+        1,
+        1.02
+      ],
+      "periodMs": 3200
+    }
+  }
+}

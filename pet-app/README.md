@@ -281,3 +281,14 @@ show / hide / toggle-visible、mute / unmute / toggle-mute、skip、move-mode、
 ## 11. 版本
 
 - v1.0.0（本轮）：透明置顶静态桌宠、托盘、单实例、气泡分段/截断、SAPI 离线语音、静音/跳过、代次/租约/取消、事件游标、输入校验与鉴权、云 TTS 适配器与超时降级、设置（含本地图片）、自检脚本与文档。
+
+## V4 素材包（实验）
+
+分层 PNG 素材包：`manifest.json` + body/mouth/eyes 三层。自带一份几何占位包
+`assets/placeholder-pack`，可直接校验：
+
+```powershell
+pet-app\dist\Pet.exe --validate-pack "pet-app\assets\placeholder-pack"
+```
+
+规范与字段见 `docs/pet-pack.md`。渲染（合成、眨眼、口型）仍在开发中，当前版本仍显示内置图。
