@@ -101,6 +101,16 @@ python embed/service.py --port 8769
 node tools/semantic-calibrate.mjs --csv <dialogue.csv> --column text
 ```
 
+**性能实测**（同一台机器，INT8 权重，CPU）：
+
+| 指标 | 计划预算 | 实测 |
+|---|---|---|
+| 侧车冷启动到 `/health` 有模型 | ≤ 2 s | **579 ms** |
+| 单条嵌入（16–28 字） | p95 ≤ 30 ms | 中位 **5 ms**，p95 **7 ms** |
+| 一批 10 条 | — | 中位 21 ms，p95 23 ms |
+| 索引检索 2000 × 512 top-5 | ≤ 5 ms | **2.95 ms** |
+| 模型体积 | ≤ 40 MB | **24.0 MB**（`model_quantized.onnx`） |
+
 **召回阈值实算**（真模型，记忆行 × 查询行）：
 
 | 查询 | 记忆行 | 余弦 | 0.60 是否命中 |
