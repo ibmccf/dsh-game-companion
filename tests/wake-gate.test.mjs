@@ -71,3 +71,12 @@ test('the same screen text alone is not a reason to wake', () => {
   // An ending or wrap-up is never demoted.
   assert.equal(isRepeatedScreenOnly({ ...base, speechCount: 0, changeKind: 'partial', priority: true }), false)
 })
+test('two different ending cards still earn their own wake', () => {
+  // A bad end, then the true end seconds later: the second card names the run.
+  assert.equal(isEndingWakeFresh({ marker: 'BAD END 2', lastEndingWakeAt: 1000, lastEndingMarker: 'BAD END 2', now: 5000 }), false)
+  assert.equal(isEndingWakeFresh({ marker: 'TRUE END 3', lastEndingWakeAt: 1000, lastEndingMarker: 'BAD END 2', now: 5000 }), true)
+  // A re-read of the same card inside the window stays quiet.
+  assert.equal(isEndingWakeFresh({ marker: 'TRUE END 3', lastEndingWakeAt: 1000, lastEndingMarker: '', now: 2000 }), false)
+  // Without a stored marker the old window rule still applies.
+  assert.equal(isEndingWakeFresh({ marker: 'TRUE END 3', lastEndingWakeAt: 1000, now: 60_000 }), true)
+})

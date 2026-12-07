@@ -94,6 +94,8 @@ import {
 import { classifyScene, isCreditsText, isMenuText } from './lib/scene-style.js'
 import { normalizeChannels, dedupeChannels, summarizeChannels } from './lib/audio-channels.js'
 import { tagToEmotion } from './lib/pet-emotion.js'
+import { farewellMarkerOf } from './lib/farewell.js'
+import { PROACTIVE_HOLD_MS, holdsProactiveTurn } from './lib/proactive-hold.js'
 import { buildFacts, describeFacts, normalizeRegions } from './lib/scene-parse.js'
 import { buildCaptionRequest, parseCaptionResponse, shouldCaption, normalizeVisionConfig } from './lib/vision-client.js'
 import { createSceneEvidence } from './lib/scene-evidence.js'
@@ -945,6 +947,7 @@ const watcher = {  running: false,
    */
   endingSeenAt: 0,
   lastEndingWakeAt: 0,
+  lastEndingMarker: '',
   wrapUpPending: false,
   wrapUpSent: false,
   /** Screen text of the last wake: an identical reading is not a reason to wake. */
@@ -1566,6 +1569,7 @@ export function apply(ctx, rawConfig) {
     watcher.lastWakeAt = 0
     watcher.endingSeenAt = 0
     watcher.lastEndingWakeAt = 0
+    watcher.lastEndingMarker = ''
     watcher.wrapUpPending = false
     watcher.wrapUpSent = false
     watcher.lastWakeScreen = ''
@@ -3749,6 +3753,7 @@ export function apply(ctx, rawConfig) {
     watcher.recentScreenLines = []
     watcher.endingSeenAt = 0
     watcher.lastEndingWakeAt = 0
+    watcher.lastEndingMarker = ''
     watcher.wrapUpPending = false
     watcher.wrapUpSent = false
     watcher.lastWakeScreen = ''
@@ -4494,6 +4499,24 @@ export function apply(ctx, rawConfig) {
     return null
   }
 
+  /**
+   * Is someone still talking? (lib/proactive-hold.js)
+   *
+   * The scene gates and the cadence both passed the banter that landed inside
+   * the 《妈妈》 goodbye on 2026-12-07: nothing looked at the newest spoken line.
+   * A conversation produces a line every second or two, so a short hold after
+   * the newest line keeps proactive chatter quiet until the exchange pauses.
+   */
+  function dialogueHoldNow(now = Date.now()) {
+    const lines = recentSpeechLines()
+    let newest = 0
+    for (const line of lines) {
+      const at = Number(line.at) || 0
+      if (at > newest) newest = at
+    }
+    return holdsProactiveTurn({ speechAt: newest, speechCount: lines.length, now, holdMs: PROACTIVE_HOLD_MS })
+  }
+
   function recentSpeechLines() {
     if (watcher.queue === null) return []
     const recent = recentSummary(wakeSpeechSec())
@@ -4600,6 +4623,11 @@ export function apply(ctx, rawConfig) {
     if (watcher.banterBusy) return
     const now = Date.now()
     if (now - watcher.lastBanterAt < banterGapMs()) return
+    // Dialogue in progress wins over a beat that is merely due.
+    if (dialogueHoldNow(now)) {
+      if (puzzleMode()) noteSuppress('banter', 'dialogue')
+      return
+    }
     if (inboxDepth().total >= 4) return
 
     // Two rhythms share everything below; only the "is this moment worth it"
@@ -4719,6 +4747,16 @@ export function apply(ctx, rawConfig) {
    * @param {{source?: 'ocr'|'asr'}} [options] an audio line cannot confirm a scene alone
    */
   function noteSceneText(text, at = Date.now(), options = {}) {
+    // An explicit "that's it for today" also ends the session, and it can arrive
+    // before the title screen or after the wrap-up wake was already spent
+    // (2026-12-07: 「我们下游戏再见拜拜」 at 14:40:36, last notice 14:40:18).
+    if (watcher.endingSeenAt > 0 && !watcher.wrapUpSent && !watcher.wrapUpPending) {
+      const farewell = farewellMarkerOf(text)
+      if (farewell !== null) {
+        watcher.wrapUpPending = true
+        void appendDecision({ t: Date.now(), kind: 'wrap-up', reason: 'farewell:' + farewell.label })
+      }
+    }
     // A failure, title or ending card is a run boundary even when the classifier
     // would call it dialogue. It resets the puzzle scope and invalidates queued
     // pet lines; story memory is not wiped here (cast facts stay true).
@@ -4904,6 +4942,9 @@ export function apply(ctx, rawConfig) {
       speak: spoken,
       startBy: lifetime !== null ? sentAt + lifetime.startByMs : 0,
       expiresAt: lifetime !== null ? sentAt + lifetime.expiresAtMs : (entry.expiresAt > 0 ? entry.expiresAt : 0),
+      // The standalone pet picks its animation from this; without it every tag
+      // collapsed to neutral (review: 2026-12-07 desktop-pet pass-through gap).
+      emotion: entry.emotion || null,
       animation: entry.animation || null,
       meta: { source: 'game-companion', kind: entry.marker === 'puzzle' ? 'puzzle' : 'reply' },
     }
@@ -5825,6 +5866,7 @@ export function apply(ctx, rawConfig) {
     const endingFresh = isEndingWakeFresh({
       marker: ending === null ? null : ending.marker,
       lastEndingWakeAt: watcher.lastEndingWakeAt,
+      lastEndingMarker: watcher.lastEndingMarker,
       now,
       gapMs: ENDING_WAKE_GAP_MS,
     })
@@ -6045,7 +6087,7 @@ export function apply(ctx, rawConfig) {
       watcher.notifyCount += 1
       watcher.lastWakeScreen = screenKey
       watcher.lastWakeScreenAt = now
-      if (endingFresh) watcher.lastEndingWakeAt = now
+      if (endingFresh) { watcher.lastEndingWakeAt = now; watcher.lastEndingMarker = String(ending.marker) }
       if (wrapUp) {
         watcher.wrapUpPending = false
         watcher.wrapUpSent = true
@@ -6080,7 +6122,7 @@ export function apply(ctx, rawConfig) {
       watcher.notifyCount += 1
       watcher.lastWakeScreen = screenKey
       watcher.lastWakeScreenAt = now
-      if (endingFresh) watcher.lastEndingWakeAt = now
+      if (endingFresh) { watcher.lastEndingWakeAt = now; watcher.lastEndingMarker = String(ending.marker) }
       if (wrapUp) {
         watcher.wrapUpPending = false
         watcher.wrapUpSent = true
@@ -7104,6 +7146,7 @@ export function apply(ctx, rawConfig) {
     if (puzzleMode() && !banterAllowed({ policy: puzzleBanterPolicy(), now,
       lastPuzzleChangeAt: watcher.puzzle.lastPuzzleChangeAt, lastPlayerAskAt: watcher.puzzle.lastPlayerAskAt }).allowed) return
     if (['scare', 'credits', 'menu', 'revelation', 'emotional'].includes(currentScene()) || now - watcher.lastBanterAt < banterGapMs()) return
+    if (dialogueHoldNow(now)) return
     const fact = factTracker.next(now)
     if (!fact || (!banterShadow() && !shadowMode() && petBackendKind() === 'off')) return
     if (!banterShadow() && !shadowMode()) {
@@ -7816,6 +7859,7 @@ export function apply(ctx, rawConfig) {
     watcher.lastWakeAt = 0
     watcher.endingSeenAt = 0
     watcher.lastEndingWakeAt = 0
+    watcher.lastEndingMarker = ''
     watcher.wrapUpPending = false
     watcher.wrapUpSent = false
     watcher.lastWakeScreen = ''
