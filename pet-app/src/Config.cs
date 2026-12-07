@@ -80,6 +80,8 @@ namespace DshPet
         public string CloudVoice = "zh-CN-XiaoxiaoNeural";
         public int CloudTimeoutMs = 3000;
         public int CloudStubDelayMs = 2600;
+        /// <summary>When the cloud voice fails, finish the line with the local SAPI voice.</summary>
+        public bool CloudFallbackLocal = false;
 
         public SpeechConfig Clone()
         {
@@ -95,6 +97,7 @@ namespace DshPet
             c.CloudVoice = CloudVoice;
             c.CloudTimeoutMs = CloudTimeoutMs;
             c.CloudStubDelayMs = CloudStubDelayMs;
+            c.CloudFallbackLocal = CloudFallbackLocal;
             return c;
         }
     }
@@ -276,6 +279,7 @@ namespace DshPet
             d["cloudVoice"] = s.CloudVoice;
             d["cloudTimeoutMs"] = s.CloudTimeoutMs;
             d["cloudStubDelayMs"] = s.CloudStubDelayMs;
+            d["cloudFallbackLocal"] = s.CloudFallbackLocal;
             return d;
         }
 
@@ -328,6 +332,7 @@ namespace DshPet
                     c.Speech.CloudVoice = Json.GetString(sd, "cloudVoice", c.Speech.CloudVoice);
                     c.Speech.CloudTimeoutMs = Json.GetInt(sd, "cloudTimeoutMs", c.Speech.CloudTimeoutMs);
                     c.Speech.CloudStubDelayMs = Json.GetInt(sd, "cloudStubDelayMs", c.Speech.CloudStubDelayMs);
+                    c.Speech.CloudFallbackLocal = Json.GetBool(sd, "cloudFallbackLocal", c.Speech.CloudFallbackLocal);
                 }
             }
             return c;

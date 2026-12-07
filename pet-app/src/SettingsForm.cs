@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -35,7 +35,8 @@ namespace DshPet
         private Label _localVoiceLabel, _rateLabel, _volumeLabel;
         private Label _previewHintLabel, _previewLabel;
         private Control _previewHintControl, _previewButton;
-        private Label _cloudModeLabel, _endpointLabel, _keyLabel, _regionLabel, _cloudVoiceLabel, _timeoutLabel, _stubLabel;
+        private Label _cloudModeLabel, _endpointLabel, _keyLabel, _regionLabel, _cloudVoiceLabel, _timeoutLabel, _stubLabel, _fallbackLabel;
+        private CheckBox _fallbackBox;
         private TextBox _cloudVoiceBox;
         private NumericUpDown _cloudTimeoutBox;
         private NumericUpDown _cloudStubBox;
@@ -276,6 +277,10 @@ namespace DshPet
 
             _cloudStubBox = MakeNumeric(0, 30000, 2600);
             _stubLabel = AddRow(panel, "桩延迟(ms)", _cloudStubBox);
+            _fallbackBox = new CheckBox();
+            _fallbackBox.Text = "云失败时改用本地音色";
+            _fallbackBox.AutoSize = true;
+            _fallbackLabel = AddRow(panel, "兜底", _fallbackBox);
             _engineBox.SelectedIndexChanged += delegate { UpdateSpeechVisibility(); };
             _cloudModeBox.SelectedIndexChanged += delegate { UpdateSpeechVisibility(); };
 
@@ -407,6 +412,7 @@ namespace DshPet
             _endpointBox.Text = _config.Speech.CloudEndpoint == null ? "" : _config.Speech.CloudEndpoint;
             _keyBox.Text = _config.Speech.CloudKey == null ? "" : _config.Speech.CloudKey;
             _regionBox.Text = _config.Speech.CloudRegion == null ? "" : _config.Speech.CloudRegion;
+            _fallbackBox.Checked = _config.Speech.CloudFallbackLocal;
             _cloudVoiceBox.Text = _config.Speech.CloudVoice == null ? "" : _config.Speech.CloudVoice;
             _cloudTimeoutBox.Value = Clamp(_config.Speech.CloudTimeoutMs, 100, 15000);
             _cloudStubBox.Value = Clamp(_config.Speech.CloudStubDelayMs, 0, 30000);
@@ -436,6 +442,7 @@ namespace DshPet
             SetRowVisible(cloud, _timeoutLabel, _cloudTimeoutBox);
             SetRowVisible(http, _endpointLabel, _endpointBox);
             SetRowVisible(stub, _stubLabel, _cloudStubBox);
+            SetRowVisible(cloud, _fallbackLabel, _fallbackBox);
 
             SetRowVisible(!cloud, _localVoiceLabel, _voiceBox);
             SetRowVisible(!cloud, _rateLabel, _rateBox);
@@ -575,6 +582,7 @@ namespace DshPet
             updated.Speech.CloudEndpoint = _endpointBox.Text == null ? "" : _endpointBox.Text.Trim();
             updated.Speech.CloudKey = _keyBox.Text == null ? "" : _keyBox.Text.Trim();
             updated.Speech.CloudRegion = _regionBox.Text == null ? "" : _regionBox.Text.Trim();
+            updated.Speech.CloudFallbackLocal = _fallbackBox.Checked;
             updated.Speech.CloudVoice = _cloudVoiceBox.Text == null ? "" : _cloudVoiceBox.Text.Trim();
             updated.Speech.CloudTimeoutMs = (int)_cloudTimeoutBox.Value;
             updated.Speech.CloudStubDelayMs = (int)_cloudStubBox.Value;

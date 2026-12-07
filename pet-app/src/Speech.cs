@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
@@ -92,6 +92,8 @@ namespace DshPet
         private readonly Thread _thread;
         private volatile bool _disposed;
         private ISpeechBackend _backend;
+        /** Local voice kept ready when the cloud one is allowed to fail over. */
+        private ISpeechBackend _fallback;
         private SpeechConfig _cfg = new SpeechConfig();
         private readonly SpeechRuntimeInfo _runtime = new SpeechRuntimeInfo();
         private int _epoch;
@@ -157,9 +159,33 @@ namespace DshPet
                     if (onFailed != null) onFailed(token, DescribeBackendError(backend));
                     return;
                 }
+                ISpeechBackend fallback;
+                lock (_gate) { fallback = _fallback; }
+                Action<object, string> failedHandler = onFailed;
+                if (fallback != null && fallback.Available && !object.ReferenceEquals(backend, fallback))
+                {
+                    ISpeechBackend local = fallback;
+                    failedHandler = delegate (object t, string reason)
+                    {
+                        try
+                        {
+                            if (local.Available)
+                            {
+                                Log.Warn("speech", "cloud failed (" + (reason ?? "?") + "), finishing with the local voice");
+                                local.Speak(text, null, t, onStarted, onCompleted, onFailed);
+                                return;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Warn("speech", "fallback failed: " + ex.GetType().Name);
+                        }
+                        if (onFailed != null) onFailed(t, reason);
+                    };
+                }
                 try
                 {
-                    backend.Speak(text, style, token, onStarted, onCompleted, onFailed);
+                    backend.Speak(text, style, token, onStarted, onCompleted, failedHandler);
                 }
                 catch (Exception ex)
                 {
@@ -314,8 +340,27 @@ namespace DshPet
                 created = null;
             }
 
+            ISpeechBackend fallback = null;
+            if (cfg.Engine == "cloud" && cfg.CloudFallbackLocal)
+            {
+                try { fallback = new SapiBackend(cfg); }
+                catch (Exception ex) { Log.Warn("speech", "fallback init failed: " + ex.GetType().Name); }
+                if (fallback != null && !fallback.Available)
+                {
+                    Log.Warn("speech", "local fallback unavailable: " + DescribeBackendError(fallback));
+                    try { fallback.Dispose(); } catch { }
+                    fallback = null;
+                }
+            }
+
             lock (_gate)
             {
+                ISpeechBackend previous = _fallback;
+                _fallback = fallback;
+                if (previous != null)
+                {
+                    try { previous.Dispose(); } catch { }
+                }
                 _backend = created;
                 _runtime.Engine = cfg.Engine;
                 _runtime.CloudMode = cfg.CloudMode;
@@ -341,10 +386,18 @@ namespace DshPet
         private void DisposeBackend()
         {
             ISpeechBackend backend;
+            ISpeechBackend fallback;
             lock (_gate)
             {
                 backend = _backend;
                 _backend = null;
+                fallback = _fallback;
+                _fallback = null;
+            }
+            if (fallback != null)
+            {
+                try { fallback.Cancel(); } catch { }
+                try { fallback.Dispose(); } catch { }
             }
             if (backend == null) return;
             try { backend.Cancel(); } catch { }
