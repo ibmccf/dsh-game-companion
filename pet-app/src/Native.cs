@@ -218,7 +218,10 @@ namespace DshPet
         }
 
         /// <summary>Cursor position in screen pixels; false when the call failed.</summary>
-[DllImport("user32.dll")]
+[DllImport("winmm.dll")]
+        public static extern int waveOutGetNumDevs();
+
+        [DllImport("user32.dll")]
         public static extern bool GetCursorPos(out POINT point);
 
         [DllImport("user32.dll")]

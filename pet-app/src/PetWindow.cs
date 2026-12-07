@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -778,12 +778,10 @@ namespace DshPet
             int winX = _anchorX - (winW - petW) / 2;
             int winY = _anchorY - petY;
 
-            Rectangle newBounds = new Rectangle(winX, winY, winW, winH);
-            if (Bounds != newBounds)
-            {
-                Bounds = newBounds;
-            }
-
+            // Do NOT assign Bounds here: moving the window first shows the old
+            // bitmap at the new place for a frame or two (the "pet jumps to the
+            // top-left" when a bubble appears). UpdateLayeredWindow below sets
+            // position and size atomically with the new pixels.
             if (_surface == null) _surface = new LayeredSurface(winW, winH);
             else _surface.Resize(winW, winH);
 

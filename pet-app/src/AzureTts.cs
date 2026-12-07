@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -40,9 +40,10 @@ namespace DshPet
         }
 
         /// <summary>Play a WAV asynchronously; StopPlayback or the next Play ends it.</summary>
-        public static void Play(string path)
+        public static bool Play(string path)
         {
-            try { PlaySound(path, IntPtr.Zero, SND_FILENAME | SND_ASYNC | SND_NODEFAULT); } catch { }
+            try { return PlaySound(path, IntPtr.Zero, SND_FILENAME | SND_ASYNC | SND_NODEFAULT); }
+            catch { return false; }
         }
 
         /// <summary>Where rendered lines are kept between runs.</summary>
@@ -51,16 +52,39 @@ namespace DshPet
             // DSH_PET_TTS_CACHE exists for tests and CI: a sandboxed run cannot
             // create folders under %LOCALAPPDATA%, and the cache must still work.
             string overrideDir = Environment.GetEnvironmentVariable("DSH_PET_TTS_CACHE");
-            if (!string.IsNullOrEmpty(overrideDir))
-            {
-                try { Directory.CreateDirectory(overrideDir); } catch { }
-                return overrideDir;
-            }
+            if (!string.IsNullOrEmpty(overrideDir) && Usable(overrideDir)) return overrideDir;
+
             string root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (string.IsNullOrEmpty(root)) root = Path.GetTempPath();
-            string dir = Path.Combine(Path.Combine(root, "dsh-standalone-pet"), "tts-cache");
-            try { Directory.CreateDirectory(dir); } catch { }
-            return dir;
+            if (!string.IsNullOrEmpty(root))
+            {
+                string dir = Path.Combine(Path.Combine(root, "dsh-standalone-pet"), "tts-cache");
+                if (Usable(dir)) return dir;
+            }
+            // A locked-down profile can refuse %LOCALAPPDATA%; the temp folder is
+            // the next best thing and keeps the click sound working.
+            string fallback = Path.Combine(Path.GetTempPath(), "dsh-standalone-pet-tts-cache");
+            Usable(fallback);
+            return fallback;
+        }
+
+        /// <summary>True when a probe file can actually be written there.</summary>
+        private static bool Usable(string dir)
+        {
+            try
+            {
+                Directory.CreateDirectory(dir);
+                string probe = Path.Combine(dir, ".probe");
+                using (FileStream fs = new FileStream(probe, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    fs.WriteByte(0);
+                }
+                File.Delete(probe);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         /// <summary>Map the pet's emotion word onto an Azure style, degree and pitch.</summary>

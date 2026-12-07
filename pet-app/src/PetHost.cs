@@ -37,6 +37,8 @@ namespace DshPet
         {
             _cfg = cfg;
             _paths = paths;
+            Log.Info("app", "data=" + paths.DataDir + " config=" + paths.ConfigFile + " audioDevices=" + Native.waveOutGetNumDevs().ToString(System.Globalization.CultureInfo.InvariantCulture));
+            ClickSound.Warmup();
             _quiet = quiet;
 
             _events = new EventStore(cfg.MaxEventHistory);
@@ -470,7 +472,7 @@ namespace DshPet
             try
             {
                 _cfg.Save(_paths.ConfigFile);
-                Log.Debug("config", "saved (" + reason + ")");
+                Log.Info("config", "saved (" + reason + ") -> " + _paths.ConfigFile + " engine=" + _cfg.Speech.Engine + " mode=" + _cfg.Speech.CloudMode + " keyLen=" + (_cfg.Speech.CloudKey == null ? 0 : _cfg.Speech.CloudKey.Length).ToString(System.Globalization.CultureInfo.InvariantCulture));
             }
             catch (Exception ex)
             {

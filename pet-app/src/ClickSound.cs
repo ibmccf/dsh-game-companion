@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Globalization;
 using System.IO;
 
@@ -13,6 +13,21 @@ namespace DshPet
     {
         private static string _path;
         private static bool _failed;
+        private static bool _warned;
+        /// <summary>Render the wav up front so the first click is not silent.</summary>
+        public static void Warmup()
+        {
+            if (_failed) return;
+            if (_path == null)
+            {
+                _path = EnsureFile();
+                if (_path == null)
+                {
+                    _failed = true;
+                    Log.Warn("sound", "click.wav unavailable: " + (AzureTts.CacheDir() ?? "no cache dir"));
+                }
+            }
+        }
 
         public static void Play()
         {
@@ -28,7 +43,11 @@ namespace DshPet
                         return;
                     }
                 }
-                AzureTts.Play(_path);
+                if (!AzureTts.Play(_path) && !_warned)
+                {
+                    _warned = true;
+                    Log.Warn("sound", "click.wav did not play (no audio output device?)");
+                }
             }
             catch
             {
