@@ -46,6 +46,9 @@ namespace DshPet
         private PetVisual _visual = new PetVisual();
         private long _lastRenderMs;
         private long _lastScaleCheckMs;
+        /** Rendered frames, for the 30 fps claim (V4-2). */
+        private int _frames;
+        private long _framesSince;
         private PetPackRuntime _pack;
         private string _packPath = "";
         private System.Windows.Forms.Timer _animTimer;
@@ -89,11 +92,14 @@ namespace DshPet
             LoadPack(cfg.PetPackPath);
             // Blink and breath need frames even when nothing else changes; the
             // Host tick is 80-120 ms, which is too coarse for a 90 ms blink.
+            // 33 ms is the plan's 30 fps target; the size gate inside RenderNow
+            // keeps an idle pet from doing that much work.
             _animTimer = new System.Windows.Forms.Timer();
-            _animTimer.Interval = 70;
+            _animTimer.Interval = 33;
             _animTimer.Tick += delegate
             {
                 if (_pack != null && Visible && _initialized) RenderNow(Clock.UtcMs());
+                ReportAnimRate();
             };
             _animTimer.Start();
         }
@@ -238,7 +244,11 @@ namespace DshPet
                            visual.Truncated != _visual.Truncated ||
                            !string.Equals(visual.Emotion, _visual.Emotion, StringComparison.Ordinal);
             _visual = visual;
-            long interval = (visual.BubbleVisible || visual.Speaking) ? 80 : 120;
+            // The pack's blink is 90 ms and the mouth steps at 8-12 fps, so a
+            // 120 ms gate is what made the animation look like a slideshow. While
+            // the pet is talking the frame gate follows the 30 fps timer; idle
+            // breathing stays on the cheap 120 ms cadence.
+            long interval = (visual.BubbleVisible || visual.Speaking) ? 33 : 120;
             if (!changed && now - _lastRenderMs < interval) return;
             RenderNow(now);
         }
@@ -585,6 +595,37 @@ namespace DshPet
             _lastPetX = petX;
             _lastPetY = petY;
             _lastRenderMs = now;
+            _frames += 1;
+        }
+
+        /// <summary>
+        /// Log the measured animation rate every five seconds.
+        ///
+        /// The plan asks for 30 fps (V4-2) and the only honest way to claim it is
+        /// to read it off a real window; a headless render says nothing about the
+        /// timer, the gate and the layered-window present together.
+        /// </summary>
+        private void ReportAnimRate()
+        {
+            long now = Clock.UtcMs();
+            if (!Visible)
+            {
+                _framesSince = now;
+                _frames = 0;
+                return;
+            }
+            if (_framesSince == 0)
+            {
+                _framesSince = now;
+                _frames = 0;
+                return;
+            }
+            long span = now - _framesSince;
+            if (span < 5000) return;
+            double fps = _frames * 1000.0 / span;
+            Log.Info("anim", "fps=" + fps.ToString("0.0", CultureInfo.InvariantCulture) + " frames=" + _frames + " pack=" + (_pack != null ? "on" : "off"));
+            _frames = 0;
+            _framesSince = now;
         }
 
         private void DrawPet(Graphics g, int petX, int petY, long now, PetVisual visual)
