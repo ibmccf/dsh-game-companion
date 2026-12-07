@@ -110,6 +110,8 @@ namespace DshPet
         public bool ExcludeFromCapture = false;
         public int PetSize = 190;
         public string ImagePath = "";
+        /// <summary>V4 art pack directory; empty keeps the built-in picture.</summary>
+        public string PetPackPath = "";
         public int BubbleWidth = 320;
         public int SegmentChars = 36;
         public int DisplayBudgetChars = 120;
@@ -140,6 +142,7 @@ namespace DshPet
             c.ExcludeFromCapture = ExcludeFromCapture;
             c.PetSize = PetSize;
             c.ImagePath = ImagePath;
+        c.PetPackPath = PetPackPath;
             c.BubbleWidth = BubbleWidth;
             c.SegmentChars = SegmentChars;
             c.DisplayBudgetChars = DisplayBudgetChars;
@@ -230,6 +233,7 @@ namespace DshPet
             d["excludeFromCapture"] = ExcludeFromCapture;
             d["petSize"] = PetSize;
             d["imagePath"] = ImagePath;
+        d["petPackPath"] = PetPackPath;
             d["bubbleWidth"] = BubbleWidth;
             d["segmentChars"] = SegmentChars;
             d["displayBudgetChars"] = DisplayBudgetChars;
@@ -280,6 +284,7 @@ namespace DshPet
             c.ExcludeFromCapture = Json.GetBool(d, "excludeFromCapture", false);
             c.PetSize = Json.GetInt(d, "petSize", 190);
             c.ImagePath = Json.GetString(d, "imagePath", "");
+        c.PetPackPath = Json.GetString(d, "petPackPath", "");
             c.BubbleWidth = Json.GetInt(d, "bubbleWidth", 320);
             c.SegmentChars = Json.GetInt(d, "segmentChars", 36);
             c.DisplayBudgetChars = Json.GetInt(d, "displayBudgetChars", 120);
@@ -318,6 +323,8 @@ namespace DshPet
         {
             Port = ClampInt(Port, 1024, 65535, 17890);
             PetSize = ClampInt(PetSize, 64, 512, 190);
+        if (PetPackPath == null) PetPackPath = "";
+        if (PetPackPath.Length > 400) PetPackPath = PetPackPath.Substring(0, 400);
             BubbleWidth = ClampInt(BubbleWidth, 180, 800, 320);
             SegmentChars = ClampInt(SegmentChars, 8, 120, 36);
             DisplayBudgetChars = ClampInt(DisplayBudgetChars, 20, 2000, 120);
@@ -380,6 +387,7 @@ namespace DshPet
             ExcludeFromCapture = other.ExcludeFromCapture;
             PetSize = other.PetSize;
             ImagePath = other.ImagePath;
+        PetPackPath = other.PetPackPath;
             BubbleWidth = other.BubbleWidth;
             SegmentChars = other.SegmentChars;
             DisplayBudgetChars = other.DisplayBudgetChars;

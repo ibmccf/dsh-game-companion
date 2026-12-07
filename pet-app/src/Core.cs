@@ -520,6 +520,9 @@ namespace DshPet
                         v.BubbleText = job.Message.Segments[job.SegmentIndex];
                     v.Emotion = job.Message.Emotion;
             v.Expression = job.Message.Expression;
+                    // A model that only sends an emotion still gets a drawing:
+                    // the app maps the eight moods onto the pack expression names.
+                    if (string.IsNullOrEmpty(v.Expression)) v.Expression = ExpressionFor(v.Emotion);
             v.Motion = job.Message.Motion;
                     v.Muted = _cfg.Muted;
                     v.Truncated = job.Message.Truncated;
@@ -529,6 +532,23 @@ namespace DshPet
                     v.Speaking = _speechStarted && !_speechDone;
                 }
                 return v;
+            }
+        }
+
+
+        /// <summary>Emotion → expression name, for clients that send no expression.</summary>
+        private static string ExpressionFor(string emotion)
+        {
+            switch ((emotion ?? "").ToLowerInvariant())
+            {
+                case "happy": return "happy";
+                case "excited": return "laugh";
+                case "sad": return "sad";
+                case "surprised": return "surprised";
+                case "puzzled": return "thinking";
+                case "curious": return "thinking";
+                case "calm": return "sleepy";
+                default: return "neutral";
             }
         }
 

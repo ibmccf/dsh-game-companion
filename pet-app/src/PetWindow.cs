@@ -46,6 +46,9 @@ namespace DshPet
         private PetVisual _visual = new PetVisual();
         private long _lastRenderMs;
         private long _lastScaleCheckMs;
+        private PetPackRuntime _pack;
+        private string _packPath = "";
+        private System.Windows.Forms.Timer _animTimer;
         private Bitmap _measureBitmap;
         private Graphics _measureGraphics;
         private int _lastPetX;
@@ -83,6 +86,16 @@ namespace DshPet
             _measureGraphics.SmoothingMode = SmoothingMode.AntiAlias;
             _measureGraphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
             _measureGraphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            LoadPack(cfg.PetPackPath);
+            // Blink and breath need frames even when nothing else changes; the
+            // Host tick is 80-120 ms, which is too coarse for a 90 ms blink.
+            _animTimer = new System.Windows.Forms.Timer();
+            _animTimer.Interval = 70;
+            _animTimer.Tick += delegate
+            {
+                if (_pack != null && Visible && _initialized) RenderNow(Clock.UtcMs());
+            };
+            _animTimer.Start();
         }
 
         public bool PetVisible
@@ -334,6 +347,22 @@ namespace DshPet
             RenderNow(Clock.UtcMs());
         }
 
+        /// <summary>Try the configured pack once; a bad pack keeps the built-in picture.</summary>
+        private void LoadPack(string path)
+        {
+            _packPath = path == null ? "" : path;
+            if (_packPath.Length == 0) return;
+            PetPack pack = PetPack.Load(_packPath);
+            if (!pack.Ok)
+            {
+                Log.Warn("pack", "keeping builtin image: " + pack.Error);
+                return;
+            }
+            _pack = new PetPackRuntime(pack);
+            Log.Info("pack", "loaded name=" + pack.Name + " license=" + pack.License +
+                             " layers=" + pack.Layers.Count + " canvas=" + pack.Width + "x" + pack.Height);
+        }
+
         private void LoadSprite()
         {
             string error;
@@ -355,6 +384,16 @@ namespace DshPet
 
         private void RebuildScaledPet()
         {
+            int packWidth = Math.Max(24, (int)Math.Round(_petSize * _scale));
+            if (_pack != null)
+            {
+                // The pack draws per layer at the display size; there is no
+                // single scaled image to build here.
+                _scaledWidth = packWidth;
+                _scaledHeight = packWidth;
+                _pack.SetSize(_scaledWidth, _scaledHeight);
+                return;
+            }
             if (_sprite == null || _sprite.Original == null) return;
             int width = Math.Max(24, (int)Math.Round(_petSize * _scale));
             int height = Math.Max(24, (int)Math.Round(width * (double)_sprite.OriginalHeight / _sprite.OriginalWidth));
@@ -484,8 +523,8 @@ namespace DshPet
         private void RenderNow(long now)
         {
             if (!_initialized || !IsHandleCreated) return;
-            if (_scaledPet == null) RebuildScaledPet();
-            if (_scaledPet == null) return;
+            if (_scaledPet == null && _pack == null) RebuildScaledPet();
+            if (_scaledPet == null && _pack == null) return;
 
             PetVisual visual = _visual;
             int margin = Math.Max(3, (int)Math.Round(9 * _scale));
@@ -561,7 +600,14 @@ namespace DshPet
                 g.FillEllipse(shadow, petX + (_scaledWidth - shadowW) / 2,
                     petY + _scaledHeight - shadowH / 2, shadowW, shadowH);
             }
-            g.DrawImage(_scaledPet, new Rectangle(petX, drawY, _scaledWidth, _scaledHeight));
+            if (_pack != null)
+            {
+                _pack.Compose(g, new Rectangle(petX, drawY, _scaledWidth, _scaledHeight), visual.Expression, visual.Speaking, now);
+            }
+            else
+            {
+                g.DrawImage(_scaledPet, new Rectangle(petX, drawY, _scaledWidth, _scaledHeight));
+            }
             if (visual.Speaking)
             {
                 DrawSoundWaves(g, petX + _scaledWidth - (int)(2 * _scale),

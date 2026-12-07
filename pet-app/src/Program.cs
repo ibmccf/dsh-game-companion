@@ -79,6 +79,47 @@ namespace DshPet
         [STAThread]
         private static int Main(string[] args)
         {
+            // V4-2: compose two frames headlessly, so the runtime can be checked
+            // without a desktop session (speaking vs idle).
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] != "--pack-render") continue;
+                string renderDir = i + 1 < args.Length ? args[i + 1] : "";
+                string prefix = i + 2 < args.Length ? args[i + 2] : "frame";
+                PetPack renderPack = PetPack.Load(renderDir);
+                if (!renderPack.Ok)
+                {
+                    Console.WriteLine(Json.Serialize(renderPack.ToReport(), true));
+                    return 1;
+                }
+                using (PetPackRuntime runtime = new PetPackRuntime(renderPack))
+                {
+                    System.Collections.Generic.List<string> written = new System.Collections.Generic.List<string>();
+                    string[] moments = new string[] { "idle", "speaking" };
+                    for (int m = 0; m < moments.Length; m++)
+                    {
+                        bool speaking = moments[m] == "speaking";
+                        using (System.Drawing.Bitmap frame = new System.Drawing.Bitmap(256, 256, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
+                        {
+                            using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(frame))
+                            {
+                                g.Clear(System.Drawing.Color.Transparent);
+                                runtime.Compose(g, new System.Drawing.Rectangle(0, 0, 256, 256), "surprised", speaking, 5000 + m * 400);
+                            }
+                            string outPath = System.IO.Path.GetFullPath(prefix + "-" + moments[m] + ".png");
+                            string outDir = System.IO.Path.GetDirectoryName(outPath);
+                            if (!string.IsNullOrEmpty(outDir)) System.IO.Directory.CreateDirectory(outDir);
+                            frame.Save(outPath, System.Drawing.Imaging.ImageFormat.Png);
+                            written.Add(outPath);
+                        }
+                    }
+                    System.Collections.Generic.Dictionary<string, object> report = new System.Collections.Generic.Dictionary<string, object>();
+                    report["ok"] = true;
+                    report["frames"] = written;
+                    Console.WriteLine(Json.Serialize(report, true));
+                }
+                return 0;
+            }
             // V4-1: a pack can be validated without starting the pet.
             for (int i = 0; i < args.Length; i++)
             {

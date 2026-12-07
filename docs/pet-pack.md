@@ -50,6 +50,10 @@ pet-app\dist\Pet.exe --validate-pack "pet-app\assets\placeholder-pack"
 
 输出 JSON：`ok`、`error`、`canvas`、`layers[].states`。退出码 0 表示可用，1 表示被拒（错误写进 `error`，进程不会崩）。
 
+## 3.1 怎么启用
+
+在桌宠配置 `config.json` 里填 `"petPackPath": "<素材包目录>"` 后重启桌宠。加载失败只记一条日志并继续用内置图，不会崩；启动日志会写 `pack loaded name=… license=… layers=…`。
+
 ## 4. 已验证（2026-12-07）
 
 | 项 | 结果 |
@@ -57,10 +61,12 @@ pet-app\dist\Pet.exe --validate-pack "pet-app\assets\placeholder-pack"
 | 占位包 | `pet-app/assets/placeholder-pack`：body 10 态、mouth 3 态、eyes 2 态，`--validate-pack` 返回 `ok:true` |
 | 缺文件 | 返回 `ok:false` + `layer body art missing: body/missing.png`，退出码 1 |
 | 目录不存在 | 返回 `ok:false` + `pack directory not found`，退出码 1 |
-| 既有行为 | 桌宠自测 111/111 仍通过 |
+| 无头渲染 | `Pet.exe --pack-render <pack> <prefix>` 合成两帧：本体取到表情色 (250,180,90)，口型 idle=(60,60,60) / speaking=(90,60,60)，眼睛在未到眨眼时刻保持 open |
+| 既有行为 | 桌宠自测 111/111 仍通过（素材包关闭时走内置图） |
 
 ## 5. 未验证
 
-1. **还没有真正画出来**：加载器只负责校验与解析，PetWindow 仍用内置 PNG（V4-2 要做合成与状态机）。
-2. **协议 expression 未驱动外观**：字段已收（B1），但桌宠只记录不渲染（V4-3）。
-3. **换包不重启**：需要 V4-2/V4-3 之后才能在设置页切换并热加载。
+1. **真实屏幕上的 30fps 没量**：无头渲染验证的是合成正确性，帧率与闪烁要在桌面上看。
+2. **设置页没有入口**：目前只能改配置文件里的 `petPackPath`，没有可视化选择器。
+3. **换包要重启**：热加载未做。
+4. **眨眼与口型的时间轴只做了确定性版本**：随机眨眼区间固定 2.8–6.5 秒，没有按说话时长调节。
