@@ -44,6 +44,8 @@ GET  /health                   -> 旧字段 + "channels"
 > - 复用 seq 1 → **409 `stale-seq`**；取消后再用 generation 2 发消息 → **409 `stale-generation`**（规则是「必须大于 cancelledUpTo」）
 > - 改用 generation 3 发送 → 200 接受
 >
+> 打断本身有开关 `petInterruptOnAsk`（默认 true）：关掉即回到「让这一句说完」的旧行为。
+>
 > 因此插件每次取消用 `G+1`、后续消息用 `G+2`；早先写的「端口不可达」是我自己的启动参数问题（缺 `--port`），与本机环境无关。
 
 ## 3.2 合成声源为什么重要

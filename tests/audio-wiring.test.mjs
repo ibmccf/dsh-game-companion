@@ -26,7 +26,7 @@ test('a player question cancels what was queued', () => {
 test('a player question also cancels the standalone pet generation', () => {
   assert.match(host, /function interruptPetPlayback\(reason\)/)
   assert.match(host, /cancelled: true/)
-  assert.match(host, /if \(!interruptPetPlayback\('player-ask'\)/)
+  assert.match(host, /interruptPetPlayback\('player-ask'\)/)
 })
 
 test('two configured channels switch the Host to the channel API', () => {

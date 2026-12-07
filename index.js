@@ -287,6 +287,8 @@ export const Config = z === undefined
     asrTags: z.boolean().default(true).volatile(),
     /** Pre-roll kept before each utterance, in ms (0 = off). */
     asrPrerollMs: z.number().default(0).volatile(),
+    /** Cancel the pet generation when the player asks (A3); false restores the old "let it finish" behaviour. */
+    petInterruptOnAsk: z.boolean().default(true).volatile(),
     /** Drop transcripts the model invented out of music or noise. */
     asrArtifactFilter: z.boolean().default(true).volatile(),
     /** Speech gate: auto (Silero when installed) | silero | energy. */
@@ -2296,7 +2298,8 @@ export function apply(ctx, rawConfig) {
     // say is now stale (2026-12-07: a queued line landed after the player asked).
     // Bumping the segment drops the queue exactly like a scene change does.
     watcher.segmentSeq += 1
-    if (!interruptPetPlayback('player-ask') && petBackendKind() !== 'off') {
+    const interrupted = readOption(config, 'petInterruptOnAsk', true) === true ? interruptPetPlayback('player-ask') : false
+    if (!interrupted && petBackendKind() !== 'off') {
       void appendDecision({ t: at, kind: 'playback-interrupt', reason: 'player-ask' })
     }
     puzzleScope.noteAsk({ messageId: watcher.puzzle.lastPlayerAskId, text: String(text || ''), at })

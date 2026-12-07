@@ -37,3 +37,8 @@ test('every stage has a documented rollback line in the delivery note', () => {
     assert.ok(doc.includes(key), 'delivery note is missing ' + key)
   }
 })
+
+test('the A3 interruption has its own switch', () => {
+  assert.match(host, /petInterruptOnAsk: z\.boolean\(\)\.default\(true\)/)
+  assert.match(host, /readOption\(config, 'petInterruptOnAsk', true\) === true \? interruptPetPlayback\('player-ask'\)/)
+})
