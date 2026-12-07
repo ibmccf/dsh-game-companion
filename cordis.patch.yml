@@ -83,7 +83,12 @@
         memoryAutoCharacter: false
         autoNotify: false
         wakeWithImage: true
+        # off | dsh-pet | webhook | standalone (the bundled standalone-pet app)
         petBackend: off
+        # Standalone app port/token. Empty token reads the app's own
+        # %LOCALAPPDATA%\dsh-standalone-pet\config.json at send time.
+        standalonePort: 17890
+        standaloneToken: ''
         petEndpoint: ''
         petName: main
         petDurationMs: 8000

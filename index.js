@@ -144,7 +144,8 @@ import {
 } from './lib/change-classify.js'
 import { buildOutline } from './lib/outline.js'
 import { GLYPH_SHARE, MIN_GLYPH_PX, pngSize, sheetLegibility, zoomLegibility } from './lib/legibility.js'
-import { createPetBackend, DSH_PET_ROUTE } from './lib/pet-backend.js'
+import { createPetBackend, DSH_PET_ROUTE, STANDALONE_DEFAULT_PORT, standaloneLifetime } from './lib/pet-backend.js'
+import { planEchoRegistration } from './lib/pet-echo.js'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   GRID_COLS,
@@ -163,7 +164,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 50
+export const BUILD = 51
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -306,9 +307,12 @@ export const Config = z === undefined
     memoryAutoCharacter: z.boolean().default(false).volatile(),
     autoNotify: z.boolean().default(false).volatile(),
     wakeWithImage: z.boolean().default(true).volatile(),
-    /** Where the companion's one-liners are shown: off | dsh-pet | webhook. */
+    /** Where the companion's one-liners are shown: off | dsh-pet | webhook | standalone. */
     petBackend: z.string().default('off').volatile(),
     petEndpoint: z.string().default('').volatile(),
+    /** standalone app port (its default 17890); token empty reads the app config. */
+    standalonePort: z.number().default(STANDALONE_DEFAULT_PORT).volatile(),
+    standaloneToken: z.string().default('').volatile(),
     petName: z.string().default('main').volatile(),
     petDurationMs: z.number().default(8000).volatile(),
     petMaxChars: z.number().default(28).volatile(),
@@ -638,9 +642,11 @@ const CONFIG_PARAMETERS = {
     wakePromptPreset: { type: 'string', enum: ['buddy', 'narrator', 'custom'], description: 'Wake instruction preset: buddy = reactive companion, narrator = detail/mechanic explainer, custom = your own wakePrompt.' },
     useCustomWakePrompt: { type: 'boolean', description: 'Legacy custom flag. Prefer wakePromptPreset=custom for new configurations.' },
     wakePrompt: { type: 'string', description: 'Custom wake instruction, up to 1200 characters. Empty falls back to the buddy preset.' },
-    petBackend: { type: 'string', enum: ['off', 'dsh-pet', 'webhook'], description: 'Where the companion shows its one-liners: the dsh-pet desktop pet, a generic webhook (for a hand-written Live2D window), or off.' },
-    petEndpoint: { type: 'string', description: 'Base URL for the pet backend. Empty means the local dsh-pet at http://127.0.0.1:<host port>.' },
-    petName: { type: 'string', description: 'dsh-pet: which pet to address (default main).' },
+    petBackend: { type: 'string', enum: ['off', 'dsh-pet', 'webhook', 'standalone'], description: 'Where the companion shows its one-liners: the dsh-pet desktop pet, a generic webhook (for a hand-written Live2D window), the standalone-pet desktop app, or off.' },
+    petEndpoint: { type: 'string', description: 'Base URL for the pet backend. Empty means the local dsh-pet at http://127.0.0.1:<host port>; ignored by standalone.' },
+    petName: { type: 'string', description: 'dsh-pet: which pet to address (default main). Ignored by standalone.' },
+    standalonePort: { type: 'number', description: 'Port the standalone desktop pet listens on (127.0.0.1 only, 1024–65535, default ' + STANDALONE_DEFAULT_PORT + ').' },
+    standaloneToken: { type: 'string', description: 'Pairing token of the standalone desktop pet (48 hex chars). Empty reads it from %LOCALAPPDATA%\\dsh-standalone-pet\\config.json; fill it when the app uses a different profile or the file is unreadable.' },
     petDurationMs: { type: 'number', description: 'How long the pet keeps the line on screen, in milliseconds (1000–60000).' },
     petMaxChars: { type: 'number', description: 'Longest line shown in the pet bubble, in visible characters (16–28). Longer replies are cut at a sentence boundary; the hard cap is 28 for watch lines and 32 for puzzle lines.' },
     petOnlyMarked: { type: 'boolean', description: 'Only show a wake reply on the pet when the model marked it worth telling (starts with 🐟). Off shows every reply.' },
@@ -3203,10 +3209,30 @@ export function apply(ctx, rawConfig) {
   // receive the same JSON later. See lib/pet-backend.js for the contract.
   const petBackendKind = () => {
     const value = String(readOption(config, 'petBackend', 'off')).toLowerCase()
-    return value === 'dsh-pet' || value === 'webhook' ? value : 'off'
+    return value === 'dsh-pet' || value === 'webhook' || value === 'standalone' ? value : 'off'
   }
   const petEndpoint = () => String(readOption(config, 'petEndpoint', '')).trim()
   const petName = () => String(readOption(config, 'petName', 'main')).trim() || 'main'
+  /** Standalone app listen port; only used by the standalone backend. */
+  const standalonePort = () => Math.round(numberOption(readOption(config, 'standalonePort', STANDALONE_DEFAULT_PORT), 1024, 65535, STANDALONE_DEFAULT_PORT))
+  /** Empty means "read the app's own config.json" (see lib/pet-backend.js). */
+  const standaloneToken = () => String(readOption(config, 'standaloneToken', '')).trim().slice(0, 256)
+  /**
+   * One logical output stream for the standalone app. generation rises when the
+   * watch stops, the backend changes or the source changes; seq is monotonic
+   * across the plugin's lifetime (the app rejects a non-increasing seq).
+   */
+  const standaloneStream = { id: 'dsh-game-companion', generation: 1, seq: 0, active: false, timer: null, lastLogAt: 0 }
+  const standaloneBackend = () => createPetBackend({
+    kind: 'standalone',
+    port: standalonePort(),
+    token: standaloneToken(),
+    generation: standaloneStream.generation,
+    streamId: standaloneStream.id,
+    timeoutMs: 1500,
+  })
+  /** Where a line falls in the app's lifetime table (one place, not per caller). */
+  const standaloneLineKind = (entry) => (entry.petWindow === 'puzzle' ? 'puzzle' : entry.petWindow === 'wake' ? 'wake' : 'reply')
   const petDurationMs = () => Math.round(numberOption(readOption(config, 'petDurationMs', 8000), 1000, 60000, 8000))
     /** Bubble length cap; a pet bubble is one glance, not a paragraph. */
   const petMaxChars = () => Math.round(numberOption(readOption(config, 'petMaxChars', 28), 16, 28, 28))
@@ -3589,6 +3615,7 @@ export function apply(ctx, rawConfig) {
       ocrBandRect: String(key('ocrBandRect') || ''),
       lockWindow: key('lockWindow') !== false,
       petBackend: String(key('petBackend') || ''),
+      standalonePort: numberOption(key('standalonePort'), 1024, 65535, STANDALONE_DEFAULT_PORT),
       petSpeak: key('petSpeak') !== false,
       petOnlyMarked: key('petOnlyMarked') !== false,
       audioSource: String(key('audioSource') || ''),
@@ -4308,11 +4335,20 @@ export function apply(ctx, rawConfig) {
       void log('expired', { ageMs: now - entry.sourceAt })
       return false
     }
-    const backend = createPetBackend({
-      kind: petBackendKind(),
+    const backendKind = petBackendKind()
+    const standalone = backendKind === 'standalone'
+    if (standalone && !standaloneStream.active) startStandaloneLease()
+    let backend = createPetBackend({
+      kind: backendKind,
       endpoint: petBase(),
       petName: petName(),
       durationMs: petDurationMs(),
+      ...(standalone ? {
+        port: standalonePort(),
+        token: standaloneToken(),
+        generation: standaloneStream.generation,
+        streamId: standaloneStream.id,
+      } : {}),
     })
     // A failing/rate-limited TTS should not cost the bubble: speech is skipped
     // while the provider is backing off, and a burst of bubbles is spaced out so
@@ -4327,12 +4363,34 @@ export function apply(ctx, rawConfig) {
     const wanted = entry.speak !== false && petSpeak()
     const spoken = plan.speak
     const sentAt = Date.now()
-    const result = await backend.say({
+    const lifetime = standalone ? standaloneLifetime(standaloneLineKind(entry)) : null
+    const payload = {
       text: entry.text,
       imageUrl: frameUrl(),
       speak: spoken,
+      startBy: lifetime !== null ? sentAt + lifetime.startByMs : 0,
+      expiresAt: lifetime !== null ? sentAt + lifetime.expiresAtMs : (entry.expiresAt > 0 ? entry.expiresAt : 0),
+      animation: entry.animation || null,
       meta: { source: 'game-companion', kind: entry.marker === 'puzzle' ? 'puzzle' : 'reply' },
-    })
+    }
+    let result = await backend.say(payload)
+    // The app remembers the last generation per stream. After an app restart or
+    // a stale plugin state it answers 409 with the current generation; adopt it
+    // once instead of losing the line.
+    if (standalone && !result.ok && result.code === 'stale-generation') {
+      const nextGeneration = Number(result.currentGeneration)
+      if (Number.isFinite(nextGeneration) && nextGeneration >= 0 && nextGeneration !== standaloneStream.generation) {
+        standaloneStream.generation = nextGeneration
+        backend = createPetBackend({
+          kind: 'standalone',
+          port: standalonePort(),
+          token: standaloneToken(),
+          generation: standaloneStream.generation,
+          streamId: standaloneStream.id,
+        })
+        result = await backend.say(payload)
+      }
+    }
     if (!result.ok) {
       if (/429|rate.?limit|too many/i.test(String(result.error || ''))) {
         watcher.petSpeakBackoffUntil = Date.now() + 60_000
@@ -4342,7 +4400,14 @@ export function apply(ctx, rawConfig) {
       return false
     }
     if (wanted && !spoken) void log('tts-degraded', { reason: plan.reason })
-    selfSaid.remember(entry.text, sentAt, { spoken })
+    if (backend.kind === 'standalone' && typeof backend.waitForDelivery === 'function') {
+      // Sending only means "queued". Register the echo when the app reports
+      // bubbleShown/speechStarted, and fall back to the send time (logged) when
+      // its event ring cannot be read.
+      detach(rememberStandaloneEcho(backend, result, entry, { spoken, sentAt }), 'pet-echo')
+    } else {
+      selfSaid.remember(entry.text, sentAt, { spoken })
+    }
     if (spoken) watcher.lastPetSpeakAt = sentAt
     watcher.petSaid += 1
     watcher.petError = ''
@@ -4351,6 +4416,134 @@ export function apply(ctx, rawConfig) {
     // requested before the text is on screen.
     if (entry.animation) detach(sendPetAnim(entry.animation), 'pet-line-anim')
     return true
+  }
+
+  /**
+   * Renew the standalone stream lease every second (leaseMs=3000). A failure is
+   * logged at most once a minute: a closed app must not flood the decision log.
+   */
+  async function renewStandaloneLease() {
+    if (!watcher.running || petBackendKind() !== 'standalone' || !standaloneStream.active) return
+    const backend = createPetBackend({
+      kind: 'standalone',
+      port: standalonePort(),
+      token: standaloneToken(),
+      streamId: standaloneStream.id,
+    })
+    const seq = standaloneStream.seq + 1
+    standaloneStream.seq = seq
+    const result = await backend.updateStream({
+      generation: standaloneStream.generation,
+      seq,
+      leaseMs: 3000,
+      cancelled: false,
+    })
+    if (result.ok) {
+      if (Number.isFinite(result.generation) && result.generation >= 0) standaloneStream.generation = result.generation
+      if (Number.isFinite(result.cancelledUpTo) && result.cancelledUpTo >= standaloneStream.generation) {
+        standaloneStream.generation = result.cancelledUpTo + 1
+      }
+      return
+    }
+    if (result.code === 'stale-seq' && Number.isFinite(result.seq)) {
+      standaloneStream.seq = Math.max(standaloneStream.seq, Number(result.seq))
+    }
+    if (result.code === 'stale-generation' && Number.isFinite(result.generation)) {
+      standaloneStream.generation = Math.max(standaloneStream.generation, Number(result.generation))
+    }
+    const now = Date.now()
+    if (now - standaloneStream.lastLogAt >= 60000) {
+      standaloneStream.lastLogAt = now
+      void appendDecision({
+        t: now,
+        kind: 'pet-standalone',
+        status: 'lease-failed',
+        code: result.code || '',
+        error: String(result.error || '').slice(0, 120),
+      })
+    }
+  }
+
+  /** Start the 1s lease renewal loop; called when the watch starts on standalone. */
+  function startStandaloneLease() {
+    stopStandaloneLease()
+    if (!watcher.running || petBackendKind() !== 'standalone') return
+    standaloneStream.active = true
+    const handle = setInterval(() => detach(renewStandaloneLease(), 'pet-lease'), 1000)
+    if (typeof handle.unref === 'function') handle.unref()
+    loopTimers.add(handle)
+    standaloneStream.timer = handle
+    detach(renewStandaloneLease(), 'pet-lease')
+  }
+
+  function stopStandaloneLease() {
+    if (standaloneStream.timer === null) return
+    const handle = standaloneStream.timer
+    standaloneStream.timer = null
+    clearInterval(handle)
+    loopTimers.delete(handle)
+  }
+
+  /**
+   * Explicitly cancel the current generation and move past it. Called when the
+   * watch stops, the backend changes or the capture source changes; the app
+   * drops queued lines immediately instead of waiting out the 3s lease.
+   */
+  async function cancelStandaloneStream(reason) {
+    stopStandaloneLease()
+    if (!standaloneStream.active) return
+    standaloneStream.active = false
+    const generation = standaloneStream.generation
+    // Move past the cancelled generation before awaiting the HTTP call: a quick
+    // stop/start must not send a new message with the cancelled generation.
+    standaloneStream.generation = Math.max(generation + 1, 1)
+    const seq = standaloneStream.seq + 1
+    standaloneStream.seq = seq
+    try {
+      const backend = createPetBackend({
+        kind: 'standalone',
+        port: standalonePort(),
+        token: standaloneToken(),
+        streamId: standaloneStream.id,
+      })
+      const result = await backend.updateStream({ generation, seq, leaseMs: 0, cancelled: true, reason })
+      if (!result.ok && result.code === 'stale-seq' && Number.isFinite(result.seq)) {
+        standaloneStream.seq = Math.max(standaloneStream.seq, Number(result.seq))
+      }
+      if (!result.ok && result.code === 'stale-generation' && Number.isFinite(result.generation)) {
+        standaloneStream.generation = Math.max(standaloneStream.generation, Number(result.generation))
+      }
+    } catch {
+      /* the app may already be gone; the generation bump below still applies */
+    }
+    void appendDecision({ t: Date.now(), kind: 'pet-standalone', status: 'cancelled', reason, generation })
+  }
+
+  /**
+   * Register self-echo for a standalone bubble at the event time the app
+   * reports. A failed/timeout event pull degrades to the send-time registration
+   * used by the other backends; the fallback is logged and never claims the
+   * bubble was shown. No spoken echo is registered without speechStarted.
+   */
+  async function rememberStandaloneEcho(backend, result, entry, { spoken, sentAt }) {
+    let delivery = null
+    try {
+      delivery = await backend.waitForDelivery(result, { timeoutMs: 3000, intervalMs: 200, needSpeech: spoken === true })
+    } catch (error) {
+      delivery = { ok: false, reason: 'events-error', error: error instanceof Error ? error.message : String(error) }
+    }
+    const plan = planEchoRegistration({ delivery, spoken: spoken === true, sentAt })
+    for (const item of plan.entries) selfSaid.remember(entry.text, item.at, { spoken: item.spoken })
+    void appendDecision({
+      t: Date.now(),
+      kind: 'pet-echo',
+      beatId: entry.beatId || '',
+      mode: plan.mode,
+      reason: plan.reason,
+      sentAt,
+      shownAt: Number(delivery?.shownAt) || 0,
+      speechAt: Number(delivery?.speechAt) || 0,
+    })
   }
 
   /** Arm the timer that releases the queued bubble once the current one is due. */
@@ -4460,6 +4653,7 @@ export function apply(ctx, rawConfig) {
       expiresAt: sourceAt + ttlMs,
       priority: Number(options.priority) || (marker === 'puzzle' || marker === 'fact' ? 2 : 1),
       marker,
+      petWindow: marker === 'puzzle' ? 'puzzle' : (receipt?.kind === 'wake' ? 'wake' : 'reply'),
       animation: options.animation || null,
       speak: options.speak !== false,
       shortened: shaped.shortened,
@@ -6613,11 +6807,13 @@ export function apply(ctx, rawConfig) {
     // vault starts empty because its plaintext only ever lives in this process.
     if (captureValid() && !puzzleLoaded) await queuePuzzleLoad()
     if (watcher.running && generation === watcher.generation) armPuzzleScan(1000)
+    if (watcher.running && generation === watcher.generation) startStandaloneLease()
     return watchState()
   }
 
   /** The master switch, off side: stop sampling, audio, and speech. */
   async function stopWatching() {
+    void cancelStandaloneStream('watch-stop')
     stopPuzzleScan()
     stopNoticeQueue()
     stopSolverSidecar()
@@ -8187,6 +8383,8 @@ export function apply(ctx, rawConfig) {
         petBackend: petBackendKind(),
         petEndpoint: petEndpoint(),
         petName: petName(),
+        standalonePort: standalonePort(),
+        standaloneToken: standaloneToken(),
         petDurationMs: petDurationMs(),
         petMaxChars: petMaxChars(),
         petOnlyMarked: petOnlyMarked(),
@@ -8319,9 +8517,29 @@ export function apply(ctx, rawConfig) {
         patch.wakePromptPreset = args.useCustomWakePrompt ? 'custom' : 'buddy'
       }
       if (typeof args.wakePrompt === 'string') patch.wakePrompt = args.wakePrompt.slice(0, 1200)
-      if (args.petBackend === 'off' || args.petBackend === 'dsh-pet' || args.petBackend === 'webhook') patch.petBackend = args.petBackend
+      if (args.petBackend !== undefined) {
+        if (!['off', 'dsh-pet', 'webhook', 'standalone'].includes(args.petBackend)) {
+          throw new Error('petBackend 不合法：需要 off / dsh-pet / webhook / standalone（收到 ' + JSON.stringify(args.petBackend) + '）')
+        }
+        patch.petBackend = args.petBackend
+      }
       if (typeof args.petEndpoint === 'string') patch.petEndpoint = args.petEndpoint.trim()
       if (typeof args.petName === 'string') patch.petName = args.petName.trim() || 'main'
+      if (args.standalonePort !== undefined) {
+        const port = Number(args.standalonePort)
+        if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+          throw new Error('standalonePort 不合法：需要 1024–65535 的整数（收到 ' + JSON.stringify(args.standalonePort) + '）')
+        }
+        patch.standalonePort = port
+      }
+      if (args.standaloneToken !== undefined) {
+        if (typeof args.standaloneToken !== 'string') {
+          throw new Error('standaloneToken 不合法：需要字符串（收到 ' + JSON.stringify(args.standaloneToken) + '）')
+        }
+        const token = args.standaloneToken.trim()
+        if (token.length > 256) throw new Error('standaloneToken 过长：最多 256 个字符')
+        patch.standaloneToken = token
+      }
       if (typeof args.petDurationMs === 'number') patch.petDurationMs = Math.round(numberOption(args.petDurationMs, 1000, 60000, 8000))
       if (typeof args.petMaxChars === 'number') patch.petMaxChars = Math.round(numberOption(args.petMaxChars, 16, 28, 28))
       if (typeof args.petOnlyMarked === 'boolean') patch.petOnlyMarked = args.petOnlyMarked
@@ -8391,7 +8609,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.puzzleShareQuota === 'boolean') patch.puzzleShareQuota = args.puzzleShareQuota
       if (typeof args.puzzleTotalWritesPer10Min === 'number') patch.puzzleTotalWritesPer10Min = Math.round(numberOption(args.puzzleTotalWritesPer10Min, 1, 200, 20))
       if (Object.keys(patch).length === 0) {
-        throw new Error('nothing to set: pass captureMode, windowCaptureBackend, windowTitle, processName, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, shadowMode, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota or puzzleTotalWritesPer10Min')
+        throw new Error('nothing to set: pass captureMode, windowCaptureBackend, windowTitle, processName, standalonePort, standaloneToken, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, shadowMode, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota or puzzleTotalWritesPer10Min')
       }
 
       const editor = ctx.get('configEditor')
@@ -8839,6 +9057,139 @@ export function apply(ctx, rawConfig) {
         })()
       },
     }))
+
+    // 独立桌宠（standalone-pet）：配置页的连接状态与「测试气泡」。
+    // 页面是浏览器 surface，不能直接访问 127.0.0.1 上的独立应用（CORS/私网
+    // 策略都会拦），所以这两个路由在 Host 侧代理。只读状态与用户主动触发的
+    // 测试气泡都不依赖盯屏开关。
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: '/dsh-game-companion/pet-standalone/status',
+      handler: (request, response) => {
+        const remote = String(request.socket === undefined ? '' : request.socket.remoteAddress ?? '')
+        const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
+        const sendJson = (status, body) => {
+          response.writeHead(status, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          response.end(JSON.stringify(body))
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          response.writeHead(405, { allow: 'GET' })
+          response.end()
+          return
+        }
+        if (!loopback) {
+          sendJson(403, { state: 'error', ok: false, detail: 'this endpoint only answers loopback peers' })
+          return
+        }
+        void (async () => {
+          try {
+            const backend = createPetBackend({
+              kind: 'standalone',
+              port: standalonePort(),
+              token: standaloneToken(),
+              timeoutMs: 1500,
+            })
+            sendJson(200, await backend.status())
+          } catch (error) {
+            sendJson(500, { state: 'error', ok: false, detail: error instanceof Error ? error.message : String(error) })
+          }
+        })()
+      },
+    }))
+
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: '/dsh-game-companion/pet-standalone/test',
+      handler: (request, response) => {
+        const remote = String(request.socket === undefined ? '' : request.socket.remoteAddress ?? '')
+        const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
+        const sendJson = (status, body) => {
+          response.writeHead(status, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          response.end(JSON.stringify(body))
+        }
+        if (request.method !== 'POST') {
+          response.writeHead(405, { allow: 'POST' })
+          response.end()
+          return
+        }
+        if (!loopback) {
+          sendJson(403, { ok: false, state: 'error', error: 'only loopback peers may send a test bubble' })
+          return
+        }
+        void (async () => {
+          try {
+            let backend = createPetBackend({
+              kind: 'standalone',
+              port: standalonePort(),
+              token: standaloneToken(),
+              generation: standaloneStream.generation,
+              streamId: standaloneStream.id,
+              timeoutMs: 1500,
+            })
+            const status = await backend.status()
+            if (status.state !== 'connected') {
+              sendJson(200, { ok: false, state: status.state, error: status.detail || status.state, detail: status.detail || '' })
+              return
+            }
+            const shaped = shapeForPet('独立桌宠连接正常', PET_LINE_CAP)
+            if (!shaped.ok) {
+              sendJson(200, { ok: false, state: 'connected', error: 'filtered:' + shaped.reason })
+              return
+            }
+            const testLifetime = standaloneLifetime('test')
+            const testPayload = {
+              text: shaped.text,
+              speak: false,
+              expiresAt: Date.now() + testLifetime.expiresAtMs,
+              meta: { source: 'game-companion', kind: 'test' },
+            }
+            let sent = await backend.say(testPayload)
+            if (!sent.ok && sent.code === 'stale-generation') {
+              const nextGeneration = Number(sent.currentGeneration)
+              if (Number.isFinite(nextGeneration) && nextGeneration >= 0 && nextGeneration !== standaloneStream.generation) {
+                standaloneStream.generation = nextGeneration
+                backend = createPetBackend({
+                  kind: 'standalone',
+                  port: standalonePort(),
+                  token: standaloneToken(),
+                  generation: standaloneStream.generation,
+                  streamId: standaloneStream.id,
+                  timeoutMs: 1500,
+                })
+                sent = await backend.say(testPayload)
+              }
+            }
+            if (!sent.ok) {
+              sendJson(200, {
+                ok: false,
+                state: 'connected',
+                error: sent.error,
+                code: sent.code || '',
+                detail: sent.detail || '',
+              })
+              return
+            }
+            const delivery = await backend.waitForDelivery(sent, { timeoutMs: 2500, intervalMs: 150, needSpeech: false })
+            sendJson(200, {
+              ok: true,
+              state: 'connected',
+              messageId: sent.messageId,
+              shown: delivery.ok === true,
+              shownAt: delivery.ok === true ? delivery.shownAt : 0,
+              delivery: delivery.ok === true ? 'event' : (delivery.reason || 'timeout'),
+            })
+          } catch (error) {
+            sendJson(500, { ok: false, state: 'error', error: error instanceof Error ? error.message : String(error) })
+          }
+        })()
+      },
+    }))
   })
 
   // 盯屏开关是陪玩功能唯一的入口：插件加载时**不**启动任何采集，即使配置里已经
@@ -8858,6 +9209,7 @@ export function apply(ctx, rawConfig) {
   let appliedCaptureRect = String(readOption(config, 'captureRect', '')).trim()
   let appliedFactsConfig = [hudRect(), banterMode(), banterShadow()].join('|')
   let appliedAudioTrust = observedAudioTrusted()
+  let appliedPetBackend = petBackendKind()
   // Configuration drift is invisible after the fact: round 5 lost window capture
   // and the ASR hotwords between rounds and nothing recorded when or why. The
   // configuration page re-applies the plugin rather than calling a tool, so the
@@ -8879,6 +9231,14 @@ export function apply(ctx, rawConfig) {
 
   ctx.on('settings/document-updated', (namespace) => {
     if (namespace !== 'game-companion') return
+    const nextPetBackend = petBackendKind()
+    if (nextPetBackend !== appliedPetBackend) {
+      // Switching away from the standalone app must drop its queued lines now,
+      // not after the 3s lease expires; switching to it starts a fresh lease.
+      if (appliedPetBackend === 'standalone') void cancelStandaloneStream('backend-switch')
+      appliedPetBackend = nextPetBackend
+      if (watcher.running && nextPetBackend === 'standalone') startStandaloneLease()
+    }
     const next = audioSource()
     if (next !== appliedAudioSource) {
       appliedAudioSource = next

@@ -6,11 +6,13 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { planEchoRegistration } from '../lib/pet-echo.js'
 import {
+  STANDALONE_LIFETIMES,
   STANDALONE_PROTOCOL_NAME,
   createPetBackend,
   readStandaloneAppConfig,
   resolveStandaloneSettings,
   standaloneConfigPath,
+  standaloneLifetime,
 } from '../lib/pet-backend.js'
 
 const TOKEN = 'f'.repeat(48)
@@ -22,7 +24,7 @@ const TOKEN = 'f'.repeat(48)
 async function startStub(t, options = {}) {
   const token = options.token ?? TOKEN
   const requireToken = options.requireToken !== false
-  const captured = { messages: [], events: [], statuses: 0, auth: [] }
+  const captured = { messages: [], events: [], statuses: 0, auth: [], streams: [] }
   const handler = (request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1')
     const authorization = String(request.headers.authorization || '')
@@ -37,8 +39,11 @@ async function startStub(t, options = {}) {
       return send(200, {
         protocol: { name: STANDALONE_PROTOCOL_NAME, version: 1, minVersion: 1 },
         app: { name: 'dsh-standalone-pet', version: '1.0.0', profile: 'default' },
+        instance: { installId: 'install-1', pid: 1234, startedAt: 1, readyAt: 2, uptimeMs: 1000 },
         server: { address: '127.0.0.1', port: options.port ?? 0, running: true, authRequired: requireToken },
-        capabilities: { maxTextChars: 400 },
+        state: { visible: true, muted: false, speechAvailable: true, speechEngine: 'sapi', speechVoice: 'Huihui' },
+        playback: { current: null, pending: 0, lastEventId: 0, dropCount: 0 },
+        capabilities: { maxTextChars: 400, kinds: ['comment', 'hint', 'system', 'test', 'alert', 'narrative'] },
       })
     }
     const authed = !requireToken || authorization === 'Bearer ' + token
@@ -51,6 +56,27 @@ async function startStub(t, options = {}) {
         ? options.onEvents(after)
         : { events: [], next: after, last: 0, cursorReset: false, count: 0 }
       return send(200, page)
+    }
+    if (url.pathname.startsWith('/v1/streams/') && url.pathname.endsWith('/state') && request.method === 'POST') {
+      captured.auth.push(authorization)
+      let raw = ''
+      request.on('data', (chunk) => { raw += chunk })
+      request.on('end', () => {
+        let body = null
+        try { body = JSON.parse(raw) } catch { body = null }
+        captured.streams.push(body)
+        if (options.onStream) return options.onStream(body, send)
+        return send(200, {
+          ok: true,
+          streamId: 'dsh-game-companion',
+          generation: body.generation,
+          seq: body.seq,
+          cancelledUpTo: body.cancelled ? body.generation : -1,
+          droppedMessages: body.cancelled ? 2 : 0,
+          pending: 0,
+        })
+      })
+      return
     }
     if (url.pathname === '/v1/messages' && request.method === 'POST') {
       captured.auth.push(authorization)
@@ -105,9 +131,9 @@ test('event-observed delivery registers echo at bubbleShown and speechStarted', 
   assert.equal(plan.mode, 'events')
   assert.equal(plan.reason, '')
   assert.deepEqual(plan.entries.map((entry) => [entry.at, entry.spoken, entry.basis]), [
-    [1111, false, 'bubbleShown'],
-    [2222, true, 'speechStarted'],
+    [1111, true, 'bubbleShown'],
   ])
+  assert.equal(plan.speechAt, 2222, 'speechStarted only contributes the speech timing/flag')
 })
 
 test('a missing speechStarted never fabricates a spoken echo', () => {
@@ -287,6 +313,10 @@ test('status distinguishes connected, protocol mismatch, token error and not run
   assert.equal(okStatus.state, 'connected')
   assert.equal(okStatus.protocol.name, STANDALONE_PROTOCOL_NAME)
   assert.equal(okStatus.tokenSource, 'config')
+  assert.equal(okStatus.instance.readyAt, 2, 'readiness comes from the nested instance block')
+  assert.equal(okStatus.server.running, true)
+  assert.equal(okStatus.appState.speechAvailable, true)
+  assert.equal(okStatus.playback.pending, 0)
 
   const mismatch = await startStub(t, {
     onStatus: (send) => send(200, { protocol: { name: 'other-protocol', version: 9 } }),
@@ -301,6 +331,81 @@ test('status distinguishes connected, protocol mismatch, token error and not run
   const port = await closedPort(t)
   const notRunning = createPetBackend({ kind: 'standalone', port, token: 'x', timeoutMs: 500 })
   assert.equal((await notRunning.status()).state, 'not-running')
+})
+
+test('kind mapping covers the six app kinds and sanitizes unknown values', async (t) => {
+  const stub = await startStub(t)
+  const backend = createPetBackend({ kind: 'standalone', port: stub.port, token: stub.token, timeoutMs: 800 })
+  const mapping = [
+    ['reply', 'comment'],
+    ['puzzle', 'hint'],
+    ['system', 'system'],
+    ['test', 'test'],
+    ['alert', 'alert'],
+    ['narrative', 'narrative'],
+    ['bogus', 'comment'],
+  ]
+  for (let index = 0; index < mapping.length; index += 1) {
+    const result = await backend.say({ text: '第' + index + '句连接测试', meta: { kind: mapping[index][0] } })
+    assert.equal(result.ok, true)
+  }
+  assert.deepEqual(stub.captured.messages.map((message) => message.kind), mapping.map((pair) => pair[1]))
+})
+
+test('an app-side invalid-kind rejection is surfaced, not retried', async (t) => {
+  const stub = await startStub(t, {
+    onMessage: (body, send) => send(400, { ok: false, error: 'invalid-kind', detail: 'unknown kind' }),
+  })
+  const backend = createPetBackend({ kind: 'standalone', port: stub.port, token: stub.token, timeoutMs: 500 })
+  const result = await backend.say({ text: '连接测试', meta: { kind: 'alert' } })
+  assert.equal(result.ok, false)
+  assert.equal(result.error, 'invalid-kind')
+  assert.equal(result.httpStatus, 400)
+  assert.equal(stub.captured.messages.length, 1, 'a rejected message must not be retried')
+})
+
+test('updateStream sends lease renewal and explicit cancellation', async (t) => {
+  const stub = await startStub(t)
+  const backend = createPetBackend({ kind: 'standalone', port: stub.port, token: stub.token, streamId: 'dsh-game-companion' })
+  const renew = await backend.updateStream({ generation: 3, seq: 7, leaseMs: 3000 })
+  assert.equal(renew.ok, true)
+  assert.equal(renew.generation, 3)
+  assert.equal(renew.seq, 7)
+  assert.deepEqual(stub.captured.streams[0], { generation: 3, seq: 7, leaseMs: 3000 })
+
+  const cancel = await backend.updateStream({ generation: 3, seq: 8, leaseMs: 0, cancelled: true, reason: 'watch-stop' })
+  assert.equal(cancel.ok, true)
+  assert.equal(cancel.cancelledUpTo, 3)
+  assert.equal(cancel.droppedMessages, 2)
+  assert.deepEqual(stub.captured.streams[1], {
+    generation: 3,
+    seq: 8,
+    leaseMs: 0,
+    cancelled: true,
+    reason: 'watch-stop',
+  })
+})
+
+test('status reports starting when the app is reachable but not ready', async (t) => {
+  const stub = await startStub(t, {
+    onStatus: (send) => send(200, {
+      protocol: { name: STANDALONE_PROTOCOL_NAME, version: 1, minVersion: 1 },
+      server: { running: true, authRequired: true },
+      app: { name: 'dsh-standalone-pet' },
+    }),
+  })
+  const backend = createPetBackend({ kind: 'standalone', port: stub.port, token: stub.token, timeoutMs: 500 })
+  const status = await backend.status()
+  assert.equal(status.state, 'starting')
+  assert.equal(status.ok, false)
+})
+
+test('line lifetimes live in one table', () => {
+  assert.deepEqual(STANDALONE_LIFETIMES.reply, { startByMs: 8000, expiresAtMs: 20000 })
+  assert.deepEqual(STANDALONE_LIFETIMES.puzzle, { startByMs: 15000, expiresAtMs: 45000 })
+  assert.deepEqual(STANDALONE_LIFETIMES.wake, { startByMs: 12000, expiresAtMs: 30000 })
+  assert.deepEqual(standaloneLifetime('puzzle'), STANDALONE_LIFETIMES.puzzle)
+  assert.deepEqual(standaloneLifetime('unknown'), STANDALONE_LIFETIMES.reply)
 })
 
 test('standaloneConfigPath honours the explicit override and LOCALAPPDATA', () => {

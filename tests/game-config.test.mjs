@@ -168,3 +168,74 @@ test('a WGC-configured watch without components fails loudly instead of running 
     host.cleanup()
   }
 })
+
+test('a legacy pet config still reads off with the standalone defaults', async (t) => {
+  const host = harness(t, { captureMode: 'screen' })
+  try {
+    assert.equal(host.store.petBackend, undefined)
+    const status = await host.config.execute({ action: 'status' })
+    assert.equal(status.values.petBackend, 'off')
+    assert.equal(status.values.standalonePort, 17890)
+    assert.equal(status.values.standaloneToken, '')
+  } finally {
+    host.cleanup()
+  }
+})
+
+test('petBackend accepts all four values and keeps standalone settings independent', async (t) => {
+  const host = harness(t, { captureMode: 'screen' })
+  try {
+    for (const kind of ['dsh-pet', 'webhook', 'standalone', 'off']) {
+      const written = await host.config.execute({ action: 'set', petBackend: kind })
+      assert.equal(written.values.petBackend, kind)
+      assert.equal(host.store.petBackend, kind)
+    }
+    const withStandalone = await host.config.execute({ action: 'set', petBackend: 'standalone', standalonePort: 19000, standaloneToken: 'a'.repeat(48) })
+    assert.equal(withStandalone.values.petBackend, 'standalone')
+    assert.equal(withStandalone.values.standalonePort, 19000)
+    assert.equal(withStandalone.values.standaloneToken, 'a'.repeat(48))
+    // Changing only the port/token must not move petBackend, and vice versa.
+    const portOnly = await host.config.execute({ action: 'set', standalonePort: 19001 })
+    assert.equal(portOnly.values.petBackend, 'standalone')
+    assert.equal(portOnly.values.standalonePort, 19001)
+    assert.equal(portOnly.values.standaloneToken, 'a'.repeat(48))
+    const backendOnly = await host.config.execute({ action: 'set', petBackend: 'webhook' })
+    assert.equal(backendOnly.values.petBackend, 'webhook')
+    assert.equal(backendOnly.values.standalonePort, 19001)
+    assert.equal(backendOnly.values.standaloneToken, 'a'.repeat(48))
+    const echoed = await host.config.execute({ action: 'status' })
+    assert.equal(echoed.values.petBackend, 'webhook')
+    assert.equal(echoed.values.standalonePort, 19001)
+    assert.equal(echoed.values.standaloneToken, 'a'.repeat(48))
+  } finally {
+    host.cleanup()
+  }
+})
+
+test('illegal petBackend / standalonePort / standaloneToken are rejected with readable errors', async (t) => {
+  const host = harness(t, { captureMode: 'screen', petBackend: 'dsh-pet' })
+  try {
+    await assert.rejects(
+      host.config.execute({ action: 'set', petBackend: 'standalone-pet' }),
+      /petBackend 不合法：需要 off \/ dsh-pet \/ webhook \/ standalone/u,
+    )
+    for (const value of [80, 70000, 17890.5, 'abc']) {
+      await assert.rejects(
+        host.config.execute({ action: 'set', standalonePort: value }),
+        /standalonePort 不合法：需要 1024–65535 的整数/u,
+      )
+    }
+    await assert.rejects(
+      host.config.execute({ action: 'set', standaloneToken: 123 }),
+      /standaloneToken 不合法：需要字符串/u,
+    )
+    await assert.rejects(
+      host.config.execute({ action: 'set', standaloneToken: 'x'.repeat(300) }),
+      /standaloneToken 过长/u,
+    )
+    assert.equal(host.store.petBackend, 'dsh-pet', 'rejected writes must not change the store')
+    assert.equal(host.writes.length, 0)
+  } finally {
+    host.cleanup()
+  }
+})

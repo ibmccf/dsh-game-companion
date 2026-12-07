@@ -291,7 +291,9 @@ WGC 是**第三种并列选项**，不改变前两种：旧配置（没有 `wind
     memoryAutoCharacter: false # 名字首次出现自动建人物档（默认关；只认 asrHotwords 里声明的名字，出现两次才记）
     autoNotify: false
     wakeWithImage: true        # 唤醒消息里直接附带当前帧
-    petBackend: off            # off | dsh-pet | webhook
+    petBackend: off            # off | dsh-pet | webhook | standalone
+    standalonePort: 17890      # 独立桌宠端口（127.0.0.1）
+    standaloneToken: ''        # 配对令牌；空 = 读 %LOCALAPPDATA%\\dsh-standalone-pet\\config.json
     petEndpoint: ''            # 留空自动用本机端口
     petName: main              # dsh-pet 的宠物 id
     petDurationMs: 8000        # 宠物气泡停留时长
@@ -325,13 +327,54 @@ OCR 那三个调参项（一次读几帧、对话带缓冲、重复静音阈值�
 ## 宠物广播（build 20）
 
 陪看的一句话可以交给 DSH 外的窗口显示。后端是一个可替换的接口（`lib/pet-backend.js`），
-目前三种，配置项 `petBackend` 选：
+目前四种，配置项 `petBackend` 选：
 
 | 后端 | 做什么 |
 |---|---|
 | `off` | 不发送（默认） |
 | `dsh-pet` | `POST http://127.0.0.1:<当前端口>/dsh-pet-7340/broadcast?pet=<名字>&surface=any`，气泡里带文字、可选图片、停留时长 |
 | `webhook` | `POST <petEndpoint>`，JSON `{ text, imageUrl?, durationMs?, source, kind }`，留给自建 Live2D 或任何能收 JSON 的窗口 |
+| `standalone` | 独立桌面宠物 `standalone-pet`：`POST /v1/messages`，并消费 `/v1/status`、`/v1/events` 做连接状态与回声时序 |
+
+### 独立桌宠（`standalone`）
+
+应用默认 `127.0.0.1:17890`，只接受 Bearer 配对令牌（48 位十六进制）。配置项：
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `standalonePort` | 17890 | 应用端口；应用配置改过 port 时同步修改 |
+| `standaloneToken` | `''` | 配对令牌。留空时由插件读取 `%LOCALAPPDATA%\dsh-standalone-pet\config.json` 的 `token`；读不到就报「未配对（token-missing）」并**不发送**，不会盲发 |
+
+协议要点（以应用 `HttpServer.cs` 为准）：
+
+- `GET /v1/status` 免鉴权，返回嵌套结构（`protocol` / `app` / `instance` / `server` / `state` /
+  `playback` / `capabilities`）。连接状态按 `protocol.name==='dsh-pet-protocol'`、
+  `protocol.minVersion<=1`、`instance.readyAt>0`、`server.running` 判断；`/v1/events` 的 401
+  单独标成「令牌错误」，协议不匹配标成「协议不兼容」，连接被拒标成「未启动」，应用可达但
+  `readyAt` 为 0 时标成「启动中」。
+- `POST /v1/messages` 必填 `messageId/streamId/generation/text`，可选
+  `kind/priority/speak/emotion/startBy/expiresAt`。`kind` 只接受
+  `comment|hint|system|test|alert|narrative`（传别的值 400）：自动陪看→`comment`、解谜→`hint`、
+  系统/连接类→`system`、测试气泡→`test`、警示→`alert`、剧情/记忆→`narrative`；未知内部值
+  一律降级为 `comment`，不会把非法 kind 发出去。`priority` 50（自动）/ 80（提示）由应用侧排队，
+  插件只在段边界发送，不打断正在播放的段。
+- 错误码：401 未授权、409（`duplicate-conflict` / `stale-generation` / `stale-seq` / queue-full）、
+  410 过期、413 超长。发送默认 **1.5s 超时**，超时/失败只记 `pet-delivery failed` 与 `petError`，
+  不阻塞气泡链路，也不影响陪看。
+- 生命周期集中在一处（`STANDALONE_LIFETIMES`）：普通陪看 `startBy 8s / expiresAt 20s`、
+  解谜提示 `15s / 45s`、唤醒回复 `12s / 30s`；测试气泡只带 15s 过期。
+- **流代次与租约**：插件每 1s 用 `POST /v1/streams/dsh-game-companion/state` 续约（`leaseMs=3000`，
+  `seq` 严格递增）；停盯屏、切后端、换采集来源时 **升代并显式 cancel**（不依赖租约超时），
+  新消息使用新代次；若应用回 409 `stale-generation`，插件采纳应用返回的当前代次重试一次。
+- **回声**：POST 成功只代表入队。插件用 `/v1/events` 等 `bubbleShown`（最长 3s）作为 self-echo 的
+  登记时刻；`speechStarted` 只决定这条登记的 `spoken` 标记（ASR 回声需要），不重复登记同一条消息。
+  事件拉取失败/超时/未显示时降级为「发送时刻登记」并记 `pet-echo` 决策日志（`mode=fallback`），
+  不把降级时间伪装成显示时间；请求了语音但没收到 `speechStarted` 时不登记 spoken，避免静音/跳过
+  的 TTS 让 ASR 过滤器误吞真实台词。
+- 设置页：四选一「关闭 / dsh-pet 桌宠 / Webhook（自建）/ 独立桌宠（standalone-pet）」；选中独立
+  桌宠后显示端口、配对令牌、连接状态与「测试气泡」按钮。状态与测试气泡经 Host 的两个回环路由
+  `/dsh-game-companion/pet-standalone/status|test` 代理（浏览器不能直连应用），**不要求盯屏开启**。
+- 插件**不调用** `/v1/control`；静音/跳过只走应用托盘。
 
 **触发方式（方案 B）**：不是播报机械摘要，而是**回显模型自己那句回复**。机制是监听宿主的
 `session/event`：一次唤醒打开 90 秒窗口，窗口内该会话的第一段 `assistant/message` 文本会被发给宠物；
@@ -343,7 +386,7 @@ OCR 那三个调参项（一次读几帧、对话带缓冲、重复静音阈值�
 |---|---|---|
 | `petOnlyMarked` | 开 | 只有模型以 **🐟** 开头的回复才进气泡；「无」和闲聊都不发。唤醒消息末尾会自动附上这条规则 |
 | `petMaxChars` | 120 | 气泡最长多少字，超出按句子断点裁；Markdown（代码块/加粗/链接）先洗掉 |
-| `petSpeak` | 开 | 让 dsh-pet 用它自己的 TTS 把这句话读出来（传 `speak: true`） |
+| `petSpeak` | 开 | 让桌宠用自己的语音通道把这句话读出来（dsh-pet / 独立桌宠传 `speak: true`） |
 
 `petWithFrame` 默认**关**：玩家本来就看着那一帧，气泡再贴图只是重复；需要时再开。
 

@@ -140,8 +140,19 @@ function textIncludes(tree, needle) {
 // The page fetches the live target list plus the WGC capability probe from the
 // Host; the fixture is mutable so both availability branches can be exercised.
 let wgcFixture = { backend: 'wgc', available: false, code: 'helper_missing', reason: '未安装窗口采集组件' }
-globalThis.fetch = async (url) => {
-  if (String(url).includes('/dsh-game-companion/targets')) {
+let petStatusFixture = { state: 'connected', ok: true, port: 17890, tokenSource: 'app-config', protocol: { name: 'dsh-pet-protocol', version: 1 } }
+let petTestFixture = { ok: true, state: 'connected', messageId: 'p-test', shown: true, shownAt: 1234, delivery: 'event' }
+let petTestCalls = 0
+globalThis.fetch = async (url, init) => {
+  const target = String(url)
+  if (target.includes('/dsh-game-companion/pet-standalone/status')) {
+    return { ok: true, json: async () => petStatusFixture }
+  }
+  if (target.includes('/dsh-game-companion/pet-standalone/test') && init && init.method === 'POST') {
+    petTestCalls += 1
+    return { ok: true, json: async () => petTestFixture }
+  }
+  if (target.includes('/dsh-game-companion/targets')) {
     return {
       ok: true,
       json: async () => ({ windows: [
@@ -479,3 +490,57 @@ if (!backOps.some((op) => op.path[0] === 'windowCaptureBackend' && op.value === 
   throw new Error('switching back to window capture must write backend=bitblt')
 }
 if (backOps.some((op) => op.path[0] === 'captureMode')) throw new Error('switching backend alone must not rewrite captureMode')
+
+// ---------- 桌宠后端：四选一 + 独立桌宠 ----------
+// 旧配置默认 off；切换到独立桌宠后出现端口/令牌、连接状态与用户主动触发的测试气泡。
+wgcFixture = { backend: 'wgc', available: false, code: 'helper_missing', reason: '未安装窗口采集组件' }
+accepted = { captureMode: 'screen', windowTitle: '', processName: 'msedge', petBackend: 'off' }
+for (const listener of listeners) listener()
+render(() => tab.component())
+const petTree = render(() => tab.component(), false)
+const petSelect = findAll(petTree, 'select').find((node) => collectText(node).includes('独立桌宠（standalone-pet）'))
+if (!petSelect) throw new Error('standalone pet backend option missing')
+const petOptionValues = (petSelect.children || [])
+  .filter((child) => child && child.tag === 'option')
+  .map((option) => option.props.value)
+console.log('pet backend options:', petOptionValues.join(','))
+if (petOptionValues.join(',') !== 'off,dsh-pet,webhook,standalone') throw new Error('four-way pet backend mismatch')
+if (findAll(petTree, 'input').some((node) => node.props && node.props.type === 'password')) {
+  throw new Error('standalone fields must stay hidden while the backend is off')
+}
+
+petSelect.props.onChange({ target: { value: 'standalone' } })
+const standaloneTree = render(() => tab.component(), false)
+const portField = findAll(standaloneTree, 'input').find((node) => node.props && node.props.type === 'number' && node.props.value === '17890')
+const tokenField = findAll(standaloneTree, 'input').find((node) => node.props && node.props.type === 'password')
+console.log('standalone fields:', !!portField, '| token:', !!tokenField, '| panel:', textIncludes(standaloneTree, '连接状态：'))
+if (!portField || !tokenField || !textIncludes(standaloneTree, '连接状态：')) throw new Error('standalone settings/panel missing')
+
+await new Promise((resolve) => setTimeout(resolve, 20))
+const statusTree = render(() => tab.component(), false)
+console.log('pet status connected:', textIncludes(statusTree, '连接状态：已连接'), '| token source:', textIncludes(statusTree, '令牌：应用配置'))
+if (!textIncludes(statusTree, '连接状态：已连接')) throw new Error('standalone connected state not rendered')
+if (!textIncludes(statusTree, '令牌：应用配置')) throw new Error('standalone token source not rendered')
+const testButton = find(statusTree, 'button', '测试气泡')
+if (!testButton) throw new Error('test bubble button missing')
+testButton.props.onClick()
+await new Promise((resolve) => setTimeout(resolve, 20))
+const testedTree = render(() => tab.component(), false)
+console.log('test bubble calls:', petTestCalls, '| shown:', textIncludes(testedTree, '已显示'))
+if (petTestCalls !== 1) throw new Error('test bubble did not call the host route once')
+if (!textIncludes(testedTree, '已显示')) throw new Error('test bubble result not rendered')
+
+const standaloneSave = find(testedTree, 'button', '保存')
+if (!standaloneSave || standaloneSave.props.disabled) throw new Error('standalone choice must count as a change')
+const beforeStandaloneSave = writes.length
+await standaloneSave.props.onClick()
+await new Promise((resolve) => setTimeout(resolve, 20))
+const petOps = writes[beforeStandaloneSave] || []
+console.log('standalone save ops:', JSON.stringify(petOps.map((op) => [op.path[0], op.value])))
+if (!petOps.some((op) => op.path[0] === 'petBackend' && op.value === 'standalone')) {
+  throw new Error('standalone backend not persisted')
+}
+if (petOps.some((op) => op.path[0] === 'standalonePort' || op.path[0] === 'standaloneToken')) {
+  throw new Error('default standalone fields must not be written by switching the backend')
+}
+console.log('CLIENT STANDALONE RENDER OK')

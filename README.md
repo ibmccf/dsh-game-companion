@@ -169,10 +169,11 @@
 
 ### 7. 宠物：把回复变成一句气泡
 
-- 只有带 `🐟` 的回复会送到 `dsh-pet` 桌面宠物（或自建 webhook 后端），默认还会用宠物自己的 TTS 念出来。
+- 只有带 `🐟` 的回复会送到 `dsh-pet` 桌面宠物、独立桌宠（`standalone-pet`）或自建 webhook 后端，默认还会用宠物自己的 TTS 念出来。
 - **气泡排队**：上一句没播完时新的一句先等，不会把话说一半掐掉。
 - **动作标签**：句尾 `（吓）（困）（吃）（乐）（尬）（疑）` 会触发对应动作；不写标签也正常说话。
-- 回复会洗掉 Markdown、代码块、链接，按句子边界裁到 `petMaxChars`（默认 120）。
+- 回复会洗掉 Markdown、代码块、链接，按句子边界裁到 `petMaxChars`（默认 28）。
+- **独立桌宠**：选 `petBackend = standalone` 后走 `standalone-pet` 的 HTTP 协议（默认 `127.0.0.1:17890`，Bearer 配对令牌；令牌留空会读应用自己的 `config.json`）。设置页可看连接状态（已连接/启动中/未启动/令牌错误/协议不兼容），并可发一条测试气泡（不需要开盯屏）。
 
 ### 8. 吐槽模式（可选）
 
@@ -279,7 +280,8 @@ lib/
   proper-noun.js         专有名词候选（重复次数 + 上下文证据，语义交给模型）
   banter.js              吐槽文案拼装
   banter-trigger.js      台词节拍与噪音判定
-  pet-backend.js         宠物后端（dsh-pet / webhook）
+  pet-backend.js         宠物后端（dsh-pet / webhook / standalone）
+  pet-echo.js            独立桌宠的事件回声登记
   pet-queue.js           气泡排队
   pet-tag.js             动作标签白名单
 ocr/                      OCR 侧车（Python，可选）
@@ -348,7 +350,9 @@ bench/                    语料回放基准（漏报/误报/污染/自听），
 | `memoryWritesPer10Min` | 3 | 每 10 分钟最多新增几条记忆 |
 | `autoNotify` | `false` | 打开才会主动唤醒 |
 | `notifyMinGapMs` | 45000 | 两条提醒的最小间隔（0 = 不限） |
-| `petBackend` | `off` | `off` / `dsh-pet` / `webhook` |
+| `petBackend` | `off` | `off` / `dsh-pet` / `webhook` / `standalone`（独立桌宠 standalone-pet） |
+| `standalonePort` | 17890 | 独立桌宠端口（只监听 127.0.0.1） |
+| `standaloneToken` | `''` | 独立桌宠配对令牌；留空自动读取 `%LOCALAPPDATA%\dsh-standalone-pet\config.json` |
 | `banterMode` | `off` | `off` / `lines`（吐槽模式） |
 
 ---

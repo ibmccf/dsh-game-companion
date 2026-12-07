@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min']
+    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'standalonePort', 'standaloneToken', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min']
 
     const WAKE_PROMPT_PRESETS = {
       buddy: {
@@ -603,6 +603,121 @@ window.__ModuleLoader__.load({
           : null)
     }
 
+    /**
+     * standalone-pet connection state and user-triggered test bubble.
+     *
+     * The page is a browser surface, so it cannot call the pet app's loopback
+     * server itself (CORS/private-network rules); the Host proxies both routes.
+     * Neither action depends on 盯屏 being on.
+     */
+    function StandalonePanel() {
+      const [tick, setTick] = React.useState(0)
+      const [storedStatus, setStatus] = React.useState({ phase: 'loading', data: null, error: '' })
+      const [storedTest, setTest] = React.useState({ phase: 'idle', message: '' })
+      // The headless test harness gives hook slots per tree depth, so a sibling
+      // component's state can land here; only accept a shape this panel wrote.
+      const status = storedStatus !== null && typeof storedStatus === 'object'
+        && typeof storedStatus.phase === 'string' && 'data' in storedStatus
+        ? storedStatus
+        : { phase: 'loading', data: null, error: '' }
+      const test = storedTest !== null && typeof storedTest === 'object'
+        && typeof storedTest.phase === 'string' && 'message' in storedTest
+        ? storedTest
+        : { phase: 'idle', message: '' }
+      React.useEffect(() => {
+        let live = true
+        setStatus({ phase: 'loading', data: null, error: '' })
+        fetch('/dsh-game-companion/pet-standalone/status', { credentials: 'same-origin' })
+          .then(async (response) => {
+            const data = await response.json().catch(() => ({}))
+            if (!response.ok) throw new Error(data.detail || data.error || ('HTTP ' + response.status))
+            return data
+          })
+          .then((data) => { if (live) setStatus({ phase: 'ready', data, error: '' }) })
+          .catch((error) => {
+            if (live) setStatus({ phase: 'error', data: null, error: error && error.message ? error.message : String(error) })
+          })
+        return () => { live = false }
+        // Re-probe on demand (刷新状态), not on every draft keystroke: the route
+        // reads the persisted configuration, and this panel explains that.
+      }, [tick])
+      const labels = {
+        connected: '已连接',
+        starting: '启动中',
+        'not-running': '未启动',
+        'token-error': '令牌错误',
+        'protocol-mismatch': '协议不兼容',
+        error: '连接失败',
+      }
+      const data = status.data || {}
+      const stateLabel = status.phase === 'loading' ? '检测中…' : (labels[data.state] || data.state || '连接失败')
+      const stateColor = data.state === 'connected'
+        ? text.success
+        : data.state === 'not-running' ? text.secondary : text.danger
+      const detail = status.phase === 'error' ? status.error : String(data.detail || data.error || '')
+      const buttonStyle = {
+        padding: '5px 12px',
+        fontSize: '12px',
+        color: text.primary,
+        background: surface.buttonBg,
+        border: surface.border,
+        borderRadius: surface.radius,
+        cursor: 'pointer',
+      }
+      const sendTest = () => {
+        setTest({ phase: 'sending', message: '' })
+        fetch('/dsh-game-companion/pet-standalone/test', { method: 'POST', credentials: 'same-origin' })
+          .then(async (response) => {
+            const body = await response.json().catch(() => ({}))
+            if (!response.ok) throw new Error(body.error || ('HTTP ' + response.status))
+            return body
+          })
+          .then((body) => {
+            if (!body.ok) {
+              setTest({
+                phase: 'error',
+                message: (labels[body.state] || body.state || '发送失败') + (body.error ? '：' + body.error : ''),
+              })
+              return
+            }
+            setTest({
+              phase: 'ok',
+              message: body.shown === true ? '已显示' : '已发送，未确认显示（' + (body.delivery || '未知') + '）',
+            })
+          })
+          .catch((error) => setTest({
+            phase: 'error',
+            message: error && error.message ? error.message : String(error),
+          }))
+      }
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', padding: '8px 0 2px' } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
+          h('span', { style: { fontSize: '12px', fontWeight: 600, color: stateColor } }, '连接状态：' + stateLabel),
+          data.port ? h('span', { style: { fontSize: '12px', color: text.secondary } }, '127.0.0.1:' + data.port) : null,
+          data.tokenSource
+            ? h('span', { style: { fontSize: '12px', color: text.secondary } },
+              data.tokenSource === 'config'
+                ? '令牌：配置页'
+                : data.tokenSource === 'app-config' ? '令牌：应用配置' : '令牌：缺失')
+            : null),
+        detail !== '' ? h('div', { style: { fontSize: '12px', color: text.danger } }, detail) : null,
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+          h('button', {
+            type: 'button',
+            onClick: () => setTick((value) => value + 1),
+            style: buttonStyle,
+          }, status.phase === 'loading' ? '检测中…' : '刷新状态'),
+          h('button', {
+            type: 'button',
+            onClick: sendTest,
+            disabled: test.phase === 'sending',
+            style: buttonStyle,
+          }, test.phase === 'sending' ? '发送中…' : '测试气泡'),
+          test.message !== ''
+            ? h('span', { style: { fontSize: '12px', color: test.phase === 'error' ? text.danger : text.success } }, test.message)
+            : null))
+    }
+
     /** A labelled on/off switch that drives one string field ('off'/'' = disabled). */
     function Toggle(props) {
       return h('label', {
@@ -910,6 +1025,9 @@ window.__ModuleLoader__.load({
         : (String(wgc.reason || '') || '窗口采集组件不可用')
       const dirty = isDirty(current, values)
       const draft = { values: current }
+      const petKind = ['off', 'dsh-pet', 'webhook', 'standalone'].includes(draft.values.petBackend)
+        ? draft.values.petBackend
+        : 'off'
       const wakePreset = ['buddy', 'narrator', 'custom'].includes(draft.values.wakePromptPreset)
         ? draft.values.wakePromptPreset
         : (draft.values.useCustomWakePrompt === true ? 'custom' : 'buddy')
@@ -1938,9 +2056,9 @@ window.__ModuleLoader__.load({
 
         h(SectionMark, { title: '桌宠与吐槽', hint: '谁来说、说到什么程度' }),
 
-        h(Row, { label: '显示在哪', hint: '把陪看的一句话交给外部窗口显示：dsh-pet 是现成的桌面宠物；Webhook 留给自建 Live2D，按 JSON 收。' },
+        h(Row, { label: '显示在哪', hint: '把陪看的一句话交给外部窗口显示：dsh-pet 是现成的桌面宠物；独立桌宠是 standalone-pet 应用；Webhook 留给自建 Live2D，按 JSON 收。' },
           h('select', {
-            value: draft.values.petBackend || 'off',
+            value: petKind,
             disabled,
             onChange: (event) => update('petBackend', event.target.value),
             style: inputStyle(disabled),
@@ -1948,11 +2066,12 @@ window.__ModuleLoader__.load({
             { value: 'off', label: '关闭' },
             { value: 'dsh-pet', label: 'dsh-pet 桌宠' },
             { value: 'webhook', label: 'Webhook（自建）' },
+            { value: 'standalone', label: '独立桌宠（standalone-pet）' },
           ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
 
-        (draft.values.petBackend || 'off') !== 'off'
+        petKind !== 'off'
           ? h(Card, null,
-            h(Row, { label: '宠物名称', hint: 'dsh-pet 里的宠物 id，默认 main；webhook 后端忽略此项。' },
+            h(Row, { label: '宠物名称', hint: 'dsh-pet 里的宠物 id，默认 main；webhook / 独立桌宠忽略此项。' },
               h('input', {
                 type: 'text',
                 value: String(draft.values.petName || 'main'),
@@ -1994,7 +2113,7 @@ window.__ModuleLoader__.load({
                 onChange: (on) => update('petOnlyMarked', on),
               })),
 
-            h(Row, { label: '念出来', hint: '让 dsh-pet 用它的 TTS 把这句话读出来（走它的语音通道，会占用一点音色合成时间）。' },
+            h(Row, { label: '念出来', hint: '让桌宠用自己的语音通道把这句话读出来（dsh-pet / 独立桌宠支持，会占用一点音色合成时间）。' },
               h(Toggle, {
                 label: '用宠物的声音读出来',
                 checked: draft.values.petSpeak !== false,
@@ -2117,7 +2236,7 @@ window.__ModuleLoader__.load({
                   : null)
               : null,
 
-            h(Row, { label: '配合动作', hint: '让我在句尾加（吓）（困）（吃）（乐）（尬）（疑），桌宠就播对应的动作；回「无」的时候偶尔也会自己思考或张望一下。关掉就只说话不动。' },
+            h(Row, { label: '配合动作', hint: '让我在句尾加（吓）（困）（吃）（乐）（尬）（疑）：dsh-pet 播对应动作，独立桌宠转成对应表情；回「无」时 dsh-pet 偶尔也会自己思考或张望。关掉就只说话不动。' },
               h(Toggle, {
                 label: '让桌宠配合动作',
                 checked: draft.values.petAnimations !== false,
@@ -2133,15 +2252,38 @@ window.__ModuleLoader__.load({
                 onChange: (on) => update('petWithFrame', on),
               })),
 
-            h(Row, { label: '后端地址', hint: '留空自动用本机 http://127.0.0.1:<当前端口>（dsh-pet 就挂在这里）；webhook 后端必须填。' },
-              h('input', {
-                type: 'text',
-                value: String(draft.values.petEndpoint || ''),
-                placeholder: '留空自动；webhook 填例如 http://127.0.0.1:9000/say',
-                disabled,
-                onChange: (event) => update('petEndpoint', event.target.value),
-                style: inputStyle(disabled),
-              })))
+            petKind === 'standalone'
+              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+                h(Row, { label: '独立桌宠端口', hint: '独立桌宠只监听 127.0.0.1；默认就是它自己的 17890，如果应用配置里改过 port，这里也改成同一个值。' },
+                  h('input', {
+                    type: 'number',
+                    min: 1024,
+                    max: 65535,
+                    step: 1,
+                    value: String(draft.values.standalonePort ?? 17890),
+                    disabled,
+                    onChange: (event) => update('standalonePort', Number(event.target.value)),
+                    style: inputStyle(disabled),
+                  })),
+                h(Row, { label: '配对令牌', hint: '独立桌宠的 48 位十六进制配对令牌。留空时自动读取 %LOCALAPPDATA%\\dsh-standalone-pet\\config.json 里的 token；应用用了别的 profile 或读取失败时在这里填写。' },
+                  h('input', {
+                    type: 'password',
+                    value: String(draft.values.standaloneToken || ''),
+                    placeholder: '留空自动读取应用配置',
+                    disabled,
+                    onChange: (event) => update('standaloneToken', event.target.value),
+                    style: inputStyle(disabled),
+                  })),
+                h(StandalonePanel, null))
+              : h(Row, { label: '后端地址', hint: '留空自动用本机 http://127.0.0.1:<当前端口>（dsh-pet 就挂在这里）；webhook 后端必须填。' },
+                h('input', {
+                  type: 'text',
+                  value: String(draft.values.petEndpoint || ''),
+                  placeholder: '留空自动；webhook 填例如 http://127.0.0.1:9000/say',
+                  disabled,
+                  onChange: (event) => update('petEndpoint', event.target.value),
+                  style: inputStyle(disabled),
+                })))
           : null,
 
         h(SectionMark, { title: '环境自检', hint: '盯屏开着时，逐段确认链路通不通' }),
@@ -2292,6 +2434,8 @@ window.__ModuleLoader__.load({
       if (next.wakePrompt === undefined) next.wakePrompt = ''
       if (next.petBackend === undefined) next.petBackend = 'off'
       if (next.petName === undefined) next.petName = 'main'
+      if (!Number.isFinite(next.standalonePort)) next.standalonePort = 17890
+      if (next.standaloneToken === undefined) next.standaloneToken = ''
       if (!Number.isFinite(next.petDurationMs)) next.petDurationMs = 8000
       if (!Number.isFinite(next.petMaxChars)) next.petMaxChars = 28
       if (next.petOnlyMarked === undefined) next.petOnlyMarked = true
@@ -2345,6 +2489,14 @@ window.__ModuleLoader__.load({
      */
     function sameField(key, left, right) {
       if (key === 'windowCaptureBackend') return (left === 'wgc') === (right === 'wgc')
+      // A legacy row never wrote the standalone fields; their defaults must not
+      // make the page look dirty or write them on an unrelated save.
+      if (key === 'standalonePort') {
+        const a = Number(left)
+        const b = Number(right)
+        return (Number.isFinite(a) ? a : 17890) === (Number.isFinite(b) ? b : 17890)
+      }
+      if (key === 'standaloneToken') return String(left ?? '').trim() === String(right ?? '').trim()
       return normalize(left) === normalize(right)
     }
 
@@ -2402,7 +2554,9 @@ window.__ModuleLoader__.load({
         if (key === 'wakePromptPreset') value = ['buddy', 'narrator', 'custom'].includes(value) ? value : 'buddy'
         if (key === 'useCustomWakePrompt') value = value === true
         if (key === 'wakePrompt') value = String(value ?? '').slice(0, 1200)
-        if (key === 'petBackend') value = ['dsh-pet', 'webhook'].includes(value) ? value : 'off'
+        if (key === 'petBackend') value = ['dsh-pet', 'webhook', 'standalone'].includes(value) ? value : 'off'
+        if (key === 'standalonePort') value = clamp(Number(value), 1024, 65535, 17890)
+        if (key === 'standaloneToken') value = String(value ?? '').trim().slice(0, 256)
         if (key === 'petName') value = String(value ?? '').trim() || 'main'
         if (key === 'petDurationMs') value = clamp(Number(value), 1000, 60000, 8000)
         if (key === 'petMaxChars') value = clamp(Number(value), 16, 28, 28)
