@@ -112,11 +112,13 @@ namespace DshPet
         public bool Visible = true;
         public bool ExcludeFromCapture = false;
         public int PetSize = 190;
+        /// <summary>Display size as a percentage of the base size (50-200).</summary>
+        public int PetScalePercent = 100;
         public string ImagePath = "";
         /// <summary>V4 art pack directory; empty keeps the built-in picture.</summary>
         public string PetPackPath = "";
         /// <summary>Persistent move mode: the pet is draggable until the tray turns it off.</summary>
-        public bool PetMoveMode = false;
+        public bool PetMoveMode = true;
         public int BubbleWidth = 320;
         public int SegmentChars = 36;
         public int DisplayBudgetChars = 120;
@@ -146,6 +148,7 @@ namespace DshPet
             c.Visible = Visible;
             c.ExcludeFromCapture = ExcludeFromCapture;
             c.PetSize = PetSize;
+            c.PetScalePercent = PetScalePercent;
             c.ImagePath = ImagePath;
         c.PetPackPath = PetPackPath;
             c.PetMoveMode = PetMoveMode;
@@ -238,6 +241,7 @@ namespace DshPet
             d["visible"] = Visible;
             d["excludeFromCapture"] = ExcludeFromCapture;
             d["petSize"] = PetSize;
+            d["petScalePercent"] = PetScalePercent;
             d["imagePath"] = ImagePath;
         d["petPackPath"] = PetPackPath;
             d["petMoveMode"] = PetMoveMode;
@@ -291,9 +295,10 @@ namespace DshPet
             c.Visible = Json.GetBool(d, "visible", true);
             c.ExcludeFromCapture = Json.GetBool(d, "excludeFromCapture", false);
             c.PetSize = Json.GetInt(d, "petSize", 190);
+            c.PetScalePercent = Json.GetInt(d, "petScalePercent", 100);
             c.ImagePath = Json.GetString(d, "imagePath", "");
         c.PetPackPath = Json.GetString(d, "petPackPath", "");
-            c.PetMoveMode = Json.GetBool(d, "petMoveMode", false);
+            c.PetMoveMode = Json.GetBool(d, "petMoveMode", true);
             c.BubbleWidth = Json.GetInt(d, "bubbleWidth", 320);
             c.SegmentChars = Json.GetInt(d, "segmentChars", 36);
             c.DisplayBudgetChars = Json.GetInt(d, "displayBudgetChars", 120);
@@ -332,6 +337,7 @@ namespace DshPet
         {
             Port = ClampInt(Port, 1024, 65535, 17890);
             PetSize = ClampInt(PetSize, 64, 512, 190);
+            PetScalePercent = ClampInt(PetScalePercent, 50, 200, 100);
         if (PetPackPath == null) PetPackPath = "";
         if (PetPackPath.Length > 400) PetPackPath = PetPackPath.Substring(0, 400);
             BubbleWidth = ClampInt(BubbleWidth, 180, 800, 320);
@@ -396,6 +402,7 @@ namespace DshPet
             Visible = other.Visible;
             ExcludeFromCapture = other.ExcludeFromCapture;
             PetSize = other.PetSize;
+            PetScalePercent = other.PetScalePercent;
             ImagePath = other.ImagePath;
         PetPackPath = other.PetPackPath;
             PetMoveMode = other.PetMoveMode;

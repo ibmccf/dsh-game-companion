@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
@@ -48,6 +48,7 @@ namespace DshPet
 
             _window = new PetWindow(_core, cfg);
             _window.PositionChanged += OnWindowPositionChanged;
+            _window.MenuProvider = delegate { return PetMenu.Create(_core.GetUiState(), OnTrayCommand); };
             _window.MoveModeFinished += OnMoveModeFinished;
 
             _tray = new TrayController();
@@ -368,6 +369,7 @@ namespace DshPet
             _core.NotifyConfigChanged();
             _window.SetImage(_cfg.ImagePath, _cfg.PetSize);
             _window.SetBubbleWidth(_cfg.BubbleWidth);
+            _window.SetSizePercent(_cfg.PetScalePercent);
             _window.SetClickThrough(_cfg.ClickThrough);
             _window.SetAlwaysOnTop(_cfg.AlwaysOnTop);
             _window.SetCaptureExclusion(_cfg.ExcludeFromCapture);

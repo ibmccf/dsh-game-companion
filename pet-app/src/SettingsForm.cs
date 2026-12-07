@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -32,6 +32,10 @@ namespace DshPet
         private TextBox _endpointBox;
         private TextBox _keyBox;
         private TextBox _regionBox;
+        private Label _localVoiceLabel, _rateLabel, _volumeLabel;
+        private Label _previewHintLabel, _previewLabel;
+        private Control _previewHintControl, _previewButton;
+        private Label _cloudModeLabel, _endpointLabel, _keyLabel, _regionLabel, _cloudVoiceLabel, _timeoutLabel, _stubLabel;
         private TextBox _cloudVoiceBox;
         private NumericUpDown _cloudTimeoutBox;
         private NumericUpDown _cloudStubBox;
@@ -168,8 +172,8 @@ namespace DshPet
         _packStatus.ForeColor = System.Drawing.Color.DimGray;
         AddRow(panel, "素材来源", _packStatus);
 
-            _petSizeBox = MakeNumeric(64, 512, 190);
-            AddRow(panel, "桌宠尺寸(px)", _petSizeBox);
+            _petSizeBox = MakeNumeric(50, 200, 100);
+            AddRow(panel, "大小比例(%)", _petSizeBox);
 
             _bubbleWidthBox = MakeNumeric(180, 800, 320);
             AddRow(panel, "气泡宽度(px)", _bubbleWidthBox);
@@ -223,55 +227,57 @@ namespace DshPet
             _voiceBox.DropDownStyle = ComboBoxStyle.DropDown;
             List<string> voices = SpeechCatalog.GetInstalledVoices();
             for (int i = 0; i < voices.Count; i++) _voiceBox.Items.Add(voices[i]);
-            AddRow(panel, "音色", _voiceBox);
+            _localVoiceLabel = AddRow(panel, "音色", _voiceBox);
 
             _rateBox = MakeNumeric(-10, 10, 0);
-            AddRow(panel, "语速(-10..10)", _rateBox);
+            _rateLabel = AddRow(panel, "语速(-10..10)", _rateBox);
 
             _volumeBox = MakeNumeric(0, 100, 90);
-            AddRow(panel, "音量(0..100)", _volumeBox);
+            _volumeLabel = AddRow(panel, "音量(0..100)", _volumeBox);
 
             Label previewHint = new Label();
             previewHint.AutoSize = true;
             previewHint.Text = "默认使用系统离线中文音色（如 Microsoft Huihui Desktop）。";
             previewHint.ForeColor = Color.FromArgb(110, 110, 118);
-            AddRow(panel, "提示", previewHint);
+            _previewHintControl = previewHint; _previewHintLabel = AddRow(panel, "提示", previewHint);
 
             Button preview = new Button();
             preview.Text = "试听当前音色";
             preview.Width = 120;
             preview.Click += OnPreview;
-            AddRow(panel, "试听", preview);
+            _previewButton = preview; _previewLabel = AddRow(panel, "试听", preview);
 
             _cloudModeBox = new ComboBox();
             _cloudModeBox.DropDownStyle = ComboBoxStyle.DropDownList;
             _cloudModeBox.Items.Add(new EngineItem("自测桩（不联网）", "stub"));
             _cloudModeBox.Items.Add(new EngineItem("HTTP 适配器", "http"));
             _cloudModeBox.Items.Add(new EngineItem("Azure（SSML）", "azure"));
-            AddRow(panel, "云模式", _cloudModeBox);
+            _cloudModeLabel = AddRow(panel, "云模式", _cloudModeBox);
 
             _endpointBox = new TextBox();
             _endpointBox.Width = 380;
-            AddRow(panel, "云 Endpoint", _endpointBox);
+            _endpointLabel = AddRow(panel, "云 Endpoint", _endpointBox);
 
             _keyBox = new TextBox();
             _keyBox.Width = 380;
             _keyBox.UseSystemPasswordChar = true;
-            AddRow(panel, "云 API Key", _keyBox);
+            _keyLabel = AddRow(panel, "云 API Key", _keyBox);
 
             _regionBox = new TextBox();
             _regionBox.Width = 220;
-            AddRow(panel, "Azure 区域", _regionBox);
+            _regionLabel = AddRow(panel, "Azure 区域", _regionBox);
 
             _cloudVoiceBox = new TextBox();
             _cloudVoiceBox.Width = 220;
-            AddRow(panel, "云音色", _cloudVoiceBox);
+            _cloudVoiceLabel = AddRow(panel, "云音色", _cloudVoiceBox);
 
             _cloudTimeoutBox = MakeNumeric(100, 15000, 1200);
-            AddRow(panel, "超时(ms)", _cloudTimeoutBox);
+            _timeoutLabel = AddRow(panel, "超时(ms)", _cloudTimeoutBox);
 
             _cloudStubBox = MakeNumeric(0, 30000, 2600);
-            AddRow(panel, "桩延迟(ms)", _cloudStubBox);
+            _stubLabel = AddRow(panel, "桩延迟(ms)", _cloudStubBox);
+            _engineBox.SelectedIndexChanged += delegate { UpdateSpeechVisibility(); };
+            _cloudModeBox.SelectedIndexChanged += delegate { UpdateSpeechVisibility(); };
 
             Label cloudHint = new Label();
             cloudHint.AutoSize = false;
@@ -349,7 +355,7 @@ namespace DshPet
             return panel;
         }
 
-        private static void AddRow(TableLayoutPanel panel, string label, Control control)
+        private static Label AddRow(TableLayoutPanel panel, string label, Control control)
         {
             int row = panel.RowCount;
             panel.RowCount = row + 1;
@@ -363,6 +369,7 @@ namespace DshPet
             control.Margin = new Padding(3, 5, 3, 5);
             control.Anchor = AnchorStyles.Left | AnchorStyles.Right;
             panel.Controls.Add(control, 1, row);
+            return text;
         }
 
         private static NumericUpDown MakeNumeric(int min, int max, int value)
@@ -382,7 +389,7 @@ namespace DshPet
             _imageBox.Text = _config.ImagePath == null ? "" : _config.ImagePath;
         _packBox.Text = _config.PetPackPath == null ? "" : _config.PetPackPath;
         UpdatePackStatus();
-            _petSizeBox.Value = Clamp(_config.PetSize, 64, 512);
+            _petSizeBox.Value = Clamp(_config.PetScalePercent, 50, 200);
             _bubbleWidthBox.Value = Clamp(_config.BubbleWidth, 180, 800);
             _segmentCharsBox.Value = Clamp(_config.SegmentChars, 8, 120);
             _budgetBox.Value = Clamp(_config.DisplayBudgetChars, 20, 2000);
@@ -396,6 +403,7 @@ namespace DshPet
             _rateBox.Value = Clamp(_config.Speech.Rate, -10, 10);
             _volumeBox.Value = Clamp(_config.Speech.Volume, 0, 100);
             SelectCloudMode(_config.Speech.CloudMode);
+            UpdateSpeechVisibility();
             _endpointBox.Text = _config.Speech.CloudEndpoint == null ? "" : _config.Speech.CloudEndpoint;
             _keyBox.Text = _config.Speech.CloudKey == null ? "" : _config.Speech.CloudKey;
             _regionBox.Text = _config.Speech.CloudRegion == null ? "" : _config.Speech.CloudRegion;
@@ -405,6 +413,41 @@ namespace DshPet
 
             _portBox.Value = Clamp(_config.Port, 1024, 65535);
             _tokenBox.Text = _config.Token;
+        }
+
+        /// <summary>
+        /// Show only the rows the chosen engine actually uses: the SAPI voice and
+        /// volume are meaningless in cloud mode, and the Azure key is noise in
+        /// local mode. Rows are hidden together with their labels so the page
+        /// collapses instead of leaving empty gaps.
+        /// </summary>
+        private void UpdateSpeechVisibility()
+        {
+            EngineItem engine = _engineBox.SelectedItem as EngineItem;
+            bool cloud = engine != null && engine.Value == "cloud";
+            EngineItem mode = _cloudModeBox.SelectedItem as EngineItem;
+            bool http = cloud && mode != null && mode.Value == "http";
+            bool stub = cloud && mode != null && mode.Value == "stub";
+
+            SetRowVisible(cloud, _cloudModeLabel, _cloudModeBox);
+            SetRowVisible(cloud, _cloudVoiceLabel, _cloudVoiceBox);
+            SetRowVisible(cloud, _regionLabel, _regionBox);
+            SetRowVisible(cloud, _keyLabel, _keyBox);
+            SetRowVisible(cloud, _timeoutLabel, _cloudTimeoutBox);
+            SetRowVisible(http, _endpointLabel, _endpointBox);
+            SetRowVisible(stub, _stubLabel, _cloudStubBox);
+
+            SetRowVisible(!cloud, _localVoiceLabel, _voiceBox);
+            SetRowVisible(!cloud, _rateLabel, _rateBox);
+            SetRowVisible(!cloud, _volumeLabel, _volumeBox);
+            SetRowVisible(!cloud, _previewHintLabel, _previewHintControl);
+            SetRowVisible(!cloud, _previewLabel, _previewButton);
+        }
+
+        private static void SetRowVisible(bool visible, Label label, Control control)
+        {
+            if (label != null) label.Visible = visible;
+            if (control != null) control.Visible = visible;
         }
 
         private void SelectEngine(string engine)
@@ -512,7 +555,7 @@ namespace DshPet
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            updated.PetSize = (int)_petSizeBox.Value;
+            updated.PetScalePercent = (int)_petSizeBox.Value;
             updated.BubbleWidth = (int)_bubbleWidthBox.Value;
             updated.SegmentChars = (int)_segmentCharsBox.Value;
             updated.DisplayBudgetChars = (int)_budgetBox.Value;

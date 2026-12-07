@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -218,8 +218,14 @@ namespace DshPet
         }
 
         /// <summary>Cursor position in screen pixels; false when the call failed.</summary>
-        [DllImport("user32.dll")]
+[DllImport("user32.dll")]
         public static extern bool GetCursorPos(out POINT point);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetCapture(IntPtr hwnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool ReleaseCapture();
 
         /** Global hotkeys: one temporary pass-through switch (Ctrl+Alt+P). */
         public const int WM_HOTKEY = 0x0312;

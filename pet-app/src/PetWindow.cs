@@ -15,6 +15,10 @@ namespace DshPet
     public sealed class PetWindow : Form
     {
         private const int WM_NCHITTEST = 0x0084;
+        private const int WM_MOUSEMOVE = 0x0200;
+        private const int WM_LBUTTONDOWN = 0x0201;
+        private const int WM_LBUTTONUP = 0x0202;
+        private const int WM_RBUTTONUP = 0x0205;
         private const int WM_ENTERSIZEMOVE = 0x0231;
         private const int WM_EXITSIZEMOVE = 0x0232;
         private const int WM_DPICHANGED = 0x02E0;
@@ -42,6 +46,15 @@ namespace DshPet
         private int _anchorY;
         private bool _clickThroughWanted = true;
         private bool _moveMode;
+        /** Display size as a percentage of the base size. */
+        private int _sizePercent = 100;
+        private bool _pressing;
+        private Point _pressScreen;
+        private Rectangle _pressBounds;
+        private bool _draggingManual;
+        private long _bounceStartMs;
+        /** Built by the host so a right-click shows the same menu as the tray. */
+        public Func<ContextMenuStrip> MenuProvider;
         /** True between WM_ENTERSIZEMOVE and WM_EXITSIZEMOVE. */
         private bool _dragging;
         /** Ctrl+Alt+P made the whole window a picture (no drag, no clicks). */
@@ -77,6 +90,7 @@ namespace DshPet
             _core = core;
             _imagePath = cfg.ImagePath == null ? "" : cfg.ImagePath;
             _petSize = cfg.PetSize;
+            _sizePercent = cfg.PetScalePercent;
             _bubbleWidth = cfg.BubbleWidth;
             _positionX = cfg.PositionX;
             _positionY = cfg.PositionY;
@@ -111,7 +125,7 @@ namespace DshPet
             _animTimer.Interval = 33;
             _animTimer.Tick += delegate
             {
-                if (_pack != null && Visible && _initialized) RenderNow(Clock.UtcMs());
+                if (Visible && _initialized && (_pack != null || _bounceStartMs > 0)) RenderNow(Clock.UtcMs());
                 UpdateCursorInteraction();
                 ReportAnimRate();
             };
@@ -199,6 +213,41 @@ namespace DshPet
             if (_initialized) ApplyClickThroughInternal();
         }
 
+        /// <summary>50-200 % of the base size; 100 keeps the classic footprint.</summary>
+        public void SetSizePercent(int percent)
+        {
+            int value = Math.Max(50, Math.Min(200, percent));
+            if (value == _sizePercent) return;
+            _sizePercent = value;
+            RebuildScaledPet();
+            ClampAnchorToScreen();
+            RenderNow(Clock.UtcMs());
+        }
+
+        /// <summary>Squash once and play the click sound.</summary>
+        private void TriggerBounce()
+        {
+            _bounceStartMs = Clock.UtcMs();
+            ClickSound.Play();
+            RenderNow(Clock.UtcMs());
+        }
+
+        private void ShowPetMenu()
+        {
+            Func<ContextMenuStrip> provider = MenuProvider;
+            if (provider == null) return;
+            try
+            {
+                ContextMenuStrip menu = provider();
+                if (menu == null) return;
+                menu.Show(Cursor.Position);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("window", "context menu failed: " + ex.GetType().Name);
+            }
+        }
+
         public void SetMoveMode(bool on)
         {
             if (_moveMode == on) return;
@@ -283,22 +332,60 @@ namespace DshPet
         {
             if (m.Msg == WM_NCHITTEST)
             {
-                // Only the pet's own opaque pixels are draggable. The bubble and
-                // the empty margins keep passing clicks through to whatever is
-                // underneath, which is why the window stays transparent there
-                // (see UpdateCursorInteraction).
-                if (_moveMode && !_forcePassThrough && !_dragging)
+                // Every interactive pixel is a client area: a mouse-down starts a
+                // manual drag or a squash, and the right button opens the menu.
+                m.Result = new IntPtr(HTCLIENT);
+                return;
+            }
+            if (m.Msg == WM_LBUTTONDOWN && _moveMode && !_forcePassThrough && !_dragging)
+            {
+                Point screen = Cursor.Position;
+                if (IsPetPixelAt(screen))
                 {
-                    int sx = unchecked((short)((long)m.LParam & 0xFFFF));
-                    int sy = unchecked((short)(((long)m.LParam >> 16) & 0xFFFF));
-                    m.Result = new IntPtr(IsPetPixelAt(new Point(sx, sy)) ? HTCAPTION : HTCLIENT);
+                    _pressing = true;
+                    _draggingManual = false;
+                    _pressScreen = screen;
+                    _pressBounds = Bounds;
+                    try { Native.SetCapture(Handle); } catch { }
                     return;
                 }
-                if (_forcePassThrough)
+            }
+            if (m.Msg == WM_MOUSEMOVE && _pressing)
+            {
+                Point screen = Cursor.Position;
+                int dx = screen.X - _pressScreen.X;
+                int dy = screen.Y - _pressScreen.Y;
+                if (!_draggingManual && (Math.Abs(dx) > 4 || Math.Abs(dy) > 4))
                 {
-                    m.Result = new IntPtr(HTCLIENT);
-                    return;
+                    _draggingManual = true;
+                    _dragging = true;
                 }
+                if (_draggingManual)
+                {
+                    Bounds = new Rectangle(_pressBounds.X + dx, _pressBounds.Y + dy, _pressBounds.Width, _pressBounds.Height);
+                }
+                return;
+            }
+            if (m.Msg == WM_LBUTTONUP && _pressing)
+            {
+                _pressing = false;
+                try { Native.ReleaseCapture(); } catch { }
+                if (_draggingManual)
+                {
+                    _draggingManual = false;
+                    _dragging = false;
+                    OnDragFinished();
+                }
+                else
+                {
+                    TriggerBounce();
+                }
+                return;
+            }
+            if (m.Msg == WM_RBUTTONUP && _moveMode && !_forcePassThrough)
+            {
+                if (IsPetPixelAt(Cursor.Position)) ShowPetMenu();
+                return;
             }
             if (m.Msg == Native.WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_PASS_THROUGH)
             {
@@ -462,7 +549,7 @@ namespace DshPet
 
         private void RebuildScaledPet()
         {
-            int packWidth = Math.Max(24, (int)Math.Round(_petSize * _scale));
+            int packWidth = Math.Max(24, (int)Math.Round(_petSize * _scale * _sizePercent / 100.0));
             if (_pack != null)
             {
                 // The pack draws per layer at the display size; there is no
@@ -473,8 +560,8 @@ namespace DshPet
                 return;
             }
             if (_sprite == null || _sprite.Original == null) return;
-            int width = Math.Max(24, (int)Math.Round(_petSize * _scale));
-            int height = Math.Max(24, (int)Math.Round(width * (double)_sprite.OriginalHeight / _sprite.OriginalWidth));
+            int height = Math.Max(24, (int)Math.Round(_petSize * _scale * _sizePercent / 100.0));
+            int width = Math.Max(24, (int)Math.Round(height * (double)_sprite.OriginalWidth / _sprite.OriginalHeight));
             if (_scaledPet != null)
             {
                 _scaledPet.Dispose();
@@ -766,13 +853,34 @@ namespace DshPet
                 g.FillEllipse(shadow, petX + (_scaledWidth - shadowW) / 2,
                     petY + _scaledHeight - shadowH / 2, shadowW, shadowH);
             }
+            double squashX = 1.0, squashY = 1.0;
+            if (_bounceStartMs > 0)
+            {
+                double progress = (now - _bounceStartMs) / 260.0;
+                if (progress >= 1.0)
+                {
+                    _bounceStartMs = 0;
+                }
+                else
+                {
+                    // A quick squash then a slightly damped spring back.
+                    double k = Math.Sin(Math.PI * progress) * Math.Exp(-2.2 * progress);
+                    squashX = 1.0 + 0.16 * k;
+                    squashY = 1.0 - 0.12 * k;
+                }
+            }
+            int drawW = Math.Max(8, (int)Math.Round(_scaledWidth * squashX));
+            int drawH = Math.Max(8, (int)Math.Round(_scaledHeight * squashY));
+            int drawX = petX + (_scaledWidth - drawW) / 2;
+            int drawBottom = drawY + _scaledHeight;
+            int drawTop = drawBottom - drawH;
             if (_pack != null)
             {
-                _pack.Compose(g, new Rectangle(petX, drawY, _scaledWidth, _scaledHeight), visual.Expression, visual.Speaking, now);
+                _pack.Compose(g, new Rectangle(drawX, drawTop, drawW, drawH), visual.Expression, visual.Speaking, now);
             }
             else
             {
-                g.DrawImage(_scaledPet, new Rectangle(petX, drawY, _scaledWidth, _scaledHeight));
+                g.DrawImage(_scaledPet, new Rectangle(drawX, drawTop, drawW, drawH));
             }
             if (visual.Speaking)
             {
