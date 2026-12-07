@@ -92,7 +92,7 @@ import {
   textWakeDedupeKey,
 } from './lib/text-wake.js'
 import { classifyScene, isCreditsText, isMenuText } from './lib/scene-style.js'
-import { channelStartPayload, normalizeChannels, dedupeChannels, summarizeChannels } from './lib/audio-channels.js'
+import { channelStartPayload, describeRouting, normalizeChannels, dedupeChannels, resolveRouting, summarizeChannels } from './lib/audio-channels.js'
 import { tagToEmotion } from './lib/pet-emotion.js'
 import { farewellMarkerOf } from './lib/farewell.js'
 import { createEmbedClient } from './lib/embed-client.js'
@@ -289,6 +289,12 @@ export const Config = z === undefined
     asrPrerollMs: z.number().default(0).volatile(),
     /** Cancel the pet generation when the player asks (A3); false restores the old "let it finish" behaviour. */
     petInterruptOnAsk: z.boolean().default(true).volatile(),
+    /**
+     * B path of A3: a line from the player's own microphone also cancels the
+     * pet. Off by default because the microphone channel is off by default and
+     * a false positive would cut a line the player wanted to hear.
+     */
+    petInterruptOnVoice: z.boolean().default(false).volatile(),
     /** Drop transcripts the model invented out of music or noise. */
     asrArtifactFilter: z.boolean().default(true).volatile(),
     /** Speech gate: auto (Silero when installed) | silero | energy. */
@@ -681,6 +687,8 @@ const AUDIO_OUTPUT = {
     source: { type: 'string' },
     device: { type: 'string' },
     sound: { type: 'object', additionalProperties: true },
+    /** Per-channel routing (A2): which source each channel actually got. */
+    routing: { type: 'object', additionalProperties: true },
     events: { type: 'array', items: { type: 'object', additionalProperties: true } },
     error: { type: 'string' },
   },
@@ -1062,6 +1070,8 @@ const watcher = {  running: false,
   ocrError: '',
   audioRunning: false,
   audioDevice: '',
+  /** Resolved per-channel routing (A2), or null when it was never probed. */
+  audioRouting: null,
   audioEvents: [],
   audioNextId: 0,
   asrNextId: 0,
@@ -2507,6 +2517,9 @@ export function apply(ctx, rawConfig) {
         clock: clock(event),
         at: Number(event.at) || 0,
         text: event.text,
+        // The same label the sidecar attached; without it every line reaching
+        // the wake looked like game audio and the channel de-dupe was a no-op.
+        ...(event.channel ? { channel: event.channel } : {}),
         ...(event.emotion ? { emotion: event.emotion } : {}),
         ...(event.style ? { style: event.style } : {}),
         ...(Number.isFinite(Number(event.durSec)) ? { durSec: Number(event.durSec) } : {}),
@@ -6636,8 +6649,9 @@ export function apply(ctx, rawConfig) {
     dropPendingAutoWork('player-message')
     companionTurnToken = null
     activeDelivery = null
-    watcher.puzzle.lastPlayerAskAt = Date.now()
-    if (!puzzleMode()) return
+    // A player who asks owns the moment in both modes (A3): the pet must not
+    // finish a stale line over the question. The puzzle overlay adds its own
+    // bookkeeping on top; the playback interrupt is useful without it too.
     notePlayerAsk(normalized.text.slice(0, 200), Date.now(), normalized.id)
   })
 
@@ -6700,6 +6714,8 @@ export function apply(ctx, rawConfig) {
   // Loopback and microphone input are not bound to a window; show them in
   // diagnostics/timeline but do not treat them as facts without explicit opt-in.
   function observedAudioTrusted() { return readOption(config, 'trustAudioSource', false) === true }
+  /** Debounce for the microphone-driven interrupt (A3, B path). */
+  let lastVoiceInterruptAt = 0
   function handleSpeechEvent(event) {
     const text = String((event && event.text) || '').trim()
     if (text === '' || watcher.queue === null || !captureValid()) return
@@ -6714,6 +6730,18 @@ export function apply(ctx, rawConfig) {
     if (typeof event.emotion === 'string' && event.emotion !== '' && event.emotion !== 'unknown') heard.emotion = event.emotion
     if (typeof event.style === 'string' && event.style !== '' && event.style !== 'unknown') heard.style = event.style
     if (typeof event.emotionEvent === 'string' && event.emotionEvent !== '' && event.emotionEvent !== 'unknown') heard.voiceEvent = event.emotionEvent
+    // The sidecar labels every line with its stream (A1). Not copying the label
+    // here is why cross-channel de-duplication never saw a channel at all and
+    // every line looked like game dialogue.
+    if (event.channel === 'game' || event.channel === 'desktop' || event.channel === 'player') heard.channel = event.channel
+    // A3 (B path): the player's own microphone is the truest "stop talking"
+    // signal. Debounced, because one sentence arrives as several segments.
+    if (heard.channel === 'player' && readOption(config, 'petInterruptOnVoice', false) === true
+      && Date.now() - lastVoiceInterruptAt > 2500) {
+      lastVoiceInterruptAt = Date.now()
+      watcher.segmentSeq += 1
+      void interruptPetPlayback('player-voice')
+    }
     if (watcher.lastAudioTag !== '') heard.soundTags = watcher.lastAudioTag
     const hasConfidence = Object.prototype.hasOwnProperty.call(event, 'confidence') && Number.isFinite(Number(event.confidence))
     if (hasConfidence) heard.confidence = Math.max(0, Math.min(1, Number(event.confidence)))
@@ -6918,6 +6946,30 @@ export function apply(ctx, rawConfig) {
     return Number.isFinite(numeric) ? numeric : ''
   }
 
+  /**
+   * Ask the sidecar which devices exist and plan the per-channel routing (A2).
+   *
+   * Returns null when the device list cannot be read: reporting "no virtual
+   * cable" without evidence would be a lie, and the configured sources are
+   * still usable as they are.
+   *
+   * @param {{channels: object[]}} plan output of `audioChannels()`
+   */
+  async function probeAudioRouting(plan) {
+    let devices
+    try {
+      const payload = await fetch(`${audioUrl()}/devices`, { signal: AbortSignal.timeout(4000) }).then((r) => r.json())
+      const loopback = Array.isArray(payload.loopback) ? payload.loopback : []
+      devices = loopback
+        .filter((device) => device !== null && typeof device === 'object' && String(device.name || '').trim() !== '')
+        .map((device) => ({ index: Number(device.index), name: String(device.name) }))
+    } catch {
+      return null
+    }
+    const routing = resolveRouting({ channels: plan.channels, deviceNames: devices })
+    return { ...routing, line: describeRouting(routing) }
+  }
+
   /** Start capturing with the configured source and poll events into the watcher. */
   async function startAudioCapture(override) {
     const selector = audioSelector(override)
@@ -6929,10 +6981,22 @@ export function apply(ctx, rawConfig) {
     const audioPlan = audioChannels()
     const audioActive = audioPlan.channels.filter((entry) => entry.enabled !== false)
     if (audioSource() === '' && audioActive.length > 1) {
+      // The game channel can only be separated from the desktop when a virtual
+      // cable exists; without one the plan says so instead of pretending.
+      const routing = await probeAudioRouting(audioPlan)
+      const routedPlan = routing === null ? audioPlan : { ...audioPlan, channels: routing.channels }
+      watcher.audioRouting = routing === null
+        ? null
+        : {
+          line: routing.line,
+          warnings: routing.warnings,
+          virtualDevices: routing.virtualDevices,
+          channels: summarizeChannels(routing.channels),
+        }
       const startResponse = await fetch(`${audioUrl()}/channels/start`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(channelStartPayload(audioPlan)),
+        body: JSON.stringify(channelStartPayload(routedPlan)),
         signal: AbortSignal.timeout(30000),
       })
       const started = await startResponse.json()
@@ -6943,6 +7007,11 @@ export function apply(ctx, rawConfig) {
       watcher.audioRunning = true
       watcher.audioDevice = first && first.source ? String(first.source) : ''
       watcher.soundReady = false
+      if (routing !== null && routing.warnings.includes('game-alias-desktop')) {
+        // One line the player can act on: install a virtual cable (or accept
+        // that game and desktop are the same source).
+        void appendDecision({ t: Date.now(), kind: 'audio-channels', mode: 'degraded', warnings: routing.warnings, line: routing.line })
+      }
       void appendDecision({ t: Date.now(), kind: 'audio-channels', mode: 'multi', channels: summarizeChannels(audioActive) })
     } else {
       const response = await fetch(`${audioUrl()}/start`, {
@@ -7962,6 +8031,9 @@ export function apply(ctx, rawConfig) {
       lastKind: watcher.lastKind,
       engine: watcher.engine,
       audioRunning: watcher.audioRunning,
+      // The routing line says which source each channel actually got, including
+      // the `alias(desktop)` fallback when no virtual cable exists (A2).
+      ...(watcher.audioRouting === null ? {} : { audioRouting: watcher.audioRouting }),
       notifies: watcher.notifyCount,
       inbound: inboxDepth(),
       pet: {
@@ -8980,6 +9052,10 @@ export function apply(ctx, rawConfig) {
         const lines = [
           `音频：${value.running ? '采集中' : '未采集'}（来源：${value.source || '未配置'}${value.device ? '，设备：' + value.device : ''}）`,
         ]
+        if (value.routing && typeof value.routing.line === 'string' && value.routing.line !== '') {
+          lines.push('通道路由：' + value.routing.line
+            + (Array.isArray(value.routing.warnings) && value.routing.warnings.includes('game-alias-desktop') ? '（未找到虚拟声卡，game 与 desktop 同源）' : ''))
+        }
         if (value.sound) {
           lines.push('声音事件：' + (value.sound.ready ? '就绪' : '不可用')
             + (Array.isArray(value.sound.labels) && value.sound.labels.length ? ' · 最近听到 ' + value.sound.labels.join('/') : '')
@@ -9041,6 +9117,7 @@ export function apply(ctx, rawConfig) {
         running: watcher.audioRunning,
         source: audioSource() || '',
         ...(watcher.audioDevice ? { device: watcher.audioDevice } : {}),
+        ...(watcher.audioRouting === null ? {} : { routing: watcher.audioRouting }),
         ...(watcher.soundReady || watcher.soundError
           ? { sound: { engine: 'ced', ready: watcher.soundReady, ...(watcher.soundError ? { error: watcher.soundError } : {}) } }
           : {}),
@@ -10727,7 +10804,17 @@ export function apply(ctx, rawConfig) {
             await ensureAudioService()
             const response2 = await fetch(`${audioUrl()}/devices`, { signal: AbortSignal.timeout(10000) })
             if (!response2.ok) throw new Error(`audio sidecar answered HTTP ${response2.status}`)
-            sendJson(200, await response2.json())
+            const payload = await response2.json()
+            // The configuration page shows which source each channel would get,
+            // including the alias(desktop) fallback, before the player starts.
+            const plan = audioChannels()
+            const routing = resolveRouting({
+              channels: plan.channels,
+              deviceNames: (Array.isArray(payload.loopback) ? payload.loopback : [])
+                .filter((device) => device !== null && typeof device === 'object')
+                .map((device) => ({ index: Number(device.index), name: String(device.name || '') })),
+            })
+            sendJson(200, { ...payload, routing: { ...routing, line: describeRouting(routing) } })
           } catch (error) {
             sendJson(500, {
               loopback: [],

@@ -7,10 +7,10 @@
 | 批次 | 做了什么 | 落点 |
 |---|---|---|
 | A0 | 侧车从单 `STATE` 改为通道注册表：每通道独立 stream / segmenter / 事件队列 / 锁；新增 `/channels`、`/channels/start`、`/channels/stop`；事件 id 全局单调，`/events` 合并后按 id 排序 | `audio/service.py` |
-| A1 | ASR 结果带 `channel`；单 worker 改为通道优先队列（game > player > desktop，同级 FIFO）；**每通道独立分段器**（首次使用时创建，未启用不耗资源）；game 与 player 进 ASR，desktop 只出电平/标签（省 CPU） | `audio/asr_runtime.py`、`audio/service.py` |
-| A2 | 路由探测：认出 `CABLE / VoiceMeeter / Virtual` 设备就把 game 指过去；没有虚拟声卡时 game 降级为与 desktop 同源，状态写 `alias(desktop)`，不报错；**Host 侧**在 `audioSource` 为空且启用 ≥2 通道时改用 `/channels/start`，单路仍走旧 `/start` | `lib/audio-channels.js`、`index.js` |
+| A1 | ASR 结果带 `channel`；单 worker 改为通道优先队列（game > player > desktop，同级 FIFO）；**每通道独立分段器**（首次使用时创建，未启用不耗资源）；game 与 player 进 ASR，desktop 只出电平/标签（省 CPU）。**2026-12-08 补**：标签原先在 `handleSpeechEvent` 与 `recentSummary` 两处被丢掉，跨通道去重因此从未生效；现在两跳都保留 |
+| A2 | 路由探测：认出 `CABLE / VoiceMeeter / Virtual` 设备就把 game 指过去；没有虚拟声卡时 game 降级为与 desktop 同源，状态写 `alias(desktop)`，不报错；**Host 侧**在 `audioSource` 为空且启用 ≥2 通道时改用 `/channels/start`，单路仍走旧 `/start`。**2026-12-08 补**：启动前先 `GET /devices` 解析路由，虚拟设备按**索引**启动（侧车只认索引），降级写 `kind:'audio-channels', mode:'degraded'`，状态行与配置页都显示当前路由 |
 | A4 | 跨通道去重加时钟偏差容忍（默认 0，调用方传 150ms；显式窗口不被暗中加宽） | `lib/audio-channels.js`、`index.js` |
-| A3（部分） | 玩家提问即作废队列（`segmentSeq` 自增）并**取消独立桌宠的当前世代**（`updateStream({cancelled:true})`，generation/seq 前移），记 `playback-interrupt`；**pre-roll** 按 `asrPrerollMs`（默认 0＝关）在每段语音前补 ≤200ms 音频 | `index.js` `notePlayerAsk`/`interruptPetPlayback`、`audio/asr_runtime.py` `_take_preroll` |
+| A3（部分） | 玩家提问即作废队列（`segmentSeq` 自增）并**取消独立桌宠的当前世代**（`updateStream({cancelled:true})`，generation/seq 前移），记 `playback-interrupt`；**pre-roll** 按 `asrPrerollMs`（默认 0＝关）在每段语音前补 ≤200ms 音频。**2026-12-08 补**：watch 模式同样生效（原先把调用挡在 `if (!puzzleMode()) return` 之后）；新增 `petInterruptOnVoice`（默认关）让麦克风出声也能打断 | `index.js` `notePlayerAsk`/`interruptPetPlayback`、`audio/asr_runtime.py` `_take_preroll` |
 
 ## 2. 接口
 
@@ -54,8 +54,18 @@ GET  /health                   -> 旧字段 + "channels"
 
 ## 4. 未验证 / 已知边界
 
-1. **没有真实声卡联调**：本机没有虚拟声卡，`game` 通道目前只能走 loopback；A2 的「探测到 CABLE 就指过去」只有纯函数测试。
+1. **没有真实声卡联调**：本机没有虚拟声卡，`game` 通道目前只能走 loopback；A2 的「探测到 CABLE 就指过去」有单测与启动期真实探测，但没有一台装着虚拟声卡的机器验证过采集本身。
 2. **desktop 不喂 ASR，player 按需**：每通道已有独立分段器，`game` 与 `player` 进转写队列；`desktop` 只出电平与标签，因为系统通知/音乐每多一条就要多跑一次 CPU 转写。麦克风默认关，打开才产生这份开销。
 3. **打断只作废队列并取消世代，不保证喇叭立刻静音**：独立桌宠收到 `cancelled` 后会丢弃未播消息，但正在合成的 SAPI 语音是否立即停止，取决于应用侧实现，本机未实测。
 4. **多路只改启动方式**：`audioSource` 为空且启用 ≥2 通道时 Host 走 `/channels/start`；声卡与三路真实采集仍无设备可验，且该模式下 sidecar 的 sound tagger 不随通道启动（记录为未实测）。
-5. **没有 AEC**：麦克风外放仍会收进游戏与 TTS，默认关。
+5. **没有 AEC**：麦克风外放仍会收进游戏与 TTS，默认关；所以 `petInterruptOnVoice` 默认也关——没有回声消除时，自己的 TTS 会把麦克风喂回来，一开就自打断。
+
+## 5. 2026-12-08 补完的三处
+
+| 问题 | 表现 | 修法 |
+|---|---|---|
+| 通道标签丢在两跳 | `handleSpeechEvent` 只把文本/情绪写进队列，`recentSummary` 也不转发 `channel`，于是每一行都像 `game`，`dedupeSpeechByChannel` 永远只看到一种来源 | 两处都保留标签；`tests/audio-wiring.test.mjs` 两句断言守着 |
+| 路由只活在单测里 | `resolveRouting` / `describeRouting` 从未被 `index.js`、`client.js` 调用，配置三路时不会探测，也不会显示降级 | 启动前探测 `/devices`，按索引启动虚拟设备，降级写决策日志并在 `game_audio status` 和配置页显示 |
+| 打断只在解谜模式 | 调用被 `if (!puzzleMode()) return` 挡住，默认配置下提问不打断 | 提前到模式判断之前；另加 `petInterruptOnVoice`（默认关）接麦克风出声，2.5 秒去抖 |
+
+**新增单测**：`tests/audio-routing.test.mjs`（4 例：虚拟设备带索引、无设备降级、纯名称兼容、禁用通道不启动）。

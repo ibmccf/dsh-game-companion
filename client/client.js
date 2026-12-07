@@ -894,7 +894,7 @@ window.__ModuleLoader__.load({
       // two working options and shows the probe's reason.
       const [targets, setTargets] = React.useState({ status: 'loading', windows: [], error: '', wgc: null })
       const [refreshTick, setRefreshTick] = React.useState(0)
-      const [audioDevices, setAudioDevices] = React.useState({ status: 'loading', loopback: [], input: [], error: '' })
+      const [audioDevices, setAudioDevices] = React.useState({ status: 'loading', loopback: [], input: [], error: '', routing: null })
       const [audioTick, setAudioTick] = React.useState(0)
       const [memoryOpen, setMemoryOpen] = React.useState({ status: 'idle', path: '', error: '' })
       const [retention, setRetention] = React.useState({ status: 'loading', data: null, error: '' })
@@ -917,6 +917,9 @@ window.__ModuleLoader__.load({
               loopback: Array.isArray(data.loopback) ? data.loopback : [],
               input: Array.isArray(data.input) ? data.input : [],
               error: typeof data.error === 'string' ? data.error : '',
+              // Which source each channel would actually get, including the
+              // alias(desktop) fallback when no virtual cable is installed (A2).
+              routing: data && data.routing ? data.routing : null,
             })
           })
           .catch((error) => {
@@ -1851,14 +1854,28 @@ window.__ModuleLoader__.load({
           )),
 
         h(Row, { label: '多通道（实验）', hint: 'JSON 数组，例如 [{"channel":"game","source":"loopback","weight":1},{"channel":"desktop","source":"loopback","weight":0.4}]；channel 取 game/desktop/player。留空 = 用上面的单路设置。player（麦克风）默认关闭，需要显式写 enabled:true。' },
-          h('input', {
-            type: 'text',
-            placeholder: '[{"channel":"game","source":"loopback","weight":1}]',
-            value: String(draft.values.audioChannels || ''),
-            disabled,
-            onChange: (event) => update('audioChannels', event.target.value),
-            style: inputStyle(disabled),
-          })),
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+            h('input', {
+              type: 'text',
+              placeholder: '[{"channel":"game","source":"loopback","weight":1}]',
+              value: String(draft.values.audioChannels || ''),
+              disabled,
+              onChange: (event) => update('audioChannels', event.target.value),
+              style: inputStyle(disabled),
+            }),
+            audioDevices.routing && audioDevices.routing.line
+              ? h('span', {
+                style: {
+                  fontSize: '12px',
+                  color: Array.isArray(audioDevices.routing.warnings) && audioDevices.routing.warnings.includes('game-alias-desktop')
+                    ? text.danger
+                    : text.secondary,
+                },
+              }, '当前路由：' + audioDevices.routing.line
+                + (Array.isArray(audioDevices.routing.warnings) && audioDevices.routing.warnings.includes('game-alias-desktop')
+                  ? '（未找到虚拟声卡，game 与 desktop 同源）'
+                  : ''))
+              : null)),
 
         h(Row, { label: '使用此音源作为素材', hint: '窗口采集不会自动隔离声音；仅在确认音源属于目标时开启。关闭仍可看转写诊断。' },
           h(Toggle, { label: '信任当前音源', checked: draft.values.trustAudioSource === true, disabled, onChange: (on) => update('trustAudioSource', on) })),

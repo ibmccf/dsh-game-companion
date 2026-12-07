@@ -13,7 +13,11 @@ test('player asks accept flat envelopes and ignore snapshots', () => {
   assert.match(source, /const normalized = userMessageOf\(event\)/)
   assert.match(source, /const sourceKind = messageSourceKind\(normalized\)/)
   assert.match(source, /if \(sourceKind === 'game-companion'\)/)
-  assert.match(source, /if \(sourceKind !== 'user'\) return[\s\S]*watcher\.puzzle\.lastPlayerAskAt = Date\.now\(\)/)
+  // A3: the ask is recorded in both modes now, so the old "only inside the
+  // puzzle overlay" ordering is gone; what matters is that it happens after the
+  // source filter and before the puzzle gate could drop it.
+  assert.match(source, /if \(sourceKind !== 'user'\) return[\s\S]*notePlayerAsk\(normalized\.text\.slice\(0, 200\), Date\.now\(\), normalized\.id\)/)
+  assert.doesNotMatch(source, /watcher\.puzzle\.lastPlayerAskAt = Date\.now\(\)\s*\n\s*if \(!puzzleMode\(\)\) return/)
   assert.match(source, /notePlayerAsk\(normalized\.text\.slice\(0, 200\), Date\.now\(\), normalized\.id\)/)
 })
 
