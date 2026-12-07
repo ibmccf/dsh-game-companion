@@ -94,6 +94,13 @@ powershell -ExecutionPolicy Bypass -File tools/get-embed-model.ps1
 
 最高的一对只有 **0.767**（「晚樱的脸一下沉了…」×「晚樱笑着说出这句好话…」），其次是 0.735、0.734。
 
+**可复用工具**：`tools/semantic-calibrate.mjs` 读归档 CSV 或纯文本，批量嵌入后打印分段直方图、各阈值命中数与最接近的几对，便于换素材重跑：
+
+```powershell
+python embed/service.py --port 8769
+node tools/semantic-calibrate.mjs --csv <dialogue.csv> --column text
+```
+
 **结论（推断，需影子日志确认）**：
 
 1. 默认 `semanticDedupThreshold=0.92` 在这个模型 + 中文短句上是**永不触发**的「安全档」，不会误杀，也基本拦不到换词重复。
