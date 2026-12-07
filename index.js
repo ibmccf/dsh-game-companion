@@ -96,7 +96,7 @@ import { channelStartPayload, normalizeChannels, dedupeChannels, summarizeChanne
 import { tagToEmotion } from './lib/pet-emotion.js'
 import { farewellMarkerOf } from './lib/farewell.js'
 import { createEmbedClient } from './lib/embed-client.js'
-import { cosineUnit, planDedup, selectRecall } from './lib/semantic.js'
+import { collectRecallCorpus, cosineUnit, planDedup, selectRecall } from './lib/semantic.js'
 import { PROACTIVE_HOLD_MS, holdsProactiveTurn } from './lib/proactive-hold.js'
 import { buildFacts, describeFacts, normalizeRegions } from './lib/scene-parse.js'
 import { buildCaptionRequest, parseCaptionResponse, shouldCaption, normalizeVisionConfig } from './lib/vision-client.js'
@@ -2993,23 +2993,15 @@ export function apply(ctx, rawConfig) {
     const query = [String(screenText || ''), (speechLines || []).slice(-1).join(' ')].filter((part) => part !== '').join(' ').trim()
     if (query === '') return ''
     const now = Date.now()
-    const corpus = []
-    for (const line of watcher.recentScreenLines.slice(-24)) {
-      const text = String(line.text || '').trim()
-      if (text !== '') corpus.push({ text, at: Number(line.at) || 0, kind: 'subtitle' })
-    }
-    for (const line of watcher.recentBanter.slice(-8)) {
-      const text = String(line || '').trim()
-      if (text !== '') corpus.push({ text, at: 0, kind: 'self' })
-    }
-    const unique = []
-    const seen = new Set()
-    for (const entry of corpus) {
-      const key = entry.text.toLowerCase()
-      if (seen.has(key)) continue
-      seen.add(key)
-      unique.push(entry)
-    }
+    // Memory digest lines ride along: the plan's recall source is memory + clues
+    // + recent subtitles, and without the memory half "记住前文" cannot work.
+    const digest = await memoryDigest()
+    const memoryLines = digest === '' ? [] : digest.split('\n')
+    const unique = collectRecallCorpus({
+      screenLines: watcher.recentScreenLines,
+      selfLines: watcher.recentBanter,
+      memoryLines,
+    })
     if (unique.length === 0) return ''
     const embedded = await client.embed([query, ...unique.map((entry) => entry.text)])
     if (embedded === null) return ''

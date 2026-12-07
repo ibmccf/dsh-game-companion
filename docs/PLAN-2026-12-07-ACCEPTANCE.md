@@ -9,7 +9,7 @@
 | embed 侧车 | `embed/service.py`（8769，`/health /info /embed`，无模型返回 `model:null`） | `embed/test_service.py` 4/4 PASS；提交 `8b2424b` |
 | semantic 纯函数 | `lib/semantic.js`（归一化/余弦/索引/去重/召回，2000×512 ≈1.9ms） | `tests/semantic.test.mjs` 24 例 |
 | 影子去重 | `index.js` 回复路径闸门，默认 `semanticShadow=true` 只写 `kind:'semantic'` 日志 | `tests/semantic-wiring.test.mjs` |
-| 召回注入 | 唤醒前置 `（记忆回响：…）`，预算/条数/90 秒排除 | 同上 |
+| 召回注入 | 唤醒前置 `（记忆回响：…）`，预算/条数/90 秒排除；语料含记忆摘要 | 同上 + `collectRecallCorpus` 3 例 |
 | 阈值报告 | `tools/semantic-threshold-report.mjs`（分位数 + 各阈值命中/近失） | 脚本 + `docs/SEMANTIC.md` |
 
 ## A · 音频

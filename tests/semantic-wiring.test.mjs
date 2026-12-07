@@ -46,3 +46,9 @@ test('the settings page saves every semantic field and clamps the numbers', () =
   assert.match(page, /if \(!Number\.isFinite\(next\.semanticServicePort\)\) next\.semanticServicePort = 8769/)
   assert.match(page, /语义记忆（实验）/)
 })
+
+test('recall searches memory lines, not only the last subtitles', () => {
+  assert.match(host, /import \{ collectRecallCorpus, cosineUnit, planDedup, selectRecall \}/)
+  assert.match(host, /const digest = await memoryDigest\(\)/)
+  assert.match(host, /memoryLines,/)
+})

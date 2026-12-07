@@ -18,6 +18,7 @@ import {
   RECALL_ECHO_MS,
   TEXT_SAME_THRESHOLD,
   bigramOverlap,
+  collectRecallCorpus,
   cosineUnit,
   createVectorIndex,
   l2normalize,
@@ -446,4 +447,45 @@ test('the exact 2000 x 512 search stays under 5 ms', () => {
   const top = index.search(query, 1)[0]
   assert.equal(top.text, '第1234句')
   close(top.score, 1, 1e-5)
+})
+
+test('the recall corpus carries subtitles, self lines and memory lines', () => {
+  const corpus = collectRecallCorpus({
+    screenLines: [{ text: '华音说她只记得名字', at: 1000 }, { text: '  ', at: 2000 }],
+    selfLines: ['门口那只企鹅能存档', '门口那只企鹅能存档'],
+    memoryLines: ['人物：华音(病人)', '未解：谁把她送进来的'],
+  })
+  assert.deepEqual(corpus.map((entry) => entry.kind), ['subtitle', 'self', 'memory', 'memory'])
+  assert.deepEqual(corpus.map((entry) => entry.text), [
+    '华音说她只记得名字',
+    '门口那只企鹅能存档',
+    '人物：华音(病人)',
+    '未解：谁把她送进来的',
+  ])
+  // A subtitle keeps its stamp; memory lines are old by definition.
+  assert.equal(corpus[0].at, 1000)
+  assert.equal(corpus[2].at, 0)
+})
+
+test('the corpus drops duplicates across sources and honours the window caps', () => {
+  const corpus = collectRecallCorpus({
+    screenLines: [{ text: '同一句', at: 1 }, { text: '第二句', at: 2 }, { text: '第三句', at: 3 }],
+    selfLines: ['同一句'],
+    memoryLines: ['第二句', '记忆行'],
+    maxScreen: 2,
+  })
+  // The cap keeps the last two subtitles, so 「同一句」 only survives via the
+  // self-line it also appeared in; 「第二句」 is then dropped as a duplicate of
+  // the subtitle already seen.
+  assert.deepEqual(corpus.map((entry) => entry.text), ['第二句', '第三句', '同一句', '记忆行'])
+  assert.deepEqual(collectRecallCorpus({}), [])
+})
+
+test('memory lines survive the 90 second echo guard', () => {
+  const now = 1_000_000
+  const corpus = collectRecallCorpus({ memoryLines: ['人物：华音(病人)'] })
+  const hits = corpus.map((entry) => ({ text: entry.text, at: entry.at, score: 0.9, kind: entry.kind }))
+  const picked = selectRecall({ hits, topN: 3, budget: 180, now })
+  assert.equal(picked.lines.length, 1)
+  assert.equal(picked.lines[0].kind, 'memory')
 })
