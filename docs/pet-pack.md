@@ -74,6 +74,19 @@ pet-app\dist\Pet.exe --validate-pack "pet-app\assets\placeholder-pack"
 | `expression:"nope"` | **400 `invalid-expression`**，`detail: expression: unknown expression (got String)` |
 | 不带 `expression`/`motion` 的旧客户端消息 | **200 接受**（字段可选，向后兼容） |
 
+## 4.2 回执链路真机（2026-12-07）
+
+真实进程发一条 `speak:true` 的消息，`/v1/events` 依次给出：
+
+```
+bubbleShown  latencyMs=21
+speechSkipped reason="speech-unavailable:voice-select-InvalidOperationException"
+bubbleHidden reason="segment-end"
+completed    durationMs=911
+```
+
+两点结论：气泡显示、隐藏与完成都有独立事件，复盘可以区分「投递成功」与「真的显示/播完」；语音失败会带具体原因，而不是静默——本次是在无桌面/无声卡的沙箱里跑，SAPI 选音色失败属环境限制（自测在有桌面的条件下报 `speech available=True`）。
+
 ## 5. 未验证
 
 1. **真实屏幕上的 30fps 没量**：无头渲染验证的是合成正确性，帧率与闪烁要在桌面上看。

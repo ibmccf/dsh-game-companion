@@ -27,7 +27,7 @@
 | 音频侧车 | `audio/test_channels.py` **16/16 PASS**：无设备路径 + 合成声源下的双通道并行采集（事件带 channel、id 全局递增、单停不影响另一条）+ 旧单流 `/start`/`/stop` 真实采集与复位 |
 | 嵌入侧车 | `embed/test_service.py` **4/4 PASS**（无模型降级）；另有 `tools/semantic-smoke.mjs` **8/8**：真模型下 client+去重+召回端到端 |
 | 桌宠自测 | `pet-app/selftest.ps1` **111/111 PASS**（含 B1 与 V4 改动） |
-| 素材包 | 占位包 `--validate-pack` → `ok:true`；缺文件/缺目录 → exit 1 且不崩；`--pack-render` 合成两帧，本体取色与口型差异均正确 |
+| 素材包 | 占位包 `--validate-pack` → `ok:true`；回执链路真机确认（bubbleShown/speechSkipped/bubbleHidden/completed）；缺文件/缺目录 → exit 1 且不崩；`--pack-render` 合成两帧，本体取色与口型差异均正确 |
 | 模块图 | `node --input-type=module -e "import('./index.js')"` → `IMPORTED`：新增的 `collectRecallCorpus`、`createEmbedClient`、`channelStartPayload`、`farewellMarkerOf`、`holdsProactiveTurn` 等导入与导出名全部对得上，没有重复声明 |
 
 ## 3. 未实测（逐条）
