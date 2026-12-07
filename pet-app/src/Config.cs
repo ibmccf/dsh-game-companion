@@ -75,6 +75,8 @@ namespace DshPet
         public string CloudMode = "stub";
         public string CloudEndpoint = "";
         public string CloudKey = "";
+        /// <summary>Azure region, e.g. eastasia; only used when cloudMode=azure.</summary>
+        public string CloudRegion = "eastasia";
         public string CloudVoice = "zh-CN-XiaoxiaoNeural";
         public int CloudTimeoutMs = 1200;
         public int CloudStubDelayMs = 2600;
@@ -89,6 +91,7 @@ namespace DshPet
             c.CloudMode = CloudMode;
             c.CloudEndpoint = CloudEndpoint;
             c.CloudKey = CloudKey;
+            c.CloudRegion = CloudRegion;
             c.CloudVoice = CloudVoice;
             c.CloudTimeoutMs = CloudTimeoutMs;
             c.CloudStubDelayMs = CloudStubDelayMs;
@@ -265,6 +268,7 @@ namespace DshPet
             d["cloudMode"] = s.CloudMode;
             d["cloudEndpoint"] = s.CloudEndpoint;
             d["cloudKey"] = s.CloudKey;
+            d["cloudRegion"] = s.CloudRegion;
             d["cloudVoice"] = s.CloudVoice;
             d["cloudTimeoutMs"] = s.CloudTimeoutMs;
             d["cloudStubDelayMs"] = s.CloudStubDelayMs;
@@ -315,7 +319,7 @@ namespace DshPet
                     c.Speech.Volume = Json.GetInt(sd, "volume", c.Speech.Volume);
                     c.Speech.CloudMode = Json.GetString(sd, "cloudMode", c.Speech.CloudMode);
                     c.Speech.CloudEndpoint = Json.GetString(sd, "cloudEndpoint", c.Speech.CloudEndpoint);
-                    c.Speech.CloudKey = Json.GetString(sd, "cloudKey", c.Speech.CloudKey);
+                    c.Speech.CloudKey = Json.GetString(sd, "cloudKey", c.Speech.CloudKey);                    c.Speech.CloudRegion = Json.GetString(sd, "cloudRegion", c.Speech.CloudRegion);
                     c.Speech.CloudVoice = Json.GetString(sd, "cloudVoice", c.Speech.CloudVoice);
                     c.Speech.CloudTimeoutMs = Json.GetInt(sd, "cloudTimeoutMs", c.Speech.CloudTimeoutMs);
                     c.Speech.CloudStubDelayMs = Json.GetInt(sd, "cloudStubDelayMs", c.Speech.CloudStubDelayMs);
@@ -343,9 +347,10 @@ namespace DshPet
             Speech.Rate = ClampInt(Speech.Rate, -10, 10, 0);
             Speech.Volume = ClampInt(Speech.Volume, 0, 100, 90);
             Speech.CloudTimeoutMs = ClampInt(Speech.CloudTimeoutMs, 100, 15000, 1200);
+            if (string.IsNullOrEmpty(Speech.CloudRegion)) Speech.CloudRegion = "eastasia";
             Speech.CloudStubDelayMs = ClampInt(Speech.CloudStubDelayMs, 0, 30000, 2600);
             if (Speech.Engine != "sapi" && Speech.Engine != "silent" && Speech.Engine != "cloud") Speech.Engine = "sapi";
-            if (Speech.CloudMode != "stub" && Speech.CloudMode != "http") Speech.CloudMode = "stub";
+            if (Speech.CloudMode != "stub" && Speech.CloudMode != "http" && Speech.CloudMode != "azure") Speech.CloudMode = "stub";
             if (LogLevel != "debug" && LogLevel != "info" && LogLevel != "warn" && LogLevel != "error" && LogLevel != "silent")
                 LogLevel = "info";
         }

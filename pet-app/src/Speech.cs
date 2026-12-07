@@ -14,7 +14,7 @@ namespace DshPet
     {
         SpeechRuntimeInfo Runtime { get; }
         void Configure(SpeechConfig cfg);
-        void Start(string text, object token, Action<object, long> onStarted, Action<object, long> onCompleted, Action<object, string> onFailed);
+        void Start(string text, string style, object token, Action<object, long> onStarted, Action<object, long> onCompleted, Action<object, string> onFailed);
         void Stop();
         void Warmup();
         void SpeakPreview(string text);
@@ -25,7 +25,7 @@ namespace DshPet
         bool Available { get; }
         string VoiceName { get; }
         string LastError { get; }
-        void Speak(string text, object token, Action<object, long> started, Action<object, long> completed, Action<object, string> failed);
+        void Speak(string text, string style, object token, Action<object, long> started, Action<object, long> completed, Action<object, string> failed);
         void Cancel();
     }
 
@@ -134,7 +134,7 @@ namespace DshPet
             Post(delegate { ApplyBackend(); });
         }
 
-        public void Start(string text, object token, Action<object, long> onStarted,
+        public void Start(string text, string style, object token, Action<object, long> onStarted,
             Action<object, long> onCompleted, Action<object, string> onFailed)
         {
             int epoch;
@@ -159,7 +159,7 @@ namespace DshPet
                 }
                 try
                 {
-                    backend.Speak(text, token, onStarted, onCompleted, onFailed);
+                    backend.Speak(text, style, token, onStarted, onCompleted, onFailed);
                 }
                 catch (Exception ex)
                 {
@@ -387,7 +387,7 @@ namespace DshPet
             get { return ""; }
         }
 
-        public void Speak(string text, object token, Action<object, long> started, Action<object, long> completed, Action<object, string> failed)
+        public void Speak(string text, string style, object token, Action<object, long> started, Action<object, long> completed, Action<object, string> failed)
         {
             if (failed != null) failed(token, "engine-silent");
         }
@@ -475,7 +475,7 @@ namespace DshPet
             get { return _error; }
         }
 
-        public void Speak(string text, object token, Action<object, long> started,
+        public void Speak(string text, string style, object token, Action<object, long> started,
             Action<object, long> completed, Action<object, string> failed)
         {
             lock (_gate)
@@ -702,7 +702,20 @@ namespace DshPet
         public CloudBackend(SpeechConfig cfg)
         {
             _cfg = cfg.Clone();
-            if (_cfg.CloudMode == "http")
+            if (_cfg.CloudMode == "azure")
+            {
+                _transport = new AzureCloudTransport();
+                if (string.IsNullOrEmpty(_cfg.CloudKey))
+                {
+                    _available = false;
+                    _initialError = "cloud-not-configured";
+                }
+                else
+                {
+                    _available = true;
+                }
+            }
+            else if (_cfg.CloudMode == "http")
             {
                 _transport = new HttpCloudTransport();
                 if (string.IsNullOrEmpty(_cfg.CloudEndpoint))
@@ -737,7 +750,7 @@ namespace DshPet
             get { return string.IsNullOrEmpty(_lastError) ? _initialError : _lastError; }
         }
 
-        public void Speak(string text, object token, Action<object, long> started, Action<object, long> completed, Action<object, string> failed)
+        public void Speak(string text, string style, object token, Action<object, long> started, Action<object, long> completed, Action<object, string> failed)
         {
             int op;
             lock (_gate)
@@ -750,7 +763,7 @@ namespace DshPet
                 _timer = new Timer(OnTimeout, op, _cfg.CloudTimeoutMs, Timeout.Infinite);
             }
             int chars = text == null ? 0 : text.Length;
-            _transport.Synthesize(text, _cfg, delegate (bool ok, string error, long readyMs)
+            _transport.Synthesize(text, style, _cfg, delegate (bool ok, string error, long readyMs, long durationMs)
             {
                 if (!ok)
                 {
@@ -770,10 +783,12 @@ namespace DshPet
                 {
                     try { started(token, now); } catch { }
                 }
-                int duration = 400 + Math.Min(4000, chars * 90);
+                // A real renderer knows how long the audio is; the estimate stays
+                // for transports that only report "ready" (stub, generic http).
+                long duration = durationMs > 0 ? durationMs : 400 + Math.Min(4000, chars * 90);
                 ThreadPool.QueueUserWorkItem(delegate
                 {
-                    Thread.Sleep(duration);
+                    Thread.Sleep((int)Math.Min(60000, duration));
                     bool still;
                     lock (_gate)
                     {
@@ -798,6 +813,9 @@ namespace DshPet
                 _token = null;
                 _failed = null;
             }
+            // A cloud renderer may already be speaking; stop it so the pet does
+            // not talk over the player who just interrupted it.
+            try { _transport.Stop(); } catch { }
         }
 
         public void Dispose()
@@ -861,31 +879,84 @@ namespace DshPet
 
     internal interface ICloudTtsTransport
     {
-        void Synthesize(string text, SpeechConfig cfg, Action<bool, string, long> done);
+        /// <summary>Render (and play) one line; `done(ok, error, readyMs, durationMs)`.</summary>
+        void Synthesize(string text, string style, SpeechConfig cfg, Action<bool, string, long, long> done);
+        /// <summary>Stop whatever this transport is playing.</summary>
+        void Stop();
     }
 
     internal sealed class StubCloudTransport : ICloudTtsTransport
     {
-        public void Synthesize(string text, SpeechConfig cfg, Action<bool, string, long> done)
+        public void Synthesize(string text, string style, SpeechConfig cfg, Action<bool, string, long, long> done)
         {
             int delay = Math.Max(0, cfg.CloudStubDelayMs);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 long start = Clock.UtcMs();
                 Thread.Sleep(delay);
-                done(true, null, Clock.UtcMs() - start);
+                done(true, null, Clock.UtcMs() - start, 0);
             });
+        }
+
+        public void Stop()
+        {
         }
     }
 
     /// <summary>
-    /// Real HTTP transport placeholder. It is wired for a future service but is
-    /// only used when speech.engine=cloud and speech.cloudMode=http; no audio
-    /// sink exists yet, so a successful response is treated as "audio ready".
+    /// Azure Speech: SSML request, cached WAV on disk, played through winmm.
+    ///
+    /// The style comes from the pet's emotion (`AzureTts.StyleFor`), so a happy
+    /// line is `cheerful` and a sad one is `sad` without the plugin knowing what
+    /// SSML looks like.
+    /// </summary>
+    internal sealed class AzureCloudTransport : ICloudTtsTransport
+    {
+        public void Synthesize(string text, string style, SpeechConfig cfg, Action<bool, string, long, long> done)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                long start = Clock.UtcMs();
+                string voice = string.IsNullOrEmpty(cfg.CloudVoice) ? "zh-CN-XiaoyiNeural" : cfg.CloudVoice;
+                string mappedStyle, degree, pitch;
+                AzureTts.StyleFor(style, out mappedStyle, out degree, out pitch);
+                string path;
+                string error;
+                bool ok = AzureTts.Synthesize(text, voice, mappedStyle, degree, pitch,
+                    cfg.CloudKey, cfg.CloudRegion, cfg.CloudTimeoutMs, out path, out error);
+                long ready = Clock.UtcMs() - start;
+                if (!ok)
+                {
+                    done(false, error, ready, 0);
+                    return;
+                }
+                long duration = AzureTts.DurationMs(path);
+                if (duration <= 0) duration = Math.Max(600, (text == null ? 0 : text.Length) * 90);
+                AzureTts.Play(path);
+                Log.Info("speech", "azure style=" + mappedStyle + " ready=" + ready.ToString(CultureInfo.InvariantCulture) +
+                                   "ms dur=" + duration.ToString(CultureInfo.InvariantCulture) + "ms");
+                done(true, null, ready, duration);
+            });
+        }
+
+        public void Stop()
+        {
+            AzureTts.StopPlayback();
+        }
+    }
+
+    /// <summary>
+    /// Generic HTTP adapter for a hand-written gateway: it POSTs {text,voice,format}
+    /// and treats 2xx as "audio ready". It plays nothing, so it is only useful when
+    /// the endpoint itself speaks or when only the round trip matters.
     /// </summary>
     internal sealed class HttpCloudTransport : ICloudTtsTransport
     {
-        public void Synthesize(string text, SpeechConfig cfg, Action<bool, string, long> done)
+        public void Stop()
+        {
+        }
+
+        public void Synthesize(string text, string style, SpeechConfig cfg, Action<bool, string, long, long> done)
         {
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -905,6 +976,7 @@ namespace DshPet
                     Dictionary<string, object> payload = new Dictionary<string, object>(StringComparer.Ordinal);
                     payload["text"] = text;
                     payload["voice"] = cfg.CloudVoice;
+                    payload["style"] = style ?? "";
                     payload["format"] = "wav";
                     byte[] body = Protocol.EncodeJson(payload);
                     request.ContentLength = body.Length;
@@ -929,11 +1001,11 @@ namespace DshPet
                         if (status >= 200 && status < 300)
                         {
                             Log.Info("speech", "cloud ok bytes=" + bytes.ToString(CultureInfo.InvariantCulture));
-                            done(true, null, Clock.UtcMs() - start);
+                            done(true, null, Clock.UtcMs() - start, 0);
                         }
                         else
                         {
-                            done(false, "cloud-http-" + status.ToString(CultureInfo.InvariantCulture), 0);
+                            done(false, "cloud-http-" + status.ToString(CultureInfo.InvariantCulture), 0, 0);
                         }
                     }
                 }
@@ -944,16 +1016,16 @@ namespace DshPet
                     {
                         int status = (int)response.StatusCode;
                         response.Close();
-                        done(false, "cloud-http-" + status.ToString(CultureInfo.InvariantCulture), 0);
+                        done(false, "cloud-http-" + status.ToString(CultureInfo.InvariantCulture), 0, 0);
                     }
                     else
                     {
-                        done(false, "cloud-network", 0);
+                        done(false, "cloud-network", 0, 0);
                     }
                 }
                 catch (Exception ex)
                 {
-                    done(false, "cloud-" + ex.GetType().Name, 0);
+                    done(false, "cloud-" + ex.GetType().Name, 0, 0);
                 }
             });
         }

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -968,7 +968,7 @@ namespace DshPet
             _speechStarted = false;
             _segmentSpeechDeadline = now + (info.Engine == "cloud" ? _cfg.Speech.CloudTimeoutMs + 1500 : 8000);
             _segmentWatchdog = 0;
-            _speech.Start(text, token, OnSpeechStarted, OnSpeechCompleted, OnSpeechFailed);
+            _speech.Start(text, job.Message.Emotion, token, OnSpeechStarted, OnSpeechCompleted, OnSpeechFailed);
         }
 
         private void OnSpeechStarted(object token, long utcMs)

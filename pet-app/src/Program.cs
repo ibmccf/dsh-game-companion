@@ -76,6 +76,17 @@ namespace DshPet
 
     internal static class Program
     {
+        /// <summary>The value that follows `name`, or null.</summary>
+        private static string ValueAfter(string[] args, string name)
+        {
+            if (args == null) return null;
+            for (int i = 0; i + 1 < args.Length; i++)
+            {
+                if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase)) return args[i + 1];
+            }
+            return null;
+        }
+
         [STAThread]
         private static int Main(string[] args)
         {
@@ -130,6 +141,40 @@ namespace DshPet
                 PetPack pack = PetPack.Load(packDir);
                 Console.WriteLine(Json.Serialize(pack.ToReport(), true));
                 return pack.Ok ? 0 : 1;
+            }
+            // Azure TTS check without starting the pet: proves key, region and a
+            // style in one command, and leaves the WAV in the cache.
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] != "--tts-test") continue;
+                CliOptions ttsOptions = CliOptions.Parse(args);
+                AppPaths ttsPaths = AppPaths.Create(ttsOptions.Profile, ttsOptions.DataDir);
+                ttsPaths.Ensure();
+                AppConfig ttsConfig = AppConfig.Load(ttsPaths.ConfigFile, ttsPaths.Profile);
+                string style = ValueAfter(args, "--style") ?? "";
+                string text = ValueAfter(args, "--text") ?? "你终于回来了，我等了好久好久。";
+                string mapped, degree, pitch;
+                AzureTts.StyleFor(style, out mapped, out degree, out pitch);
+                string path;
+                string error;
+                bool ok = AzureTts.Synthesize(text, ttsConfig.Speech.CloudVoice, mapped, degree, pitch,
+                    ttsConfig.Speech.CloudKey, ttsConfig.Speech.CloudRegion, Math.Max(2000, ttsConfig.Speech.CloudTimeoutMs),
+                    out path, out error);
+                long duration = ok ? AzureTts.DurationMs(path) : 0;
+                if (ok)
+                {
+                    Console.WriteLine("ok style=" + mapped + " voice=" + ttsConfig.Speech.CloudVoice +
+                                      " durationMs=" + duration + " path=" + path);
+                    AzureTts.Play(path);
+                    System.Threading.Thread.Sleep((int)Math.Min(15000, Math.Max(800, duration + 400)));
+                    AzureTts.StopPlayback();
+                }
+                else
+                {
+                    Console.WriteLine("failed error=" + error + " region=" + ttsConfig.Speech.CloudRegion +
+                                      " key=" + (string.IsNullOrEmpty(ttsConfig.Speech.CloudKey) ? "empty" : "set"));
+                }
+                return ok ? 0 : 1;
             }
             CliOptions options = CliOptions.Parse(args);
             Native.EnableBestDpiAwareness();

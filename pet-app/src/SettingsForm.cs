@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -31,6 +31,7 @@ namespace DshPet
         private ComboBox _cloudModeBox;
         private TextBox _endpointBox;
         private TextBox _keyBox;
+        private TextBox _regionBox;
         private TextBox _cloudVoiceBox;
         private NumericUpDown _cloudTimeoutBox;
         private NumericUpDown _cloudStubBox;
@@ -246,6 +247,7 @@ namespace DshPet
             _cloudModeBox.DropDownStyle = ComboBoxStyle.DropDownList;
             _cloudModeBox.Items.Add(new EngineItem("自测桩（不联网）", "stub"));
             _cloudModeBox.Items.Add(new EngineItem("HTTP 适配器", "http"));
+            _cloudModeBox.Items.Add(new EngineItem("Azure（SSML）", "azure"));
             AddRow(panel, "云模式", _cloudModeBox);
 
             _endpointBox = new TextBox();
@@ -256,6 +258,10 @@ namespace DshPet
             _keyBox.Width = 380;
             _keyBox.UseSystemPasswordChar = true;
             AddRow(panel, "云 API Key", _keyBox);
+
+            _regionBox = new TextBox();
+            _regionBox.Width = 220;
+            AddRow(panel, "Azure 区域", _regionBox);
 
             _cloudVoiceBox = new TextBox();
             _cloudVoiceBox.Width = 220;
@@ -392,6 +398,7 @@ namespace DshPet
             SelectCloudMode(_config.Speech.CloudMode);
             _endpointBox.Text = _config.Speech.CloudEndpoint == null ? "" : _config.Speech.CloudEndpoint;
             _keyBox.Text = _config.Speech.CloudKey == null ? "" : _config.Speech.CloudKey;
+            _regionBox.Text = _config.Speech.CloudRegion == null ? "" : _config.Speech.CloudRegion;
             _cloudVoiceBox.Text = _config.Speech.CloudVoice == null ? "" : _config.Speech.CloudVoice;
             _cloudTimeoutBox.Value = Clamp(_config.Speech.CloudTimeoutMs, 100, 15000);
             _cloudStubBox.Value = Clamp(_config.Speech.CloudStubDelayMs, 0, 30000);
@@ -524,6 +531,7 @@ namespace DshPet
             if (cloudMode != null) updated.Speech.CloudMode = cloudMode.Value;
             updated.Speech.CloudEndpoint = _endpointBox.Text == null ? "" : _endpointBox.Text.Trim();
             updated.Speech.CloudKey = _keyBox.Text == null ? "" : _keyBox.Text.Trim();
+            updated.Speech.CloudRegion = _regionBox.Text == null ? "" : _regionBox.Text.Trim();
             updated.Speech.CloudVoice = _cloudVoiceBox.Text == null ? "" : _cloudVoiceBox.Text.Trim();
             updated.Speech.CloudTimeoutMs = (int)_cloudTimeoutBox.Value;
             updated.Speech.CloudStubDelayMs = (int)_cloudStubBox.Value;
