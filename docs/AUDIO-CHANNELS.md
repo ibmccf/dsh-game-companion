@@ -33,6 +33,12 @@ GET  /health                   -> 旧字段 + "channels"
 | Host 侧 | 通道标签透传、时钟偏差 150ms、提问打断均有断言（`tests/audio-wiring.test.mjs`、`tests/audio-channels.test.mjs`，共 21 例） |
 | 分段器隔离 | 假分段器自测：`game`/`player` 各自实例、同名复用、出队顺序 `game→player→desktop` |
 
+## 3.1 取消请求为什么会被接受（静态核对）
+
+桌宠 `Core.cs` 的流状态校验：`input.Seq <= LastSeq` 才拒（`stale-seq`），`input.Generation < CurrentGeneration` 才拒；随后 `LastSeq = Seq`、`CurrentGeneration = Generation`，若 `cancelled` 则把 `CancelledUpTo` 抬到该世代并丢弃该世代未播任务。插件侧每次取消都把 generation 与 seq 各前移 1，因此既不会撞 stale-seq，也不会被判定为旧世代；后续新消息使用前移后的 generation，仍等于 `CurrentGeneration`，不会被误丢。
+
+> 端到端（真实进程 + HTTP）未跑通：本机沙箱里 Pet.exe 能启动但端口不可达，只能以这份静态核对 + 单测为准。
+
 ## 4. 未验证 / 已知边界
 
 1. **没有真实声卡联调**：本机没有虚拟声卡，`game` 通道目前只能走 loopback；A2 的「探测到 CABLE 就指过去」只有纯函数测试。
