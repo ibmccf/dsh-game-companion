@@ -14,6 +14,8 @@ namespace DshPet
         private readonly AppPaths _paths;
 
         private TextBox _imageBox;
+        private TextBox _packBox;
+        private Label _packStatus;
         private NumericUpDown _petSizeBox;
         private NumericUpDown _bubbleWidthBox;
         private NumericUpDown _segmentCharsBox;
@@ -140,6 +142,30 @@ namespace DshPet
             imageRow.Controls.Add(browse);
             imageRow.Controls.Add(reset);
             AddRow(panel, "形象图片", imageRow);
+
+        FlowLayoutPanel packRow = new FlowLayoutPanel();
+        packRow.AutoSize = true;
+        packRow.WrapContents = false;
+        _packBox = new TextBox();
+        _packBox.Width = 336;
+        _packBox.ReadOnly = true;
+        Button packBrowse = new Button();
+        packBrowse.Text = "选择包...";
+        packBrowse.Width = 88;
+        packBrowse.Click += OnBrowsePack;
+        Button packReset = new Button();
+        packReset.Text = "内置";
+        packReset.Width = 56;
+        packReset.Click += delegate { _packBox.Text = ""; UpdatePackStatus(); };
+        packRow.Controls.Add(_packBox);
+        packRow.Controls.Add(packBrowse);
+        packRow.Controls.Add(packReset);
+        AddRow(panel, "素材包(V4)", packRow);
+
+        _packStatus = new Label();
+        _packStatus.AutoSize = true;
+        _packStatus.ForeColor = System.Drawing.Color.DimGray;
+        AddRow(panel, "素材来源", _packStatus);
 
             _petSizeBox = MakeNumeric(64, 512, 190);
             AddRow(panel, "桌宠尺寸(px)", _petSizeBox);
@@ -348,6 +374,8 @@ namespace DshPet
         private void LoadValues()
         {
             _imageBox.Text = _config.ImagePath == null ? "" : _config.ImagePath;
+        _packBox.Text = _config.PetPackPath == null ? "" : _config.PetPackPath;
+        UpdatePackStatus();
             _petSizeBox.Value = Clamp(_config.PetSize, 64, 512);
             _bubbleWidthBox.Value = Clamp(_config.BubbleWidth, 180, 800);
             _segmentCharsBox.Value = Clamp(_config.SegmentChars, 8, 120);
@@ -422,10 +450,55 @@ namespace DshPet
             SpeechCatalog.Preview(voice, rate, volume, "你好，我是肥鱼，盯屏已经连接上了。");
         }
 
+        /// <summary>Pick a pack directory (a folder, not a file).</summary>
+        private void OnBrowsePack(object sender, EventArgs e)
+        {
+            using (FolderBrowserDialog dialog = new FolderBrowserDialog())
+            {
+                dialog.Description = "选择素材包目录（含 manifest.json）";
+                if (_packBox.Text != null && _packBox.Text.Length > 0) dialog.SelectedPath = _packBox.Text;
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                _packBox.Text = dialog.SelectedPath;
+                UpdatePackStatus();
+            }
+        }
+
+        /// <summary>Show the pack name and licence, or the reason it is rejected.</summary>
+        private void UpdatePackStatus()
+        {
+            if (_packStatus == null) return;
+            string path = _packBox == null || _packBox.Text == null ? "" : _packBox.Text.Trim();
+            if (path.Length == 0)
+            {
+                _packStatus.Text = "使用内置图";
+                return;
+            }
+            PetPack pack = PetPack.Load(path);
+            if (!pack.Ok)
+            {
+                _packStatus.Text = "不可用：" + pack.Error;
+                return;
+            }
+            _packStatus.Text = pack.Name + " · " + (pack.License.Length == 0 ? "未标注许可" : pack.License) +
+                               " · " + pack.Layers.Count + " 层";
+        }
+
         private void OnSave(object sender, EventArgs e)
         {
             AppConfig updated = _config.Clone();
             updated.ImagePath = _imageBox.Text == null ? "" : _imageBox.Text.Trim();
+        updated.PetPackPath = _packBox.Text == null ? "" : _packBox.Text.Trim();
+        if (updated.PetPackPath.Length > 0)
+        {
+            // Refuse a pack that would only fall back at startup: the point of
+            // the field is that the player knows what is being drawn.
+            PetPack chosen = PetPack.Load(updated.PetPackPath);
+            if (!chosen.Ok)
+            {
+                MessageBox.Show(this, "素材包不可用：" + chosen.Error, "无法保存", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+        }
             if (updated.ImagePath.Length > 0 && !File.Exists(updated.ImagePath))
             {
                 MessageBox.Show(this, "形象图片不存在：" + updated.ImagePath, "无法保存",
