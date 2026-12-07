@@ -137,18 +137,22 @@ function textIncludes(tree, needle) {
 }
 
 // ---------- load the plugin client module ----------
-// The page fetches the live target list plus the WGC capability probe from the
-// Host; the fixture is mutable so both availability branches can be exercised.
+// The page fetches the live target list, the WGC capability probe and the
+// standalone-pet status from the Host; the fixtures are mutable so both
+// availability branches can be exercised. The wake-prompt endpoint answers
+// like the Host does: it derives the instruction from the draft, so the page
+// must render exactly this string.
+const hostWakePrompt = ({ preset, custom }) => `HOST::${preset}::${String(custom || '')}`
 let wgcFixture = { backend: 'wgc', available: false, code: 'helper_missing', reason: '未安装窗口采集组件' }
 let petStatusFixture = { state: 'connected', ok: true, port: 17890, tokenSource: 'app-config', protocol: { name: 'dsh-pet-protocol', version: 1 } }
 let petTestFixture = { ok: true, state: 'connected', messageId: 'p-test', shown: true, shownAt: 1234, delivery: 'event' }
 let petTestCalls = 0
-globalThis.fetch = async (url, init) => {
+globalThis.fetch = async (url, options) => {
   const target = String(url)
   if (target.includes('/dsh-game-companion/pet-standalone/status')) {
     return { ok: true, json: async () => petStatusFixture }
   }
-  if (target.includes('/dsh-game-companion/pet-standalone/test') && init && init.method === 'POST') {
+  if (target.includes('/dsh-game-companion/pet-standalone/test') && options && options.method === 'POST') {
     petTestCalls += 1
     return { ok: true, json: async () => petTestFixture }
   }
@@ -160,6 +164,11 @@ globalThis.fetch = async (url, init) => {
         { title: 'The Room (2020)', process: 'TheRoom.exe', width: 1280, height: 720 },
       ], wgc: wgcFixture }),
     }
+  }
+  if (String(url).includes('/dsh-game-companion/wake-prompt')) {
+    const body = JSON.parse(String(options && options.body ? options.body : '{}'))
+    const preset = ['buddy', 'narrator', 'custom'].includes(body.preset) ? body.preset : 'buddy'
+    return { ok: true, json: async () => ({ preset, effective: hostWakePrompt({ preset, custom: body.custom }) }) }
   }
   throw new Error('unexpected fetch ' + url)
 }
@@ -273,25 +282,47 @@ if (!customShowsNumbers || !tierHidesNumbers || !tierShowsSummary || !backToCust
 if (sections.some(present => !present)) throw new Error('section headers missing')
 if (boxes !== sectionTitles.length) throw new Error(`expected ${sectionTitles.length} section boxes, got ${boxes}`)
 
-// 唤醒提示词预设：搭子/解说员只读预览，自定义才出现可编辑框。
-accepted = { ...accepted, autoNotify: true, wakePromptPreset: 'buddy', useCustomWakePrompt: false }
+// 唤醒提示词预设：预览框显示 Host 现算的指令，自定义才出现可编辑框。
+accepted = {
+  ...accepted,
+  autoNotify: true,
+  wakePromptPreset: 'buddy',
+  useCustomWakePrompt: false,
+}
 for (const listener of listeners) listener()
+await new Promise((resolve) => setTimeout(resolve, 10))
 const wakeTree = render(() => tab.component(), false)
 const buddyButton = find(wakeTree, 'button', '搭子')
 const narratorButton = find(wakeTree, 'button', '解说员')
 const customButton = find(wakeTree, 'button', '自定义')
 const buddyPreview = findAll(wakeTree, 'textarea').find(node => node.props && node.props.readOnly === true)
 if (!buddyButton || !narratorButton || !customButton || !buddyPreview) throw new Error('wake preset controls missing')
-if (!String(buddyPreview.props.value || '').includes('实况搭子')) throw new Error('buddy preview missing')
+// Preview must be the Host answer verbatim — not a local copy of the preset body.
+if (buddyPreview.props.value !== hostWakePrompt({ preset: 'buddy' })) {
+  throw new Error('buddy preview is not the Host answer: ' + JSON.stringify(buddyPreview.props.value))
+}
 customButton.props.onClick()
 const customTree = render(() => tab.component(), false)
 const customBox = findAll(customTree, 'textarea').find(node => node.props && node.props.readOnly !== true)
 if (!customBox) throw new Error('custom wake prompt editor missing')
+customBox.props.onChange({ target: { value: '只说这类改动。' } })
+render(() => tab.component(), false)
+await new Promise((resolve) => setTimeout(resolve, 10))
+const customPreview = findAll(render(() => tab.component(), false), 'textarea')
+  .find(node => node.props && node.props.readOnly === true)
+if (!customPreview || customPreview.props.value !== hostWakePrompt({ preset: 'custom', custom: '只说这类改动。' })) {
+  throw new Error('custom preview is not the Host answer: ' + JSON.stringify(customPreview && customPreview.props.value))
+}
 narratorButton.props.onClick()
-const narratorTree = render(() => tab.component(), false)
-const narratorPreview = findAll(narratorTree, 'textarea').find(node => node.props && node.props.readOnly === true)
-if (!narratorPreview || !String(narratorPreview.props.value || '').includes('游戏解说员')) throw new Error('narrator preview missing')
-console.log('wake presets: buddy/narrator/custom ok')
+render(() => tab.component(), false)
+await new Promise((resolve) => setTimeout(resolve, 10))
+const narratorPreview = findAll(render(() => tab.component(), false), 'textarea')
+  .find(node => node.props && node.props.readOnly === true)
+if (!narratorPreview || narratorPreview.props.value !== hostWakePrompt({ preset: 'narrator', custom: '只说这类改动。' })) {
+  throw new Error('narrator preview is not the Host answer')
+}
+console.log('wake presets: preview follows the Host answer for buddy/custom/narrator')
+accepted = { ...accepted, wakePrompt: '' }
 
 // 旧配置没有 wakePromptPreset 时，useCustomWakePrompt=true 仍迁移到自定义。
 accepted = { ...accepted, wakePromptPreset: undefined, useCustomWakePrompt: true }

@@ -35,7 +35,7 @@
 | 工具 | 做什么 |
 |---|---|
 | `game_look` | 立刻截一张当前画面，返回 PNG 路径让模型 `read_image`；`frames:2–9` 拿最近几帧拼图（每格带编号+时刻，并列出 `cell` 清单），`cell:"03"` 把那一格按台词区放大重发，`hd` 保留高分辨率 |
-| `game_watch` | 看采样器状态：目标窗口、多久没动、最新帧、排队唤醒、画面裁剪是否失效 |
+| `game_watch` | 看采样器状态：目标窗口、多久没动、最新帧、排队唤醒、画面裁剪是否失效（缩放过会说明） |
 | `game_events` | 读时间线：画面变化（带换镜/局部/字幕/白闪分类）、屏幕文字、语音、响声，解谜模式下还有线索，全部带时间戳；支持 `lastSec` 和 `sinceId`；`outline:true` 给 0 图片 token 的分段文本地图 |
 | `game_evidence` | 解谜模式取证：线索/字幕观测的 `evId`、时刻、帧路径、区域、OCR 分数；`get` 后可 `read_image` 复核 |
 | `game_clues` | 线索表：数字/日期/符号/颜色/方向/文字规则；观察必须带 `evId`，没证据只能记成假设（不进摘要） |
@@ -337,7 +337,8 @@ bench/                    语料回放基准（漏报/误报/污染/自听），
 | `frameHistory` | 60 | 内存取帧池（2–4500）；选档位时与 `keepFrames` 同值 |
 | `ocrEngine` | `rapidocr` | `rapidocr` / `windows` / `off` |
 | `ocrBandTop` / `ocrBandBottom` | 0.55 / 0.90 | OCR 只读这一条横向带 |
-| `captureRect` | `''` | 保存帧裁剪（视频区），窗口尺寸变了会自动停用并提示 |
+| `captureRect` | `''` | 保存帧裁剪（视频区）；像素值按量的尺寸锚定、窗口变了自动缩放，也可直接写比例（`0.078,0.329,0.442,0.421`），永不失效 |
+| `autoVideoBox` / `videoBoxIntervalSec` | `false` / 10 | 窗口模式下自动跟踪播放器，每 5–120 秒检测一次。连续两次确认才切换。同一目标检测未命中时沿用最后确认的裁剪 |
 | `asrEngine` | `''` | `''`（关）/ `faster-whisper` / `http-api` / `dsh-speech`（DSH 内置 SenseVoice） |
 | `asrLanguage` | `zh` | `faster-whisper`/`http-api` 用 zh/ja/en；`dsh-speech` 用 `auto` / `zh` / `en` / `yue` / `ja` / `ko`（不翻译） |
 | `asrHotwords` | `''` | 逗号分隔的人名/术语，提升 ASR 准确率（`dsh-speech` 不支持） |
@@ -365,8 +366,9 @@ bench/                    语料回放基准（漏报/误报/污染/自听），
 - **游戏最小化时帧会黑**：窗口句柄还在，但没有画面。
 - **`maskWindows` 默认关闭**：桌面宠物面板大部分是透明的，整窗涂黑会连带抹掉真实画面；
   想排除它优先用 `captureRect` 裁到视频区。
-- **`captureRect` 是静态像素值**：只在量它时的窗口尺寸下准确；尺寸一变会自动停用（不会静默裁错），
-  在 `game_watch status` 里提示你重新量。
+- **`captureRect` 的两种写法**：像素值（`100,250,566,320`）按量的那一刻的窗口尺寸锚定，尺寸变了会按比例缩放
+  （并存一条 `capture-rect` 日志）；比例值（`0.078,0.329,0.442,0.421`）每帧按当前尺寸换算，移动、缩放、换 DPI
+  屏都不用重量。只有在缩放后小到不可用时才回退整帧，并在 `game_watch status` 里说明。
 - **插件不做输入控制**：不能点鼠标、不能按键，永远只是看。
 
 ---

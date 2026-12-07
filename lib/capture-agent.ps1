@@ -149,7 +149,7 @@ public static class Grabber
     }
 
     public static double Diff(byte[] a, byte[] b, int tolerance) {
-        if (b == null || a.Length != b.Length) return 1.0;
+        if (a == null || b == null || a.Length != b.Length) return 1.0;
         int changed = 0;
         int cells = a.Length / 4;
         for (int i = 0; i < a.Length; i += 4) {
@@ -170,7 +170,7 @@ public static class Grabber
      */
     public static int[] RowCounts(byte[] a, byte[] b, int gw, int gh, int tolerance) {
         int[] rows = new int[gh];
-        if (b == null || a.Length != b.Length || a.Length != gw * gh * 4) return rows;
+        if (a == null || b == null || a.Length != b.Length || a.Length != gw * gh * 4) return rows;
         for (int gy = 0; gy < gh; gy++) {
             int changed = 0;
             for (int gx = 0; gx < gw; gx++) {
@@ -649,6 +649,23 @@ public static class Grabber
         return GrabGridFromSurface(gw, gh);
     }
 
+    /**
+     * Average RGB colour per cell for the page/player locator.
+     * Returns packed RGB triples, not a bitmap: 64x36 costs only 6912 bytes
+     * before Base64 encoding. Reuses the sampler's downscaling path.
+     */
+    public static byte[] DensityFromSurface(int gw, int gh) {
+        if (gw <= 0 || gh <= 0 || gw > 256 || gh > 256) throw new ArgumentOutOfRangeException();
+        byte[] bgra = GrabGridFromSurface(gw, gh);
+        byte[] rgb = new byte[gw * gh * 3];
+        for (int i = 0, j = 0; i < bgra.Length; i += 4) {
+            rgb[j++] = bgra[i + 2];
+            rgb[j++] = bgra[i + 1];
+            rgb[j++] = bgra[i];
+        }
+        return rgb;
+    }
+
     public static IntPtr Foreground() { return GetForegroundWindow(); }
 
     public static bool GetVirtualScreen(out int x, out int y, out int w, out int h) {
@@ -745,6 +762,7 @@ $state = @{
     fps = 8; gridW = 64; gridH = 36; tolerance = 12
     frames = 0; startedAt = 0; previous = $null; previous2 = $null; lastDiff = 0.0
     surface = $null; sampleId = 0; announced = ''
+    videoBoxIntervalMs = 0; nextVideoBoxAt = 0
 }
 
 function Emit($obj) {
@@ -937,6 +955,10 @@ while ($true) {
                     elseif ($state.title -or $state.proc) { $state.mode = 'window' }
                     else { throw 'explicit capture mode required without a window selector' }
                     $state.once = $command.once -eq $true
+                    $state.videoBoxIntervalMs = if ($state.mode -eq 'window' -and -not $state.once -and $command.videoBoxIntervalMs -gt 0) {
+                        [math]::Max(5000, [math]::Min(120000, [int]$command.videoBoxIntervalMs))
+                    } else { 0 }
+                    $state.nextVideoBoxAt = 0
                     $state.fps = if ($command.fps) { [math]::Max(1, [math]::Min(30, [int]$command.fps)) } else { 8 }
                     $state.gridW = if ($command.grid) { [int]$command.grid[0] } else { 64 }
                     $state.gridH = if ($command.grid) { [int]$command.grid[1] } else { 36 }
@@ -1052,18 +1074,32 @@ while ($true) {
             $startedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
             if (Take-Sample) {
                 $grid = [Grabber]::GridFromSurface($state.gridW, $state.gridH)
-                $state.lastDiff = [Grabber]::Diff($state.previous, $grid, $state.tolerance)
-                $rows = [Grabber]::RowCounts($state.previous, $grid, $state.gridW, $state.gridH, $state.tolerance)
+                if ($null -eq $state.previous) {
+                    # First sample after a re-bind ('start', 'target_changed', 'idle'):
+                    # there is no baseline, so report a full change rather than letting
+                    # Diff() dereference a null previous grid (killed the sampler 2026-12-06).
+                    $state.lastDiff = 1.0
+                    $rows = @(for ($gy = 0; $gy -lt $state.gridH; $gy++) { $state.gridW })
+                } else {
+                    $state.lastDiff = [Grabber]::Diff($state.previous, $grid, $state.tolerance)
+                    $rows = [Grabber]::RowCounts($state.previous, $grid, $state.gridW, $state.gridH, $state.tolerance)
+                }
                 $back = if ($null -eq $state.previous2) { 1.0 } else { [Grabber]::Diff($state.previous2, $grid, $state.tolerance) }
                 $state.previous2 = $state.previous
                 $state.previous = $grid
                 $state.frames += 1
                 Publish-Transition
-                Emit (With-Provenance @{
+                $message = With-Provenance @{
                     ev = 'frame'; i = $state.frames; diff = [math]::Round($state.lastDiff, 4)
                     rows = @($rows); cols = $state.gridW; back = [math]::Round($back, 4)
                     ms = [int]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $startedAt)
-                })
+                }
+                if ($state.videoBoxIntervalMs -gt 0 -and $sampleClock.ElapsedMilliseconds -ge $state.nextVideoBoxAt) {
+                    $state.nextVideoBoxAt = $sampleClock.ElapsedMilliseconds + $state.videoBoxIntervalMs
+                    try { $message.density = [Convert]::ToBase64String([Grabber]::DensityFromSurface(64, 36)) }
+                    catch { $message.density = '' } # Optional inspection must never stop sampling.
+                }
+                Emit $message
             } else { Publish-Transition }
         } catch {
             $state.running = $false

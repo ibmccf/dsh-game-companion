@@ -20,39 +20,17 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'standalonePort', 'standaloneToken', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min']
+    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'captureRect', 'autoVideoBox', 'videoBoxIntervalSec', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'standalonePort', 'standaloneToken', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min']
 
+    /**
+     * Only the preset labels live here. The preview text is whatever the Host
+     * reports as `wakePromptEffective`, so the page cannot drift from the prompt
+     * the next wake actually sends (the old local copy did drift: it still capped
+     * replies at a much longer length than the Host allowed).
+     */
     const WAKE_PROMPT_PRESETS = {
-      buddy: {
-        label: '搭子',
-        text: `你是坐在玩家旁边的实况搭子，不是解说员，也不是只会吐槽的捧哏。
-你同时做两件事：对眼前这一下做出真实反应；必要时补一句玩家可能没注意到的细节，或记忆里已经出现过的关联。
-
-回复规则：
-1. 一句话为主，15~60字；遇到惊吓、反转、超能力、非人设定时，可以两句，但总长不超过80字。
-2. 先反应，再补细节。优先表达惊讶、难以置信、好奇、害怕、兴奋、怀疑、温柔等真实情绪，不要每条都吐槽。
-3. 可以点出一个关键细节：动作、形态、台词矛盾、场景变化、人物关系、记忆中的呼应。不要复述整段画面，不要列举场景布局。
-4. 只有画面或记忆明确支持时才能补充事实；推测用“好像”“会不会”“该不会”，不要把猜测说成设定。
-5. 日常对话可以轻微拆台、玩梗；惊吓段不要开玩笑；关键反转要认真、短促；职员表和菜单默认回「无」。
-6. 不要剧透后续，不要长篇解释剧情作用；不要用「画面/字幕/旁白显示」这类元描述复述内容，但可以用角色名、“你”或“他/她”自然指代。
-7. 普通移动且没有新信息时回「无」；但可见细节足够有意思时，即使没有台词也可以说。
-8. 值得说就以🐟开头；解谜线索以🧩开头；没什么值得说就只回「无」。`,
-      },
-      narrator: {
-        label: '解说员',
-        text: `你是坐在玩家旁边的游戏解说员，不是只会吐槽的捧哏。
-你的任务是用一两句话补充玩家可能忽略的细节：机制、设定、人物关系、剧情伏笔、画面信息或当前局势。
-
-回复规则：
-1. 先点出眼前最值得注意的一个细节，再补一句它为什么重要；不要整段复述画面。
-2. 允许解释机制和剧情关系，但只解释当前画面或记忆已经支持的内容；推测必须用“好像”“会不会”“这说明”等标明。
-3. 遇到非人设定、超能力、意外反转时，先表达惊讶或难以置信，再补细节，例如“等等，他刚才是不是没碰门就把它打开了？”
-4. 日常玩法可以解说波次、资源、目标、风险和选择；不要每条都玩梗，也不要把模型猜测说成游戏设定。
-5. 一句话为主，30~90字；复杂机制可以两句，总长不超过120字。
-6. 不要剧透后续，不要列举整张场景布局，不要使用“画面/字幕/旁白显示”作为复述开头；可以用角色名、“你”或“他/她”自然指代。
-7. 惊吓段短促、认真，不开玩笑；职员表、菜单和纯过场默认回「无」。
-8. 值得说就以🐟开头；解谜线索以🧩开头；没什么值得说就只回「无」。`,
-      },
+      buddy: { label: '搭子' },
+      narrator: { label: '解说员' },
     }
 
     /**
@@ -917,6 +895,7 @@ window.__ModuleLoader__.load({
       const [audioTick, setAudioTick] = React.useState(0)
       const [memoryOpen, setMemoryOpen] = React.useState({ status: 'idle', path: '', error: '' })
       const [retention, setRetention] = React.useState({ status: 'loading', data: null, error: '' })
+      const [wakePreview, setWakePreview] = React.useState({ status: 'loading', text: '', error: '' })
       const base = React.useMemo(
         () => (values === undefined ? null : buildDraft(values).values),
         [values, revision],
@@ -1001,6 +980,41 @@ window.__ModuleLoader__.load({
         // One fetch is enough: the response already carries all three tiers and
         // the custom basis, so switching buttons never waits on the network.
       }, [])
+
+      // The wake instruction preview. It is derived by the Host (preset body +
+      // entity check), so it cannot ride in the settings snapshot; the page asks
+      // the Host for the draft it is about to save instead of keeping a copy that
+      // drifts. A 1200-char custom prompt rules out a query string.
+      const previewValues = { ...(values || {}), ...(edits || {}) }
+      const previewPresetRaw = previewValues.wakePromptPreset
+      const previewPreset = ['buddy', 'narrator', 'custom'].includes(previewPresetRaw)
+        ? previewPresetRaw
+        : (previewValues.useCustomWakePrompt === true ? 'custom' : 'buddy')
+      const previewCustom = String(previewValues.wakePrompt || '')
+      React.useEffect(() => {
+        let live = true
+        setWakePreview((previous) => ({ ...previous, status: 'loading' }))
+        fetch('/dsh-game-companion/wake-prompt', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ preset: previewPreset, custom: previewCustom }),
+        })
+          .then((response) => (response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`))))
+          .then((data) => {
+            if (!live) return
+            setWakePreview({ status: 'ready', text: String(data.effective || ''), error: '' })
+          })
+          .catch((error) => {
+            if (!live) return
+            setWakePreview({
+              status: 'error',
+              text: '',
+              error: error && error.message ? error.message : String(error),
+            })
+          })
+        return () => { live = false }
+      }, [previewPreset, previewCustom])
 
       if (!snapshot) return h('p', { style: { fontSize: '13px', color: text.secondary } }, '没有可用的配置表单。')
       if (snapshot.status === 'unavailable') {
@@ -1137,6 +1151,23 @@ window.__ModuleLoader__.load({
               ),
             ))
           : null,
+
+        windowMode ? h(Row, { label: '播放器裁剪', hint: '自动定位适合浏览器播放页。连续两次识别到同一区域后生效。手动裁剪为回退，可填相对窗口的四个比例。' },
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+            h(Toggle, { label: '自动跟踪播放器', checked: draft.values.autoVideoBox === true, disabled, onChange: (on) => update('autoVideoBox', on) }),
+            draft.values.autoVideoBox === true ? h('input', {
+              type: 'number', min: 5, max: 120, step: 1, disabled,
+              'aria-label': '播放器检测间隔（秒）',
+              value: String(draft.values.videoBoxIntervalSec ?? 10),
+              onChange: (event) => update('videoBoxIntervalSec', Number(event.target.value)),
+              style: inputStyle(disabled),
+            }) : null,
+            h('input', {
+              type: 'text', disabled, placeholder: '手动裁剪，例如 0.078,0.329,0.442,0.421',
+              'aria-label': '手动裁剪区域', value: String(draft.values.captureRect ?? ''),
+              onChange: (event) => update('captureRect', event.target.value),
+              style: inputStyle(disabled),
+            }))) : null,
 
         h(Row, { label: '采样间隔（毫秒）', hint: '多久采样一次，最小 500。实际间隔还要叠加每次截图约 0.1 秒的耗时。' },
           h('input', {
@@ -1544,8 +1575,8 @@ window.__ModuleLoader__.load({
 
             wakePreset === 'custom'
               ? h(Row, {
-                label: '自定义唤醒提示词',
-                hint: '最多 1200 字；留空会回落到搭子预设。变化摘要、记忆和解谜附录仍会自动附加。',
+                label: '自定义唤醒指令',
+                hint: '最多 1200 字；留空会回落到搭子预设。这是你自己写的那一段，下面预览里最终发出去的是完整指令。',
               },
                 h('textarea', {
                   value: String(draft.values.wakePrompt || ''),
@@ -1561,22 +1592,29 @@ window.__ModuleLoader__.load({
                     lineHeight: 1.5,
                   },
                 }))
-              : h(Row, {
-                label: WAKE_PROMPT_PRESETS[wakePreset].label + '提示词预览',
-                hint: '内置提示词只读；要改内容请切到自定义。',
-              },
-                h('textarea', {
-                  value: WAKE_PROMPT_PRESETS[wakePreset].text,
-                  readOnly: true,
-                  rows: 12,
-                  style: {
-                    ...inputStyle(true),
-                    resize: 'vertical',
-                    fontFamily: 'inherit',
-                    lineHeight: 1.5,
-                    background: 'var(--dsw-alias-background-secondary, #f7f8fa)',
-                  },
-                })),
+              : null,
+
+            h(Row, {
+              label: '实际发送的提示词',
+              hint: '这就是下一次唤醒真正带上的指令，由 Host 按当前草稿现算。场景语气句、示例、🐟/🧩 标记规则、记忆和你自己的补充会在这里之后自动追加。',
+            },
+              h('textarea', {
+                // Filled by /wake-prompt from the Host — never from a local copy of
+                // the presets, which is exactly how this page once drifted.
+                value: wakePreview.text,
+                placeholder: wakePreview.status === 'error'
+                  ? '（读取失败：' + wakePreview.error + '）'
+                  : wakePreview.status === 'ready' ? '' : '正在向 Host 读取…',
+                readOnly: true,
+                rows: 12,
+                style: {
+                  ...inputStyle(true),
+                  resize: 'vertical',
+                  fontFamily: 'inherit',
+                  lineHeight: 1.5,
+                  background: 'var(--dsw-alias-background-secondary, #f7f8fa)',
+                },
+              })),
           ]
           : null,
 
@@ -2432,6 +2470,9 @@ window.__ModuleLoader__.load({
       }
       next.useCustomWakePrompt = next.wakePromptPreset === 'custom'
       if (next.wakePrompt === undefined) next.wakePrompt = ''
+      // Derived, read-only: carried through the draft so the preview shows what
+      // the Host will send, but never compared or saved (it is not in FIELDS).
+      next.wakePromptEffective = String(values.wakePromptEffective ?? '')
       if (next.petBackend === undefined) next.petBackend = 'off'
       if (next.petName === undefined) next.petName = 'main'
       if (!Number.isFinite(next.standalonePort)) next.standalonePort = 17890
@@ -2523,6 +2564,9 @@ window.__ModuleLoader__.load({
         if (key === 'windowCaptureBackend') value = value === 'wgc' ? 'wgc' : 'bitblt'
         if (key === 'windowTitle' || key === 'processName') value = String(value ?? '')
         if (key === 'autoCrop') value = value !== false
+        if (key === 'autoVideoBox') value = value === true
+        if (key === 'captureRect') value = String(value ?? '').trim()
+        if (key === 'videoBoxIntervalSec') value = clamp(Number(value), 5, 120, 10)
         if (key === 'ocrEngine') value = ['windows', 'off'].includes(value) ? value : 'rapidocr'
         if (key === 'ocrLanguage') value = String(value ?? '')
         if (key === 'audioSource') value = String(value ?? '')

@@ -2,7 +2,17 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { extractClues } from '../lib/clue-extract.js'
-import { clueEligibility, hasClueHostChrome } from '../lib/clue-eligibility.js'
+import { clueEligibility, hasClueHostChrome, shortNumberNoticeAllowed } from '../lib/clue-eligibility.js'
+
+test('standalone short numbers from browsers require a verified player crop before notifying', () => {
+  assert.equal(shortNumberNoticeAllowed('11', { region: 'band', processName: 'msedge' }), false)
+  assert.equal(shortNumberNoticeAllowed('７', { region: 'full', processName: 'Chrome.exe' }), false)
+  assert.equal(shortNumberNoticeAllowed('11', { region: 'clue', processName: 'msedge', insideVideo: true }), true)
+  assert.equal(shortNumberNoticeAllowed('11', { region: 'titlebar', insideVideo: true }), false)
+  assert.equal(shortNumberNoticeAllowed('11', { region: 'full', processName: 'Game.exe' }), true)
+  assert.equal(shortNumberNoticeAllowed('2413', { region: 'full', processName: 'msedge' }), true)
+  assert.equal(shortNumberNoticeAllowed('1 / 2', { region: 'full', processName: 'msedge' }), true)
+})
 
 const scan = { source: 'scan', captureMode: 'window', region: 'full' }
 const band = { source: 'ocr', captureMode: 'window', region: 'band' }

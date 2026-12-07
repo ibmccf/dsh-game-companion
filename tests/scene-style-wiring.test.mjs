@@ -24,5 +24,9 @@ test('credits and menus suppress wake and banter', () => {
 test('revelation style is appended to the wake instruction', () => {
   assert.match(source, /sceneKind === 'revelation'/)
   assert.match(source, /const sceneStyle = classifyScene\(/)
-  assert.match(source, /const instruction = \(selectedInstruction !== '' \? selectedInstruction : defaultInstruction\) \+ ' ' \+ sceneStyle/)
+  // The instruction is built from the same string the config page previews, so
+  // page text stays a prefix of what the wake actually sends.
+  assert.match(source, /const instructionBase = selectedInstruction !== '' \? wakePromptEffective\(\)/)
+  assert.match(source, /const instruction = instructionBase \+ ' ' \+ sceneStyle/)
+  assert.doesNotMatch(source, /instruction \+ '\\n' \+ VISUAL_ENTITY_CHECK/)
 })

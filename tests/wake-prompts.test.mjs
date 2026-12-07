@@ -1,7 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
 import {
+  VISUAL_ENTITY_CHECK,
   WAKE_PROMPT_PRESETS,
+  effectiveWakePrompt,
   resolveWakePrompt,
   resolveWakePromptPreset,
 } from '../lib/wake-prompts.js'
@@ -30,4 +36,23 @@ test('invalid preset falls back to buddy unless legacy custom is enabled', () =>
   assert.equal(resolveWakePromptPreset('unknown'), 'buddy')
   assert.equal(resolveWakePromptPreset('unknown', true), 'custom')
   assert.equal(resolveWakePrompt({ preset: 'unknown' }), WAKE_PROMPT_PRESETS.buddy.text)
+})
+
+test('effective prompt is the preset plus the entity check, for every preset', () => {
+  for (const preset of ['buddy', 'narrator']) {
+    assert.equal(effectiveWakePrompt({ preset }), WAKE_PROMPT_PRESETS[preset].text + '\n' + VISUAL_ENTITY_CHECK)
+  }
+  assert.equal(effectiveWakePrompt({ preset: 'custom', custom: '只说这类改动。' }), '只说这类改动。\n' + VISUAL_ENTITY_CHECK)
+  // An empty custom still resolves to buddy, exactly like the wake composer.
+  assert.equal(effectiveWakePrompt({ preset: 'custom', custom: '  ' }), WAKE_PROMPT_PRESETS.buddy.text + '\n' + VISUAL_ENTITY_CHECK)
+  assert.equal(effectiveWakePrompt({ preset: 'buddy', extra: '  ' }), WAKE_PROMPT_PRESETS.buddy.text)
+})
+
+test('the config page previews the Host string instead of its own preset copy', () => {
+  const here = dirname(fileURLToPath(import.meta.url))
+  const client = readFileSync(join(here, '..', 'client', 'client.js'), 'utf8')
+  assert.match(client, /wakePromptEffective/)
+  // The stale copy that drifted from the Host told the player "15~60字".
+  assert.doesNotMatch(client, /15~60字/)
+  assert.doesNotMatch(client, /30~90字/)
 })

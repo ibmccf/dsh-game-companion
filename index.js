@@ -64,7 +64,7 @@ import {
   upsertThread,
 } from './lib/memory.js'
 import { createSelfEchoRing, isSelfEcho } from './lib/echo.js'
-import { clueEligibility, hasClueHostChrome } from './lib/clue-eligibility.js'
+import { clueEligibility, hasClueHostChrome, shortNumberNoticeAllowed } from './lib/clue-eligibility.js'
 import { cleanMemorySpace, memorySpaceFromVideoTitle } from './lib/memory-space.js'
 import { isClueLine, isFormatNoise, isHostUi } from './lib/text-filters.js'
 import { createCandidateTracker } from './lib/proper-noun.js'
@@ -124,8 +124,9 @@ import {
 import { isScareMuted, isScareSound, isScareVoice, noteScare, pickScareReactionLine, scareReactionAllowed, tensionFromAudio } from './lib/scare.js'
 import { SCARE_FRAME_WINDOW_MS, createScareGate } from './lib/scare-gate.js'
 import { deliveryTag, formatSpeechBlock, normalizeWakeReply } from './lib/wake-input.js'
-import { WAKE_PROMPT_PRESETS, resolveWakePrompt, resolveWakePromptPreset } from './lib/wake-prompts.js'
+import { effectiveWakePrompt, VISUAL_ENTITY_CHECK, WAKE_PROMPT_PRESETS, resolveWakePrompt, resolveWakePromptPreset } from './lib/wake-prompts.js'
 import { resolveCaptureRect } from './lib/capture-rect.js'
+import { findBox, fractionsOf, nextRelocation } from './lib/video-box.js'
 import {
   DEFAULT_FRAME_BYTES,
   RETENTION_CUSTOM,
@@ -286,8 +287,14 @@ export const Config = z === undefined
     /** 'x,y,w,h' relative to the capture; wins over the two fractions when set. */
     ocrBandRect: z.string().default('').volatile(),
     /** 'x,y,w,h' relative to the capture, used for every saved frame: crop to the
-     *  video area so page chrome and a floating pet panel never reach the model. */
+     *  video area so page chrome and a floating pet panel never reach the model.
+     *  Pixels are anchored to one window size; fractions (0–1) are recomputed per
+     *  frame and survive a resize or a DPI change. */
     captureRect: z.string().default('').volatile(),
+    /** Automatically relocate the video rectangle inside a changing browser layout. */
+    autoVideoBox: z.boolean().default(false).volatile(),
+    /** How often to inspect a coarse color grid for a moved video box (5–120 s). */
+    videoBoxIntervalSec: z.number().default(10).volatile(),
     /** Process names whose windows are painted black in every frame and OCR band.
      *  Off by default: the desktop-pet panel is mostly transparent, so painting
      *  its whole rect black would erase real picture. Crop with captureRect
@@ -685,7 +692,9 @@ const CONFIG_PARAMETERS = {
     ocrBandTop: { type: 'number', description: 'OCR band top edge as a fraction of the capture (0–1). Default 0.55.' },
     ocrBandBottom: { type: 'number', description: 'OCR band bottom edge as a fraction of the capture (0–1). Default 0.9.' },
     ocrBandRect: { type: 'string', description: "'x,y,w,h' OCR band relative to the capture; wins over the fractions when set." },
-    captureRect: { type: 'string', description: "'x,y,w,h' crop applied to every saved frame (the video area). Empty keeps the whole window." },
+    captureRect: { type: 'string', description: "'x,y,w,h' crop applied to every saved frame (the video area). Pixels (0,0,900,500) are anchored to one window size and rescaled after a resize; fractions (0.078,0.329,0.442,0.421) are recomputed per frame and never go stale. Empty keeps the whole window." },
+    autoVideoBox: { type: 'boolean', description: 'Find the largest player-like rectangle in the window and move captureRect after it is seen in two consecutive checks. Useful when page layout or scroll changes.' },
+    videoBoxIntervalSec: { type: 'number', description: 'Seconds between low-resolution player-box checks while watching (5–120). Default 10.' },
     maskWindows: { type: 'string', description: "Comma-separated process/title names painted black in every frame. Empty by default: the desktop-pet panel is mostly transparent, so crop with captureRect instead." },
     lockWindow: { type: 'boolean', description: 'Sample one window handle until it disappears instead of re-matching the window every frame.' },
     wakeSpeechSec: { type: 'number', description: 'How many seconds of recent speech ride in front of a wake (5–120).' },
@@ -1253,14 +1262,16 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
-   * Validity state of the static pixel crop.
+   * Validity state of the `captureRect` crop.
    *
-   * `captureRect` is measured against one window size; after a resize the same
-   * numbers would silently crop the wrong slice, so the guard in
-   * lib/capture-rect.js drops it and records why. `status`/`note` surface in
-   * `game_watch status`.
+   * A fraction is recomputed from the current capture size on every call, so it
+   * follows a resize and a DPI change. A pixel rect is anchored to the size it
+   * was measured at and rescaled when the window changes; only a result too
+   * small to use is dropped, and the note says why. `status`/`note` surface in
+   * `game_watch status`, and the first rescale of a size change is logged once.
    */
   const captureScope = createCaptureProvenance()
+  const videoBoxState = { confirmed: null, pending: null, verified: false }
   const factTracker = createFactTracker()
   const scareGate = createScareGate()
   const sceneEvidence = createSceneEvidence()
@@ -1280,6 +1291,65 @@ export function apply(ctx, rawConfig) {
   const captureToken = () => captureScope.token()
   const captureValid = (token = captureToken()) => watcher.running && captureScope.valid(token)
   const captureAccepted = (meta, token) => watcher.running && captureScope.accepts(meta, token)
+
+  const autoVideoBox = () => readOption(config, 'autoVideoBox', false) === true
+  const videoBoxIntervalMs = () => Math.round(numberOption(readOption(config, 'videoBoxIntervalSec', 10), 5, 120, 10) * 1000)
+
+  function resetVideoBox() {
+    Object.assign(videoBoxState, { confirmed: null, pending: null, verified: false })
+  }
+
+  function observeVideoBox(frame) {
+    if (!autoVideoBox() || frame.sourceMode !== 'window' || typeof frame.density !== 'string') return false
+    const gw = 64
+    const gh = 36
+    const cells = Buffer.from(frame.density, 'base64')
+    const previous = videoBoxState.confirmed
+    const box = findBox({ cells, gw, gh, previous, sourceWidth: frame.sourceW, sourceHeight: frame.sourceH })
+    const detected = box ? fractionsOf(box, gw, gh) : null
+    const next = nextRelocation({ detected, confirmed: previous, pending: videoBoxState.pending })
+    const { confirmed, pending, changed } = next
+    Object.assign(videoBoxState, { confirmed, pending, verified: Boolean(detected && confirmed && !pending) })
+    if (!changed) return false
+    const oldBands = watcher.ocrBands
+    watcher.ocrBands = []
+    for (const band of oldBands) {
+      if (!watcher.pinnedFrames.has(band.path)) void rm(band.path, { force: true }).catch(() => {})
+    }
+    void appendDecision({ t: Date.now(), kind: 'video-box',
+      action: previous ? 'relocated' : 'locked',
+      rect: confirmed, sampleId: frame.sampleId })
+    return true
+  }
+
+  /** Convert a normalized box into the current frame's native pixel rect. */
+  function activeVideoRect(size = agentState.dimension) {
+    const box = videoBoxState.confirmed
+    if (!autoVideoBox() || !box || !size?.width || !size?.height) return null
+    const x = Math.round(box[0] * size.width)
+    const y = Math.round(box[1] * size.height)
+    const w = Math.min(size.width - x, Math.round(box[2] * size.width))
+    const h = Math.min(size.height - y, Math.round(box[3] * size.height))
+    return w > 8 && h > 8 ? [x, y, w, h] : null
+  }
+
+  function isInsideVideoRect(rect) {
+    const video = activeVideoRect()
+    if (!videoBoxState.verified || !video || !rect) return false
+    const [x, y, w, h] = rect
+    const [left, top, width, height] = video
+    return x >= left && y >= top && x + w <= left + width && y + h <= top + height
+  }
+
+  /** Use the player box when available; otherwise use the user's static rect. */
+  function resolvedCaptureRect(size = agentState.dimension) {
+    const fallback = resolveCaptureRect({ rectString: String(readOption(config, 'captureRect', '')).trim(),
+      size, anchor: captureRectState.anchor })
+    const dynamic = activeVideoRect(size)
+    if (dynamic) return { rect: dynamic, anchor: fallback.anchor, status: 'active',
+      note: '播放器自动裁剪 ' + dynamic.join(',') }
+    return fallback
+  }
 
   /** Remove companion-authored messages that are still waiting in the inbox. */
   function removeQueuedCompanionMessages() {
@@ -1381,6 +1451,10 @@ export function apply(ctx, rawConfig) {
       if (before.status !== 'ok') watcher.error = ''
     }
     if (!changed) return
+    videoBoxState.pending = null
+    videoBoxState.verified = false
+    if (state.status === 'ok' && (agentState.hwnd !== state.hwnd || agentState.pid !== state.pid
+      || agentState.title !== state.title)) resetVideoBox()
     clearCaptureInputs()
     if (state.status !== 'ok') {
       // No usable source right now: drop this frame's inputs and keep automatic
@@ -1399,7 +1473,10 @@ export function apply(ctx, rawConfig) {
       agentState.pid = state.pid
       if (changedTarget) {
         factTracker.clear()
-        resetCaptureRectAnchor()
+        // The configured numbers did not change, so the measurement reference
+        // must not either: a pixel rect is rescaled from it, and a fraction
+        // ignores it. Re-anchoring here would silently apply old numbers to a
+        // differently sized window after a retitle.
         hudAnchor = null
         const oldTitle = agentState.title
         agentState.title = state.title
@@ -1414,13 +1491,37 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  const captureRectState = { anchor: null, status: 'off', note: '' }
+  const captureRectState = { anchor: null, status: 'off', note: '', loggedNote: '' }
 
-  /** Re-anchor after a fresh start: the window may have moved or resized. */
+  /** Drop the measurement reference: the configured rect itself changed. */
   function resetCaptureRectAnchor() {
     captureRectState.anchor = null
     captureRectState.status = 'off'
     captureRectState.note = ''
+    captureRectState.loggedNote = ''
+  }
+
+  /**
+   * Record a resolved crop state, logging the first rescale of a size change.
+   *
+   * The note changes only when the window size (or a failure) changes, so the
+   * log gets one line per resize instead of one per frame. Fractions produce no
+   * note and therefore never log.
+   */
+  function noteCaptureRect(resolved) {
+    captureRectState.anchor = resolved.anchor
+    captureRectState.status = resolved.status
+    captureRectState.note = resolved.note
+    if (resolved.scaled !== true || resolved.note === captureRectState.loggedNote) return
+    captureRectState.loggedNote = resolved.note
+    void appendDecision({
+      t: Date.now(),
+      kind: 'capture-rect',
+      action: 'rescaled',
+      anchor: resolved.anchor,
+      size: agentState.dimension,
+      rect: resolved.rect,
+    })
   }
 
   /** Save the agent's newest frame into the frames directory. */
@@ -1433,16 +1534,8 @@ export function apply(ctx, rawConfig) {
     const size = dimension && dimension.width > 0 && dimension.height > 0
       ? { width: dimension.width, height: dimension.height }
       : null
-    const resolved = resolveCaptureRect({
-      rectString: local ? '' : String(readOption(config, 'captureRect', '')).trim(),
-      size,
-      anchor: local ? null : captureRectState.anchor,
-    })
-    if (!local) {
-      captureRectState.anchor = resolved.anchor
-      captureRectState.status = resolved.status
-      captureRectState.note = resolved.note
-    }
+    const resolved = local ? resolveCaptureRect({ size }) : resolvedCaptureRect(size)
+    if (!local) noteCaptureRect(resolved)
     const saved = resolved.rect === null
       ? await agent.save(path, maxWidth, autoCropOption(), { sampleId })
       : await agent.save(path, maxWidth, false, { rect: resolved.rect, sampleId })
@@ -1539,7 +1632,7 @@ export function apply(ctx, rawConfig) {
    *
    * @returns {string[]} the lines actually accepted, oldest first
    */
-  function recordOcrLines(lines, at, label = 'band', frame = '') {
+  function recordOcrLines(lines, at, label = 'band', frame = '', insideVideo = false) {
     if (!captureValid()) return []
     if (hasClueHostChrome(lines)) {
       if (puzzleMode()) noteSuppress('ocr', 'host-chrome')
@@ -1556,7 +1649,7 @@ export function apply(ctx, rawConfig) {
       // format noise for the subtitle channel, exactly as before; it is only the
       // copy that survives, so the watch input stays byte-identical.
       if (puzzleMode() && (isClueLine(text) || eligibility.clues.some((clue) => clue.kind === 'date' && clue.value === text))) {
-        recordClueLine(text, at, label, typeof raw.score === 'number' ? raw.score : 0, { frame, eligibility })
+        recordClueLine(text, at, label, typeof raw.score === 'number' ? raw.score : 0, { frame, eligibility, insideVideo })
       }
       // World model: a known room name in the line is evidence for "here". This
       // is additive and gated; it never changes the subtitle verdict.
@@ -1896,7 +1989,7 @@ export function apply(ctx, rawConfig) {
         text: text.slice(0, 80),
         values: clues.map((clue) => clue.value).join('/').slice(0, 80),
       })
-      maybePuzzleNotify(clues, text)
+      maybePuzzleNotify(clues, options.insideVideo)
     }
   }
 
@@ -1948,7 +2041,7 @@ export function apply(ctx, rawConfig) {
       evId,
       values: created.map((clue) => clue.value).join('/').slice(0, 160),
     })
-    maybePuzzleNotify(created, text)
+    maybePuzzleNotify(created)
   }
 
   /** Record one suppressed watch action; nothing is ever dropped silently. */
@@ -2065,7 +2158,7 @@ export function apply(ctx, rawConfig) {
     if (typeof winner.onSent === 'function') winner.onSent()
   }
 
-  function maybePuzzleNotify(clues, text) {
+  function maybePuzzleNotify(clues, insideVideo = false) {
     if (!puzzleMode() || clues.length === 0) return
     if (!watcher.running) return
     const now = Date.now()
@@ -2087,6 +2180,10 @@ export function apply(ctx, rawConfig) {
       return
     }
     const values = clues.map((clue) => clue.value).slice(0, 4).join(' / ')
+    if (!shortNumberNoticeAllowed(values, { region: clues[0].band, processName: captureScope.snapshot().proc, insideVideo })) {
+      noteSuppress('puzzle-notice', 'short-number-ui-or-unverified')
+      return
+    }
     const evidenceIds = [...new Set(clues.map((clue) => clue.evId).filter(Boolean))]
     const digest = puzzleDigestCache !== '' ? puzzleDigestCache : ''
     const recent = watcher.puzzle.clues.slice(-6)
@@ -2107,7 +2204,7 @@ export function apply(ctx, rawConfig) {
     const frame = evidenceIds.map((id) => evidence.get(id)).find((item) => item?.frame && item.source !== 'asr' && now >= item.t && now - item.t < PUZZLE_NOTICE_FRAME_MAX_AGE_MS)
     const frameIsFresh = Boolean(frame)
     const frameAge = frame ? now - frame.t : null
-    const textWithImage = textOut + '\n（已附线索来源画面。）'
+    const textWithImage = textOut + '\n' + VISUAL_ENTITY_CHECK + '\n（已附线索来源画面。）'
     requestNotice({
       kind: 'puzzle-notice',
       text: textOut,
@@ -2214,12 +2311,14 @@ export function apply(ctx, rawConfig) {
     const dir = framesDir()
     await mkdir(dir, { recursive: true })
     const path = join(dir, `ocr-band-${Date.now()}-${Math.random().toString(16).slice(2, 6)}.png`)
-    const band = await agent.saveBand(path, bandOptions())
+    const options = bandOptions()
+    const insideVideo = isInsideVideoRect(options.rect)
+    const band = await agent.saveBand(path, options)
     if (!captureAccepted(band, token) || band.ok !== true) {
       if (band?.ok) await rm(path, { force: true }).catch(() => {})
       return null
     }
-    const captured = { path, at: band.sampledAt, capture: band }
+    const captured = { path, at: band.sampledAt, capture: band, insideVideo }
     watcher.ocrBands.push(captured)
     while (watcher.ocrBands.length > keepOcrBands()) {
       const dropped = watcher.ocrBands.shift()
@@ -2279,7 +2378,7 @@ export function apply(ctx, rawConfig) {
         return {
           text: normalizeText(line && line.text !== undefined ? line.text : ''),
           score: line && typeof line.score === 'number' ? line.score : 0,
-          bandAt: chosen[index].at, bandPath: chosen[index].path,
+          bandAt: chosen[index].at, bandPath: chosen[index].path, insideVideo: chosen[index].insideVideo,
         }
       })
       batched = true
@@ -2288,7 +2387,7 @@ export function apply(ctx, rawConfig) {
       watcher.error = error instanceof Error ? error.message : String(error)
       if (!captureValid(token)) return []
       const ocr = await ocrSavedRegion(current.path)
-      lines = ocr.map((line) => ({ ...line, bandAt: at, bandPath: current.path }))
+      lines = ocr.map((line) => ({ ...line, bandAt: at, bandPath: current.path, insideVideo: current.insideVideo }))
     }
     if (!captureValid(token)) return []
     const usable = lines.filter((line) => line.text.length > 0 && (line.score === undefined || line.score >= 0.5))
@@ -2301,7 +2400,7 @@ export function apply(ctx, rawConfig) {
     const accepted = []
     for (const when of [...groups.keys()].sort((left, right) => left - right)) {
       const group = groups.get(when)
-      accepted.push(...recordOcrLines(group, when, batched ? 'band' : 'band-single', group[0].bandPath))
+      accepted.push(...recordOcrLines(group, when, batched ? 'band' : 'band-single', group[0].bandPath, group[0].insideVideo))
     }
     return accepted
   }
@@ -2412,7 +2511,7 @@ export function apply(ctx, rawConfig) {
    * size reported at start(); the fraction form is already in this shape.
    */
   function bandFractionRect() {
-    const band = bandOptions()
+    const band = bandOptions({ local: true })
     if (Array.isArray(band.rect)) {
       const dimension = agentState.dimension || {}
       const width = Number(dimension.width) || 0
@@ -3165,7 +3264,7 @@ export function apply(ctx, rawConfig) {
    * player's control strip out of the band, which is what fed 「字草/字莫/倍速
    * 字幕1」 back as if it were dialogue.
    */
-  function bandOptions() {
+  function bandOptions({ local = false } = {}) {
     const rect = String(readOption(config, 'ocrBandRect', '')).trim()
     if (/^\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*\d+$/.test(rect)) {
       const [x, y, w, h] = rect.split(',').map((value) => Math.round(Number(value)))
@@ -3173,7 +3272,16 @@ export function apply(ctx, rawConfig) {
     }
     const top = numberOption(readOption(config, 'ocrBandTop', 0.55), 0, 1, 0.55)
     const bottom = numberOption(readOption(config, 'ocrBandBottom', 0.9), 0, 1, 0.9)
-    return { top: Math.min(top, bottom - 0.05), bottom: Math.max(bottom, top + 0.05), maxWidth: 1280 }
+    const floor = Math.max(0, Math.min(top, bottom - 0.05))
+    const ceiling = Math.min(1, Math.max(bottom, top + 0.05))
+    const video = local ? null : activeVideoRect()
+    if (video) {
+      const [x, y, w, h] = video
+      const start = Math.round(h * floor)
+      const end = Math.round(h * ceiling)
+      if (end - start >= 8) return { rect: [x, y + start, w, end - start], maxWidth: 1280 }
+    }
+    return { top: floor, bottom: ceiling, maxWidth: 1280 }
   }
 
   /**
@@ -3612,6 +3720,7 @@ export function apply(ctx, rawConfig) {
       windowTitle: String(key('windowTitle') || ''),
       processName: String(key('processName') || ''),
       captureRect: String(key('captureRect') || ''),
+      autoVideoBox: autoVideoBox(), videoBoxIntervalSec: videoBoxIntervalMs() / 1000,
       ocrBandRect: String(key('ocrBandRect') || ''),
       lockWindow: key('lockWindow') !== false,
       petBackend: String(key('petBackend') || ''),
@@ -3630,6 +3739,7 @@ export function apply(ctx, rawConfig) {
       autoNotify: key('autoNotify') === true || key('autoNotify') === 'on',
       wakePromptPreset: wakePromptPreset(),
       wakePrompt: customWakePrompt(),
+      wakePromptEffective: wakePromptEffective(),
       notifyMinGapMs: key('notifyMinGapMs'),
       notifyUnlimited: key('notifyUnlimited') === true,
       notifyMaxPer10Min: key('notifyMaxPer10Min'),
@@ -3708,7 +3818,7 @@ export function apply(ctx, rawConfig) {
       return '全屏采集会把本窗口、桌宠和任务栏一起拍进去；换窗口模式或填 captureRect 可以避免。'
     }
     if (String(readOption(config, 'captureRect', '')).trim() === '') {
-      return '未设置 captureRect：桌宠气泡会被拍进画面，并可能在下一轮被 OCR 当成台词。'
+      return '未设置 captureRect：桌宠气泡会被拍进画面，并可能在下一轮被 OCR 当成台词。可以填比例，如 0.078,0.329,0.442,0.421。'
     }
     return ''
   }
@@ -4682,6 +4792,18 @@ export function apply(ctx, rawConfig) {
   const useCustomWakePrompt = () => wakePromptPreset() === 'custom'
   const customWakePrompt = () => String(readOption(config, 'wakePrompt', '')).trim().slice(0, 1200)
   const wakePrompt = () => resolveWakePrompt({ preset: wakePromptPreset(), custom: customWakePrompt(), useCustom: legacyUseCustomWakePrompt() })
+  /**
+   * The instruction text the next wake will actually carry, before the runtime
+   * additions (scene-style sentence, few-shot pair, marker rule, memory digest).
+   * The configuration page shows this exact string, so the page and the wake
+   * cannot drift apart again — the page used to keep its own copy of the presets.
+   */
+  const wakePromptEffective = () => effectiveWakePrompt({
+    preset: wakePromptPreset(),
+    custom: customWakePrompt(),
+    useCustom: legacyUseCustomWakePrompt(),
+    extra: VISUAL_ENTITY_CHECK,
+  })
   // 0 means "no minimum interval": clearing the box in the config page is not
   // silently turned back into 45 seconds.
   const notifyMinGapMs = () => Math.round(numberOption(readOption(config, 'notifyMinGapMs', 45000), 0, 3600000, 45000))
@@ -4949,7 +5071,7 @@ export function apply(ctx, rawConfig) {
     // 事件标题，第二段补细节") produced picture-observation reports instead of a
     // companion sitting next to the player; the few-shot pair anchors the tone.
     const defaultInstruction = '你是坐在玩家旁边的看剧搭子，不是解说员，也不是复盘作者。'
-      + '只说当下这一下的反应：一句话，16~24字，硬上限28字；'
+      + '只说当下这一下的反应：一句话，尽量少于24字，硬上限28字；'
       + '禁止复述台词或画面内容、禁止解释人物心理和剧情作用、禁止列举外观和场景布局、禁止使用「画面/旁白/字幕/主播/主角」这类词；'
       + '台词后面括号里的「害怕·喊」是听出来的语气，用来决定你怎么说，不要把括号念出来；'
       + '优先吐槽、玩梗、短问句、轻微拆台；没把握就只回「无」。'
@@ -4963,7 +5085,11 @@ export function apply(ctx, rawConfig) {
       audio: watcher.lastAudioTag,
       tension: watcher.puzzle.tension,
     }).style
-    const instruction = (selectedInstruction !== '' ? selectedInstruction : defaultInstruction) + ' ' + sceneStyle
+    // The configuration page previews exactly this string, then the scene-style
+    // sentence and the few-shot pair are appended at send time — page text is a
+    // prefix of the real instruction, so the two cannot drift apart.
+    const instructionBase = selectedInstruction !== '' ? wakePromptEffective() : defaultInstruction + '\n' + VISUAL_ENTITY_CHECK
+    const instruction = instructionBase + ' ' + sceneStyle
     const prefix = '[肥鱼实况] ' + bits.join('；') + '。'
     // The dialogue itself, newest last. Timestamps let the model tie a line to
     // the picture it is looking at, and 48 chars per line keeps the prompt small.
@@ -4989,11 +5115,11 @@ export function apply(ctx, rawConfig) {
       ? ''
       : '（第一次见到的专有名词候选：' + freshNouns.map((candidate) => candidate.term).join('、')
         + '。先用 game_memory action=candidates 看它出现的原句，确认是人名/地名再记；普通词不要记。）'
-    const text = memo + prefix + speechBlock + instruction + fewShot + markerRule + memoryHint + nounBlock
+    const text = memo + prefix + speechBlock + instruction + '\n' + fewShot + markerRule + memoryHint + nounBlock
     // With a frame attached the model does not need the game_look round trip.
     // The note goes last so it wins over a custom instruction that still says
     // "call game_look first".
-    const textWithImage = memo + prefix + speechBlock + instruction + fewShot + '（本条消息已附图，直接看，不必再调 game_look。）' + markerRule + memoryHint + nounBlock
+    const textWithImage = memo + prefix + speechBlock + instruction + '\n' + fewShot + '（本条消息已附图，直接看，不必再调 game_look。）' + markerRule + memoryHint + nounBlock
     // Overlay appendix: appended after the untouched watch contract, trimmed by
     // its own budget. With the overlay off this is '' and the prompt is exactly
     // the historical string.
@@ -5673,17 +5799,26 @@ export function apply(ctx, rawConfig) {
     const region = puzzleClueRegion()
     const rect = /^\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*\d+$/.test(region) ? region.split(',').map(Number) : null
     let saved
-    if (region === 'band') saved = await agent.saveBand(path, bandOptions())
-    else if (rect) saved = await agent.save(path, maxWidth, false, { rect })
-    else {
-      const crop = resolveCaptureRect({ rectString: String(readOption(config, 'captureRect', '')).trim(),
-        size: agentState.dimension, anchor: captureRectState.anchor })
+    let insideVideo = false
+    if (region === 'band') {
+      const options = bandOptions()
+      insideVideo = isInsideVideoRect(options.rect)
+      saved = await agent.saveBand(path, options)
+    } else if (rect) {
+      insideVideo = isInsideVideoRect(rect)
+      saved = await agent.save(path, maxWidth, false, { rect })
+    } else {
+      const crop = resolvedCaptureRect()
+      insideVideo = isInsideVideoRect(crop.rect)
+      // Keep the anchor/status shared with the frame path: whichever resolves
+      // first must record the size a pixel rect was measured at.
+      noteCaptureRect(crop)
       if (crop.rect && crop.status === 'active') saved = await agent.save(path, maxWidth, false, { rect: crop.rect })
       else if (crop.status !== 'off') return null
       else saved = await agent.save(path, maxWidth, autoCropOption())
     }
     if (!saved || saved.ok !== true) return null
-    return { path, lines: await ocrSavedRegion(path, puzzleOcrEnhance()), capture: saved }
+    return { path, lines: await ocrSavedRegion(path, puzzleOcrEnhance()), capture: saved, insideVideo }
   }
 
   async function ocrSavedRegion(path, enhance = false) {
@@ -5740,7 +5875,7 @@ export function apply(ctx, rawConfig) {
       if (!scanned || !captureAccepted(scanned.capture, token) || hasClueHostChrome(scanned.lines)) return
       for (const line of scanned.lines) {
         if (dropSelfEcho(line.text, scanned.capture.sampledAt, 'ocr')) continue
-        recordClueLine(line.text, scanned.capture.sampledAt, 'clue', line.score, { frame: scanned.path })
+        recordClueLine(line.text, scanned.capture.sampledAt, 'clue', line.score, { frame: scanned.path, insideVideo: scanned.insideVideo })
       }
       watcher.puzzle.lastScanAt = at
       void appendDecision({
@@ -6026,12 +6161,13 @@ export function apply(ctx, rawConfig) {
     noteCapture(frame)
     const token = captureToken()
     if (!captureAccepted(frame, token)) return
+    const boxChanged = observeVideoBox(frame)
     watcher.lastTickAt = Date.now()
     watcher.samples = frame.i
     watcher.lastRatio = frame.diff
     if (!watcher.running || agentState.saving) return
     maybeSampleFacts(Date.now())
-    if (frame.diff < watcher.settings.changeThreshold) return
+    if (!boxChanged && frame.diff < watcher.settings.changeThreshold) return
     const rows = Array.isArray(frame.rows) ? frame.rows : null
     const change = classifySample({
       ratio: frame.diff,
@@ -6045,7 +6181,7 @@ export function apply(ctx, rawConfig) {
     // escaped as an unhandled rejection and killed the Host (round 7, 2026-12-05
     // 19:00 local). The candidate path still uses `now`, so keep the order.
     const now = Date.now()
-    if (change.kind === 'flash') {
+    if (!boxChanged && change.kind === 'flash') {
       // A visual flash is a candidate, not a scare: the gate decides whether a
       // trusted source can confirm it. Flash alone no longer mutes or plays a
       // scared line (2026-12-05 review: 20/20 reactions came from this path and
@@ -6056,9 +6192,9 @@ export function apply(ctx, rawConfig) {
       if (watcher.lastMotion !== null && watcher.lastMotion.change !== 'overlay') markFlash()
       return
     }
-    if (now - watcher.lastEventAt < watcher.settings.minGapMs) return
+    if (!boxChanged && now - watcher.lastEventAt < watcher.settings.minGapMs) return
     watcher.lastEventAt = now
-    if (change.kind === 'overlay') {
+    if (!boxChanged && change.kind === 'overlay') {
       recordMotion(change, null)
       kickOcr(now)
       return
@@ -6081,12 +6217,12 @@ export function apply(ctx, rawConfig) {
         capture: saved.capture,
       }
       watcher.frames.push(record)
-      recordMotion(change, record)
+      if (!boxChanged) recordMotion(change, record)
       kickOcr(watcher.lastFrameAt)
       if (watcher.frames.length > frameHistory()) watcher.frames.splice(0, watcher.frames.length - frameHistory())
       // The timeline got the event either way; only a cut or a big move is worth
       // interrupting the player for.
-      if (shouldWake(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts, frame: record.path, sampledAt: record.at }), 'wake')
+      if (!boxChanged && shouldWake(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts, frame: record.path, sampledAt: record.at }), 'wake')
       await pruneFrames(framesDir(), keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
     } catch (error) {
       watcher.error = error instanceof Error ? error.message : String(error)
@@ -6103,7 +6239,8 @@ export function apply(ctx, rawConfig) {
     agentState.offCaptureStatus = agent.onCaptureStatus((meta) => {
       if (generation === watcher.generation) noteCapture(meta)
     })
-    const started = await agent.start(agentOptions(settings, settings.fps, 12))
+    const started = await agent.start({ ...agentOptions(settings, settings.fps, 12),
+      videoBoxIntervalMs: autoVideoBox() ? videoBoxIntervalMs() : 0 })
     if (generation !== watcher.generation) return started
     if (agentState.offFrame !== null) agentState.offFrame()
     agentState.offFrame = agent.onFrame((frame) => {
@@ -6732,6 +6869,7 @@ export function apply(ctx, rawConfig) {
     }
     watcher.generation += 1
     captureScope.reset(watcher.settings.mode, watcher.settings.backend)
+    resetVideoBox()
     captureLogKey = ''
     agentState.title = ''
     agentState.hwnd = 0
@@ -6759,10 +6897,10 @@ export function apply(ctx, rawConfig) {
       values: startedSnapshot,
       ...(startedWarning === '' ? {} : { warning: startedWarning }),
     })
-    // A fresh start is the only moment the window geometry is known to be new:
-    // re-anchor captureRect here so a resize between sessions is re-measured
-    // against the new size instead of being reported as stale forever.
-    resetCaptureRectAnchor()
+    // captureRect keeps its measurement reference across a stop/start: the
+    // configured numbers did not change, and a pixel rect is rescaled from that
+    // reference rather than re-anchored to whatever size the window has now.
+    // Only a config edit invalidates it (see the config watcher).
     puzzleLoaded = false
     const generation = watcher.generation
     // WGC is gated on the helper probe, not on hope. A backend set from the tool
@@ -6820,6 +6958,7 @@ export function apply(ctx, rawConfig) {
     stopNativeWatch()
     stopWatcher()
     captureScope.reset()
+    resetVideoBox()
     await stopAudioCapture().catch(() => {})
     // 关就是真的关：把音频/转写服务进程也一起收掉，后台不留任何采集通道。
     stopAudioService()
@@ -6938,7 +7077,9 @@ export function apply(ctx, rawConfig) {
         captureRect: {
           configured: String(readOption(config, 'captureRect', '')).trim(),
           status: captureRectState.status,
-          ...(captureRectState.note ? { note: captureRectState.note } : {}),
+          ...(watcher.running && autoVideoBox() && watcher.settings?.mode === 'window'
+            ? { note: activeVideoRect() ? `播放器自动裁剪 ${activeVideoRect().join(',')}` : '正在查找播放器，使用手动裁剪或整帧' }
+            : captureRectState.note ? { note: captureRectState.note } : {}),
         },
         pet: {
           backend: petBackendKind(),
@@ -8344,12 +8485,13 @@ export function apply(ctx, rawConfig) {
         const lines = [
           `schema=${value.schemaLoaded ? 'loaded' : 'missing'} from ${value.schemaSource}; host namespace=${value.namespace ? 'served' : 'NOT served'}`,
           modeLine,
+          `播放器跟踪 ${value.values?.autoVideoBox ? '开，每 ' + value.values.videoBoxIntervalSec + ' 秒检测' : '关'}`,
           ...(puzzleLine ? [puzzleLine] : []),
           `values: mode=${value.values?.captureMode ?? '?'}, window=${value.values?.windowCaptureBackend ?? 'bitblt'}, title=${JSON.stringify(value.values?.windowTitle ?? '')}, process=${JSON.stringify(value.values?.processName ?? '')}, interval=${value.values?.intervalMs ?? '?'}ms, threshold=${value.values?.changeThreshold ?? '?'}, notify=${value.values?.autoNotify ? (value.values?.notifyUnlimited ? '实时·不限条数' : '限 ' + (value.values?.notifyMaxPer10Min ?? '?') + ' 条/10 分钟') : 'off'}${value.values?.autoNotify ? ` (间隔 ${value.values?.notifyMinGapMs ?? '?'}ms)` : ''}`,
           value.values?.retentionPreset && value.values.retentionPreset !== RETENTION_CUSTOM
             ? `保留：${retentionMinutes(value.values.retentionPreset)} 分钟档（磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条）· OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`
             : `保留：自定义 · 磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条 · OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`,
-          `唤醒：${value.values?.autoNotify ? '开' : '关'} · ${WAKE_PROMPT_PRESETS[value.values?.wakePromptPreset]?.label || (value.values?.useCustomWakePrompt ? '自定义' : '搭子')}提示词${value.values?.wakePromptPreset === 'custom' && value.values?.wakePrompt ? '（' + String(value.values.wakePrompt).slice(0, 24) + '…）' : ''} · 间隔 ${Math.round(notifyMinGapMs() / 1000)} 秒${value.values?.shadowMode ? ' · 全局影子运行（不发）' : ''}`,
+          `唤醒：${value.values?.autoNotify ? '开' : '关'} · ${WAKE_PROMPT_PRESETS[value.values?.wakePromptPreset]?.label || (value.values?.useCustomWakePrompt ? '自定义' : '搭子')}提示词${value.values?.wakePromptPreset === 'custom' && value.values?.wakePrompt ? '（' + String(value.values.wakePrompt).slice(0, 24) + '…）' : ''} · 实际 ${String(value.values?.wakePromptEffective ?? '').length} 字 · 间隔 ${Math.round(notifyMinGapMs() / 1000)} 秒${value.values?.shadowMode ? ' · 全局影子运行（不发）' : ''}`,
           `语音进唤醒 ${value.values?.wakeSpeechSec ?? '?'} 秒 / ${value.values?.wakeSpeechLines ?? '?'} 句 · 播报上限 ${value.values?.wakeMaxChars ?? '?'} 字 · OCR band ${value.values?.ocrBandRect ? value.values.ocrBandRect : (value.values?.ocrBandTop ?? '?') + '~' + (value.values?.ocrBandBottom ?? '?')} · 遮罩 ${JSON.stringify(value.values?.maskWindows ?? '')} · 锁窗 ${value.values?.lockWindow ? '开' : '关'} · 热词 ${(value.values?.asrHotwords || '(空)').slice(0, 40)}${value.values?.asrHotwordsByVideo ? '（按视频）' : ''} · 置信度 ≥${value.values?.asrMinConfidence ?? 0.55}`,
           `听觉：情绪打标 ${value.values?.asrTags === false ? '关' : '开'} · 声音事件 ${value.values?.asrSounds === false ? '关' : '开'} · 静音判定 ${value.values?.asrVad ?? 'auto'} · 编造过滤 ${value.values?.asrArtifactFilter === false ? '关' : '开'}`,
         ]
@@ -8380,6 +8522,7 @@ export function apply(ctx, rawConfig) {
         wakePromptPreset: wakePromptPreset(),
         useCustomWakePrompt: useCustomWakePrompt(),
         wakePrompt: customWakePrompt(),
+        wakePromptEffective: wakePromptEffective(),
         petBackend: petBackendKind(),
         petEndpoint: petEndpoint(),
         petName: petName(),
@@ -8420,6 +8563,7 @@ export function apply(ctx, rawConfig) {
         ocrBandBottom: numberOption(readOption(config, 'ocrBandBottom', 0.9), 0, 1, 0.9),
         ocrBandRect: String(readOption(config, 'ocrBandRect', '')).trim(),
         captureRect: String(readOption(config, 'captureRect', '')).trim(),
+        autoVideoBox: autoVideoBox(), videoBoxIntervalSec: videoBoxIntervalMs() / 1000,
         maskWindows: maskWindows().join(','),
         lockWindow: lockWindow(),
         wakeSpeechSec: wakeSpeechSec(),
@@ -8579,6 +8723,8 @@ export function apply(ctx, rawConfig) {
       if (typeof args.ocrBandBottom === 'number') patch.ocrBandBottom = numberOption(args.ocrBandBottom, 0, 1, 0.9)
       if (typeof args.ocrBandRect === 'string') patch.ocrBandRect = args.ocrBandRect.trim()
       if (typeof args.captureRect === 'string') patch.captureRect = args.captureRect.trim()
+      if (typeof args.autoVideoBox === 'boolean') patch.autoVideoBox = args.autoVideoBox
+      if (Number.isFinite(args.videoBoxIntervalSec)) patch.videoBoxIntervalSec = Math.min(120, Math.max(5, args.videoBoxIntervalSec))
       if (typeof args.maskWindows === 'string') patch.maskWindows = args.maskWindows.trim()
       if (typeof args.lockWindow === 'boolean') patch.lockWindow = args.lockWindow
       if (typeof args.wakeSpeechSec === 'number') patch.wakeSpeechSec = Math.round(numberOption(args.wakeSpeechSec, 5, 120, 15))
@@ -8609,7 +8755,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.puzzleShareQuota === 'boolean') patch.puzzleShareQuota = args.puzzleShareQuota
       if (typeof args.puzzleTotalWritesPer10Min === 'number') patch.puzzleTotalWritesPer10Min = Math.round(numberOption(args.puzzleTotalWritesPer10Min, 1, 200, 20))
       if (Object.keys(patch).length === 0) {
-        throw new Error('nothing to set: pass captureMode, windowCaptureBackend, windowTitle, processName, standalonePort, standaloneToken, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, shadowMode, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota or puzzleTotalWritesPer10Min')
+        throw new Error('nothing to set: pass captureMode, windowCaptureBackend, windowTitle, processName, standalonePort, standaloneToken, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, shadowMode, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, captureRect, autoVideoBox, videoBoxIntervalSec, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota or puzzleTotalWritesPer10Min')
       }
 
       const editor = ctx.get('configEditor')
@@ -8770,6 +8916,48 @@ export function apply(ctx, rawConfig) {
           response.end(JSON.stringify(body))
         }
         void sendJson(200, watchState())
+      },
+    }))
+
+    // The wake instruction the page previews. The config form only carries
+    // stored settings, so a derived prompt cannot ride in its snapshot; the page
+    // asks here instead of keeping its own copy of the preset bodies, which is
+    // how the two drifted apart (page said 15~60字, wake said 16~24字).
+    //
+    // POST with the draft values: the preview must follow an unsaved preset
+    // switch, and a 1200-character custom prompt does not fit in a query string.
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: '/dsh-game-companion/wake-prompt',
+      handler: (request, response) => {
+        const remote = String(request.socket === undefined ? '' : request.socket.remoteAddress ?? '')
+        const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
+        const sendJson = (status, body) => {
+          response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          response.end(JSON.stringify(body))
+        }
+        if (request.method !== 'POST') {
+          response.writeHead(405, { allow: 'POST' })
+          response.end()
+          return
+        }
+        if (!loopback) {
+          sendJson(403, { error: 'this endpoint only answers loopback peers' })
+          return
+        }
+        void readJsonBody(request).then((body) => {
+          const preset = resolveWakePromptPreset(String(body?.preset ?? ''), body?.useCustom === true)
+          sendJson(200, {
+            preset,
+            effective: effectiveWakePrompt({
+              preset,
+              custom: String(body?.custom ?? ''),
+              useCustom: body?.useCustom === true,
+              extra: VISUAL_ENTITY_CHECK,
+            }),
+            labels: { buddy: WAKE_PROMPT_PRESETS.buddy.label, narrator: WAKE_PROMPT_PRESETS.narrator.label },
+          })
+        })
       },
     }))
 
@@ -9202,7 +9390,7 @@ export function apply(ctx, rawConfig) {
   /** What the sampler was started with; a change here needs a fresh start(). */
   const captureSignature = () => {
     const target = resolveTarget(config)
-    return [target.mode, target.backend, target.windowTitle, target.processName, String(target.region || ''), maskWindows().join('+'), lockWindow() ? '1' : '0'].join('|')
+    return [target.mode, target.backend, target.windowTitle, target.processName, String(target.region || ''), maskWindows().join('+'), lockWindow() ? '1' : '0', autoVideoBox() ? videoBoxIntervalMs() : 0].join('|')
   }
   let appliedCaptureKey = captureSignature()
   /** The crop string the current anchor belongs to; editing it re-anchors. */
@@ -9278,7 +9466,16 @@ export function apply(ctx, rawConfig) {
     // The sampled window, its handle lock and the blacked-out overlays are fixed
     // at start(): changing them mid-game must restart the sampler, otherwise the
     // old geometry (and the old mask) keeps being used.
-    if (!watcher.running) return
+    const nextRect = String(readOption(config, 'captureRect', '')).trim()
+    if (nextRect !== appliedCaptureRect) {
+      // A new crop was measured; the old anchor no longer describes anything.
+      appliedCaptureRect = nextRect
+      resetCaptureRectAnchor()
+    }
+    if (!watcher.running) {
+      appliedCaptureKey = captureSignature()
+      return
+    }
     const nextFacts = [hudRect(), banterMode(), banterShadow()].join('|')
     const nextTrust = observedAudioTrusted()
     if (nextFacts !== appliedFactsConfig || nextTrust !== appliedAudioTrust) {
@@ -9287,12 +9484,6 @@ export function apply(ctx, rawConfig) {
       hudAnchor = null
       captureScope.invalidate()
       clearCaptureInputs()
-    }
-    const nextRect = String(readOption(config, 'captureRect', '')).trim()
-    if (nextRect !== appliedCaptureRect) {
-      // A new crop was measured; the old anchor no longer describes anything.
-      appliedCaptureRect = nextRect
-      resetCaptureRectAnchor()
     }
     const key = captureSignature()
     if (key === appliedCaptureKey) return
