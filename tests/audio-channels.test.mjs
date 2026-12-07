@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { describeRouting, resolveRouting, 
+import { channelStartPayload, describeRouting, resolveRouting, 
   channelLabel,
   dedupeChannels,
   normalizeChannels,
@@ -167,4 +167,18 @@ test('cross-channel duplicate matching tolerates a small clock skew', () => {
   const inside = dedupeChannels([{ ...base, at: 0 }, { ...base, channel: 'desktop', weight: 0.4, at: 1600 }], { clockSkewMs: 150 })
   assert.equal(inside.dropped.length, 1)
   assert.equal(inside.dropped[0].line.channel, 'desktop')
+})
+
+test('the multi-channel start body only carries enabled channels', () => {
+  const payload = channelStartPayload({
+    channels: [
+      { channel: 'game', source: 'loopback', enabled: true },
+      { channel: 'desktop', source: 'loopback', enabled: true },
+      { channel: 'player', source: 'default', enabled: false },
+    ],
+  })
+  assert.deepEqual(payload.channels.map((entry) => entry.channel), ['game', 'desktop'])
+  assert.deepEqual(payload.channels[1], { channel: 'desktop', source: 'loopback', enabled: true })
+  assert.deepEqual(channelStartPayload({}).channels, [])
+  assert.deepEqual(channelStartPayload().channels, [])
 })

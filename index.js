@@ -92,7 +92,7 @@ import {
   textWakeDedupeKey,
 } from './lib/text-wake.js'
 import { classifyScene, isCreditsText, isMenuText } from './lib/scene-style.js'
-import { normalizeChannels, dedupeChannels, summarizeChannels } from './lib/audio-channels.js'
+import { channelStartPayload, normalizeChannels, dedupeChannels, summarizeChannels } from './lib/audio-channels.js'
 import { tagToEmotion } from './lib/pet-emotion.js'
 import { farewellMarkerOf } from './lib/farewell.js'
 import { createEmbedClient } from './lib/embed-client.js'
@@ -6920,24 +6920,47 @@ export function apply(ctx, rawConfig) {
     const selector = audioSelector(override)
     if (selector === '') return { running: false, device: null }
     await ensureAudioService()
-    const response = await fetch(`${audioUrl()}/start`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        device: selector,
-        // Sound events need an AudioSet model; the sidecar loads it before it
-        // starts capture so the first second of audio is not dropped.
-        soundTags: readOption(config, 'asrSounds', true) !== false,
-        soundModel: String(readOption(config, 'asrSoundModel', '')).trim(),
-      }),
-      signal: AbortSignal.timeout(30000),
-    })
-    const payload = await response.json()
-    if (!payload.ok) throw new Error(payload.error || 'audio capture failed to start')
-    watcher.audioRunning = true
-    watcher.audioDevice = payload.device ? payload.device.name : ''
-    watcher.soundReady = Boolean(payload.sound && payload.sound.enabled)
-    if (payload.sound && payload.sound.error) watcher.soundError = String(payload.sound.error)
+    // Two or more configured channels use the sidecar's channel API; the legacy
+    // single-source /start stays the default so an untouched config behaves
+    // exactly as before.
+    const audioPlan = audioChannels()
+    const audioActive = audioPlan.channels.filter((entry) => entry.enabled !== false)
+    if (audioSource() === '' && audioActive.length > 1) {
+      const startResponse = await fetch(`${audioUrl()}/channels/start`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(channelStartPayload(audioPlan)),
+        signal: AbortSignal.timeout(30000),
+      })
+      const started = await startResponse.json()
+      const first = Array.isArray(started.results) ? started.results[0] : null
+      if (!started.ok || (first !== null && first.ok === false)) {
+        throw new Error((first && first.error) || started.error || 'audio channels failed to start')
+      }
+      watcher.audioRunning = true
+      watcher.audioDevice = first && first.source ? String(first.source) : ''
+      watcher.soundReady = false
+      void appendDecision({ t: Date.now(), kind: 'audio-channels', mode: 'multi', channels: summarizeChannels(audioActive) })
+    } else {
+      const response = await fetch(`${audioUrl()}/start`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          device: selector,
+          // Sound events need an AudioSet model; the sidecar loads it before it
+          // starts capture so the first second of audio is not dropped.
+          soundTags: readOption(config, 'asrSounds', true) !== false,
+          soundModel: String(readOption(config, 'asrSoundModel', '')).trim(),
+        }),
+        signal: AbortSignal.timeout(30000),
+      })
+      const payload = await response.json()
+      if (!payload.ok) throw new Error(payload.error || 'audio capture failed to start')
+      watcher.audioRunning = true
+      watcher.audioDevice = payload.device ? payload.device.name : ''
+      watcher.soundReady = Boolean(payload.sound && payload.sound.enabled)
+      if (payload.sound && payload.sound.error) watcher.soundError = String(payload.sound.error)
+    }
     const speech = asrConfig()
     // dsh-speech transcribes in the Host; the sidecar still cuts and tags. A
     // missing voice-input bundle is a configuration fault, not a crash: report

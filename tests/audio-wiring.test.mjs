@@ -28,3 +28,10 @@ test('a player question also cancels the standalone pet generation', () => {
   assert.match(host, /cancelled: true/)
   assert.match(host, /if \(!interruptPetPlayback\('player-ask'\)/)
 })
+
+test('two configured channels switch the Host to the channel API', () => {
+  assert.match(host, /const audioPlan = audioChannels\(\)/)
+  assert.match(host, /audioSource\(\) === '' && audioActive\.length > 1/)
+  assert.match(host, /\/channels\/start/)
+  assert.match(host, /kind: 'audio-channels'/)
+})

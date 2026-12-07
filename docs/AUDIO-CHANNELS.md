@@ -8,7 +8,7 @@
 |---|---|---|
 | A0 | 侧车从单 `STATE` 改为通道注册表：每通道独立 stream / segmenter / 事件队列 / 锁；新增 `/channels`、`/channels/start`、`/channels/stop`；事件 id 全局单调，`/events` 合并后按 id 排序 | `audio/service.py` |
 | A1 | ASR 结果带 `channel`；单 worker 改为通道优先队列（game > player > desktop，同级 FIFO）；旧 2 元组入队仍按 game | `audio/asr_runtime.py` |
-| A2 | 路由探测：认出 `CABLE / VoiceMeeter / Virtual` 设备就把 game 指过去；没有虚拟声卡时 game 降级为与 desktop 同源，状态写 `alias(desktop)`，不报错 | `lib/audio-channels.js` |
+| A2 | 路由探测：认出 `CABLE / VoiceMeeter / Virtual` 设备就把 game 指过去；没有虚拟声卡时 game 降级为与 desktop 同源，状态写 `alias(desktop)`，不报错；**Host 侧**在 `audioSource` 为空且启用 ≥2 通道时改用 `/channels/start`，单路仍走旧 `/start` | `lib/audio-channels.js`、`index.js` |
 | A4 | 跨通道去重加时钟偏差容忍（默认 0，调用方传 150ms；显式窗口不被暗中加宽） | `lib/audio-channels.js`、`index.js` |
 | A3（部分） | 玩家提问即作废队列（`segmentSeq` 自增）并**取消独立桌宠的当前世代**（`updateStream({cancelled:true})`，generation/seq 前移），记 `playback-interrupt` | `index.js` `notePlayerAsk`、`interruptPetPlayback` |
 
@@ -37,5 +37,5 @@ GET  /health                   -> 旧字段 + "channels"
 1. **没有真实声卡联调**：本机没有虚拟声卡，`game` 通道目前只能走 loopback；A2 的「探测到 CABLE 就指过去」只有纯函数测试。
 2. **桌面与玩家通道不喂 ASR**：单分段器无法把两路设备分开，混流会凭空造出台词，所以 A0/A1 只让 `game` 进 ASR；desktop/player 仍产出电平与标签事件。真正的按通道转写要等每通道独立分段器。
 3. **打断只作废队列并取消世代，不保证喇叭立刻静音**：独立桌宠收到 `cancelled` 后会丢弃未播消息，但正在合成的 SAPI 语音是否立即停止，取决于应用侧实现，本机未实测。
-4. **index.js 仍用旧 /start 启动单路**：A0 的 `/channels/start` 已可用，但 Host 侧的启动改造留给下一步，避免一次改两个面。
+4. **多路只改启动方式**：`audioSource` 为空且启用 ≥2 通道时 Host 走 `/channels/start`；声卡与三路真实采集仍无设备可验，且该模式下 sidecar 的 sound tagger 不随通道启动（记录为未实测）。
 5. **没有 AEC**：麦克风外放仍会收进游戏与 TTS，默认关。
