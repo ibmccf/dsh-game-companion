@@ -22,3 +22,9 @@ test('a player question cancels what was queued', () => {
   const bump = host.indexOf('watcher.segmentSeq += 1', ask)
   assert.ok(ask > 0 && bump > ask, 'the seat change must sit inside notePlayerAsk')
 })
+
+test('a player question also cancels the standalone pet generation', () => {
+  assert.match(host, /function interruptPetPlayback\(reason\)/)
+  assert.match(host, /cancelled: true/)
+  assert.match(host, /if \(!interruptPetPlayback\('player-ask'\)/)
+})

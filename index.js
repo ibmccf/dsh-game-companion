@@ -2294,7 +2294,7 @@ export function apply(ctx, rawConfig) {
     // say is now stale (2026-12-07: a queued line landed after the player asked).
     // Bumping the segment drops the queue exactly like a scene change does.
     watcher.segmentSeq += 1
-    if (petBackendKind() !== 'off') {
+    if (!interruptPetPlayback('player-ask') && petBackendKind() !== 'off') {
       void appendDecision({ t: at, kind: 'playback-interrupt', reason: 'player-ask' })
     }
     puzzleScope.noteAsk({ messageId: watcher.puzzle.lastPlayerAskId, text: String(text || ''), at })
@@ -3776,6 +3776,33 @@ export function apply(ctx, rawConfig) {
   /** Where a line falls in the app's lifetime table (one place, not per caller). */
   const standaloneLineKind = (entry) => (entry.petWindow === 'puzzle' ? 'puzzle' : entry.petWindow === 'wake' ? 'wake' : 'reply')
   const petDurationMs = () => Math.round(numberOption(readOption(config, 'petDurationMs', 8000), 1000, 60000, 8000))
+
+  /**
+   * Stop the standalone pet and cancel what it has not played yet.
+   *
+   * A player who starts talking owns the turn (2026-12-07: a queued line landed
+   * after the player asked). The app cancels by generation, so the sequence
+   * number has to move forward too — reusing it would be rejected as stale.
+   *
+   * @param {string} reason short label for the decision log
+   * @returns {boolean} true when a cancel was actually requested
+   */
+  function interruptPetPlayback(reason) {
+    if (petBackendKind() !== 'standalone' || !standaloneStream.active) return false
+    const backend = standaloneBackend()
+    if (typeof backend.updateStream !== 'function') return false
+    standaloneStream.generation = (Number(standaloneStream.generation) || 0) + 1
+    standaloneStream.seq = (Number(standaloneStream.seq) || 0) + 1
+    void appendDecision({ t: Date.now(), kind: 'playback-interrupt', action: 'cancel', reason, generation: standaloneStream.generation })
+    detach(backend.updateStream({
+      generation: standaloneStream.generation,
+      seq: standaloneStream.seq,
+      leaseMs: 0,
+      cancelled: true,
+      reason: String(reason || 'player-ask').slice(0, 40),
+    }).catch(() => null), 'pet-cancel')
+    return true
+  }
     /** Bubble length cap; a pet bubble is one glance, not a paragraph. */
   const petMaxChars = () => Math.round(numberOption(readOption(config, 'petMaxChars', 28), 16, 28, 28))
   /** Only lines the model explicitly marked as worth telling reach the pet. */
@@ -5548,6 +5575,9 @@ export function apply(ctx, rawConfig) {
       petWindow: marker === 'puzzle' ? 'puzzle' : (receipt?.kind === 'wake' ? 'wake' : 'reply'),
       animation: options.animation || null,
       emotion: options.emotion || null,
+      // B1's other half: the V4 pack draws this name. It has to ride on the entry,
+      // or the payload spread below never sees it.
+      expression: options.expression || null,
       speak: options.speak !== false,
       shortened: shaped.shortened,
     }
