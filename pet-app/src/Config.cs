@@ -1,0 +1,399 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace DshPet
+{
+    public sealed class AppPaths
+    {
+        public string Profile;
+        public string DataDir;
+        public string ConfigFile;
+        public string LogDir;
+        public string LogFile;
+
+        public static AppPaths Create(string profile, string dataDirOverride)
+        {
+            if (string.IsNullOrEmpty(profile)) profile = "default";
+            profile = SanitizeProfile(profile);
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string root = Path.Combine(local, "dsh-standalone-pet");
+            string dir;
+            if (!string.IsNullOrEmpty(dataDirOverride))
+            {
+                dir = Path.GetFullPath(dataDirOverride);
+            }
+            else if (profile == "default")
+            {
+                dir = root;
+            }
+            else
+            {
+                dir = Path.Combine(root, "profiles", profile);
+            }
+            AppPaths p = new AppPaths();
+            p.Profile = profile;
+            p.DataDir = dir;
+            p.ConfigFile = Path.Combine(dir, "config.json");
+            p.LogDir = Path.Combine(dir, "logs");
+            p.LogFile = Path.Combine(p.LogDir, "pet.log");
+            return p;
+        }
+
+        public void Ensure()
+        {
+            Directory.CreateDirectory(DataDir);
+            Directory.CreateDirectory(LogDir);
+        }
+
+        public static string SanitizeProfile(string profile)
+        {
+            if (string.IsNullOrEmpty(profile)) return "default";
+            StringBuilder sb = new StringBuilder(profile.Length);
+            for (int i = 0; i < profile.Length && sb.Length < 32; i++)
+            {
+                char c = profile[i];
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_')
+                    sb.Append(c);
+            }
+            string s = sb.ToString();
+            return s.Length == 0 ? "default" : s;
+        }
+    }
+
+    public sealed class SpeechConfig
+    {
+        /// <summary>sapi (offline System.Speech), silent (text only) or cloud (adapter).</summary>
+        public string Engine = "sapi";
+        public string Voice = "Microsoft Huihui Desktop";
+        public int Rate = 0;
+        public int Volume = 90;
+        /// <summary>stub (no network, deterministic self-test transport) or http.</summary>
+        public string CloudMode = "stub";
+        public string CloudEndpoint = "";
+        public string CloudKey = "";
+        public string CloudVoice = "zh-CN-XiaoxiaoNeural";
+        public int CloudTimeoutMs = 1200;
+        public int CloudStubDelayMs = 2600;
+
+        public SpeechConfig Clone()
+        {
+            SpeechConfig c = new SpeechConfig();
+            c.Engine = Engine;
+            c.Voice = Voice;
+            c.Rate = Rate;
+            c.Volume = Volume;
+            c.CloudMode = CloudMode;
+            c.CloudEndpoint = CloudEndpoint;
+            c.CloudKey = CloudKey;
+            c.CloudVoice = CloudVoice;
+            c.CloudTimeoutMs = CloudTimeoutMs;
+            c.CloudStubDelayMs = CloudStubDelayMs;
+            return c;
+        }
+    }
+
+    public sealed class AppConfig
+    {
+        public string Profile = "default";
+        public string InstallId = "";
+        public int Port = 17890;
+        public string Token = "";
+        public bool RequireToken = true;
+        public bool ClickThrough = true;
+        public bool AlwaysOnTop = true;
+        public bool Muted = false;
+        public bool Visible = true;
+        public bool ExcludeFromCapture = false;
+        public int PetSize = 190;
+        public string ImagePath = "";
+        public int BubbleWidth = 320;
+        public int SegmentChars = 36;
+        public int DisplayBudgetChars = 120;
+        public int MaxTextChars = 400;
+        public int MinReadMs = 900;
+        public int ReadMsPerChar = 60;
+        public int MaxPendingMessages = 2;
+        public int DefaultLeaseMs = 3000;
+        public int MaxEventHistory = 1000;
+        public bool IncludeEventText = true;
+        public int PositionX = -1;
+        public int PositionY = -1;
+        public string LogLevel = "info";
+        public SpeechConfig Speech = new SpeechConfig();
+
+        public AppConfig Clone()
+        {
+            AppConfig c = new AppConfig();
+            c.Profile = Profile;
+            c.InstallId = InstallId;
+            c.Port = Port;
+            c.Token = Token;
+            c.RequireToken = RequireToken;
+            c.ClickThrough = ClickThrough;
+            c.AlwaysOnTop = AlwaysOnTop;
+            c.Muted = Muted;
+            c.Visible = Visible;
+            c.ExcludeFromCapture = ExcludeFromCapture;
+            c.PetSize = PetSize;
+            c.ImagePath = ImagePath;
+            c.BubbleWidth = BubbleWidth;
+            c.SegmentChars = SegmentChars;
+            c.DisplayBudgetChars = DisplayBudgetChars;
+            c.MaxTextChars = MaxTextChars;
+            c.MinReadMs = MinReadMs;
+            c.ReadMsPerChar = ReadMsPerChar;
+            c.MaxPendingMessages = MaxPendingMessages;
+            c.DefaultLeaseMs = DefaultLeaseMs;
+            c.MaxEventHistory = MaxEventHistory;
+            c.IncludeEventText = IncludeEventText;
+            c.PositionX = PositionX;
+            c.PositionY = PositionY;
+            c.LogLevel = LogLevel;
+            c.Speech = Speech.Clone();
+            return c;
+        }
+
+        public static AppConfig Load(string path, string profile)
+        {
+            AppConfig cfg = new AppConfig();
+            cfg.Profile = profile;
+            if (File.Exists(path))
+            {
+                try
+                {
+                    string text = File.ReadAllText(path, Encoding.UTF8);
+                    object raw = Json.Parse(text);
+                    AppConfig parsed = FromJson(raw, cfg);
+                    if (parsed != null) cfg = parsed;
+                    cfg.Profile = profile;
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("config", "config parse failed: " + ex.GetType().Name);
+                    try
+                    {
+                        string broken = path + ".broken-" + Clock.UtcMs().ToString(CultureInfo.InvariantCulture) + ".json";
+                        File.Copy(path, broken, true);
+                        Log.Warn("config", "broken config kept at " + Path.GetFileName(broken));
+                    }
+                    catch
+                    {
+                    }
+                    cfg = new AppConfig();
+                    cfg.Profile = profile;
+                }
+            }
+            if (string.IsNullOrEmpty(cfg.Token)) cfg.Token = NewToken();
+            if (string.IsNullOrEmpty(cfg.InstallId)) cfg.InstallId = NewId();
+            cfg.Clamp();
+            return cfg;
+        }
+
+        public void Save(string path)
+        {
+            string json = Json.Serialize(ToJson(), true);
+            string temp = path + ".tmp";
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(temp, json + "\r\n", new UTF8Encoding(false));
+            if (File.Exists(path))
+            {
+                try
+                {
+                    File.Replace(temp, path, null);
+                    return;
+                }
+                catch
+                {
+                }
+            }
+            File.Copy(temp, path, true);
+            try { File.Delete(temp); } catch { }
+        }
+
+        public IDictionary<string, object> ToJson()
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>(StringComparer.Ordinal);
+            d["profile"] = Profile;
+            d["installId"] = InstallId;
+            d["port"] = Port;
+            d["token"] = Token;
+            d["requireToken"] = RequireToken;
+            d["clickThrough"] = ClickThrough;
+            d["alwaysOnTop"] = AlwaysOnTop;
+            d["muted"] = Muted;
+            d["visible"] = Visible;
+            d["excludeFromCapture"] = ExcludeFromCapture;
+            d["petSize"] = PetSize;
+            d["imagePath"] = ImagePath;
+            d["bubbleWidth"] = BubbleWidth;
+            d["segmentChars"] = SegmentChars;
+            d["displayBudgetChars"] = DisplayBudgetChars;
+            d["maxTextChars"] = MaxTextChars;
+            d["minReadMs"] = MinReadMs;
+            d["readMsPerChar"] = ReadMsPerChar;
+            d["maxPendingMessages"] = MaxPendingMessages;
+            d["defaultLeaseMs"] = DefaultLeaseMs;
+            d["maxEventHistory"] = MaxEventHistory;
+            d["includeEventText"] = IncludeEventText;
+            d["positionX"] = PositionX;
+            d["positionY"] = PositionY;
+            d["logLevel"] = LogLevel;
+            d["speech"] = SpeechToJson(Speech);
+            return d;
+        }
+
+        private static IDictionary<string, object> SpeechToJson(SpeechConfig s)
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>(StringComparer.Ordinal);
+            d["engine"] = s.Engine;
+            d["voice"] = s.Voice;
+            d["rate"] = s.Rate;
+            d["volume"] = s.Volume;
+            d["cloudMode"] = s.CloudMode;
+            d["cloudEndpoint"] = s.CloudEndpoint;
+            d["cloudKey"] = s.CloudKey;
+            d["cloudVoice"] = s.CloudVoice;
+            d["cloudTimeoutMs"] = s.CloudTimeoutMs;
+            d["cloudStubDelayMs"] = s.CloudStubDelayMs;
+            return d;
+        }
+
+        private static AppConfig FromJson(object raw, AppConfig fallback)
+        {
+            IDictionary<string, object> d = Json.AsObject(raw);
+            if (d == null) return fallback;
+            AppConfig c = new AppConfig();
+            c.Profile = Json.GetString(d, "profile", "default");
+            c.InstallId = Json.GetString(d, "installId", "");
+            c.Port = Json.GetInt(d, "port", 17890);
+            c.Token = Json.GetString(d, "token", "");
+            c.RequireToken = Json.GetBool(d, "requireToken", true);
+            c.ClickThrough = Json.GetBool(d, "clickThrough", true);
+            c.AlwaysOnTop = Json.GetBool(d, "alwaysOnTop", true);
+            c.Muted = Json.GetBool(d, "muted", false);
+            c.Visible = Json.GetBool(d, "visible", true);
+            c.ExcludeFromCapture = Json.GetBool(d, "excludeFromCapture", false);
+            c.PetSize = Json.GetInt(d, "petSize", 190);
+            c.ImagePath = Json.GetString(d, "imagePath", "");
+            c.BubbleWidth = Json.GetInt(d, "bubbleWidth", 320);
+            c.SegmentChars = Json.GetInt(d, "segmentChars", 36);
+            c.DisplayBudgetChars = Json.GetInt(d, "displayBudgetChars", 120);
+            c.MaxTextChars = Json.GetInt(d, "maxTextChars", 400);
+            c.MinReadMs = Json.GetInt(d, "minReadMs", 900);
+            c.ReadMsPerChar = Json.GetInt(d, "readMsPerChar", 60);
+            c.MaxPendingMessages = Json.GetInt(d, "maxPendingMessages", 2);
+            c.DefaultLeaseMs = Json.GetInt(d, "defaultLeaseMs", 3000);
+            c.MaxEventHistory = Json.GetInt(d, "maxEventHistory", 1000);
+            c.IncludeEventText = Json.GetBool(d, "includeEventText", true);
+            c.PositionX = Json.GetInt(d, "positionX", -1);
+            c.PositionY = Json.GetInt(d, "positionY", -1);
+            c.LogLevel = Json.GetString(d, "logLevel", "info");
+            object sraw;
+            if (Json.TryGet(d, "speech", out sraw))
+            {
+                IDictionary<string, object> sd = Json.AsObject(sraw);
+                if (sd != null)
+                {
+                    c.Speech.Engine = Json.GetString(sd, "engine", c.Speech.Engine);
+                    c.Speech.Voice = Json.GetString(sd, "voice", c.Speech.Voice);
+                    c.Speech.Rate = Json.GetInt(sd, "rate", c.Speech.Rate);
+                    c.Speech.Volume = Json.GetInt(sd, "volume", c.Speech.Volume);
+                    c.Speech.CloudMode = Json.GetString(sd, "cloudMode", c.Speech.CloudMode);
+                    c.Speech.CloudEndpoint = Json.GetString(sd, "cloudEndpoint", c.Speech.CloudEndpoint);
+                    c.Speech.CloudKey = Json.GetString(sd, "cloudKey", c.Speech.CloudKey);
+                    c.Speech.CloudVoice = Json.GetString(sd, "cloudVoice", c.Speech.CloudVoice);
+                    c.Speech.CloudTimeoutMs = Json.GetInt(sd, "cloudTimeoutMs", c.Speech.CloudTimeoutMs);
+                    c.Speech.CloudStubDelayMs = Json.GetInt(sd, "cloudStubDelayMs", c.Speech.CloudStubDelayMs);
+                }
+            }
+            return c;
+        }
+
+        public void Clamp()
+        {
+            Port = ClampInt(Port, 1024, 65535, 17890);
+            PetSize = ClampInt(PetSize, 64, 512, 190);
+            BubbleWidth = ClampInt(BubbleWidth, 180, 800, 320);
+            SegmentChars = ClampInt(SegmentChars, 8, 120, 36);
+            DisplayBudgetChars = ClampInt(DisplayBudgetChars, 20, 2000, 120);
+            if (DisplayBudgetChars < SegmentChars) DisplayBudgetChars = SegmentChars;
+            MaxTextChars = ClampInt(MaxTextChars, 20, 4000, 400);
+            MinReadMs = ClampInt(MinReadMs, 300, 10000, 900);
+            ReadMsPerChar = ClampInt(ReadMsPerChar, 10, 300, 60);
+            MaxPendingMessages = ClampInt(MaxPendingMessages, 0, 8, 2);
+            DefaultLeaseMs = ClampInt(DefaultLeaseMs, 0, 60000, 3000);
+            MaxEventHistory = ClampInt(MaxEventHistory, 100, 10000, 1000);
+            Speech.Rate = ClampInt(Speech.Rate, -10, 10, 0);
+            Speech.Volume = ClampInt(Speech.Volume, 0, 100, 90);
+            Speech.CloudTimeoutMs = ClampInt(Speech.CloudTimeoutMs, 100, 15000, 1200);
+            Speech.CloudStubDelayMs = ClampInt(Speech.CloudStubDelayMs, 0, 30000, 2600);
+            if (Speech.Engine != "sapi" && Speech.Engine != "silent" && Speech.Engine != "cloud") Speech.Engine = "sapi";
+            if (Speech.CloudMode != "stub" && Speech.CloudMode != "http") Speech.CloudMode = "stub";
+            if (LogLevel != "debug" && LogLevel != "info" && LogLevel != "warn" && LogLevel != "error" && LogLevel != "silent")
+                LogLevel = "info";
+        }
+
+        private static int ClampInt(int value, int min, int max, int fallback)
+        {
+            if (value < min || value > max) return fallback;
+            return value;
+        }
+
+        public static string NewToken()
+        {
+            return RandomHex(24);
+        }
+
+        public static string NewId()
+        {
+            return RandomHex(8);
+        }
+
+        private static string RandomHex(int bytes)
+        {
+            byte[] buffer = new byte[bytes];
+            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+            {
+                rng.GetBytes(buffer);
+            }
+            StringBuilder sb = new StringBuilder(bytes * 2);
+            for (int i = 0; i < buffer.Length; i++) sb.Append(buffer[i].ToString("x2", CultureInfo.InvariantCulture));
+            return sb.ToString();
+        }
+
+        public void CopyFrom(AppConfig other)
+        {
+            Profile = other.Profile;
+            InstallId = other.InstallId;
+            Port = other.Port;
+            Token = other.Token;
+            RequireToken = other.RequireToken;
+            ClickThrough = other.ClickThrough;
+            AlwaysOnTop = other.AlwaysOnTop;
+            Muted = other.Muted;
+            Visible = other.Visible;
+            ExcludeFromCapture = other.ExcludeFromCapture;
+            PetSize = other.PetSize;
+            ImagePath = other.ImagePath;
+            BubbleWidth = other.BubbleWidth;
+            SegmentChars = other.SegmentChars;
+            DisplayBudgetChars = other.DisplayBudgetChars;
+            MaxTextChars = other.MaxTextChars;
+            MinReadMs = other.MinReadMs;
+            ReadMsPerChar = other.ReadMsPerChar;
+            MaxPendingMessages = other.MaxPendingMessages;
+            DefaultLeaseMs = other.DefaultLeaseMs;
+            MaxEventHistory = other.MaxEventHistory;
+            IncludeEventText = other.IncludeEventText;
+            PositionX = other.PositionX;
+            PositionY = other.PositionY;
+            LogLevel = other.LogLevel;
+            Speech = other.Speech.Clone();
+        }
+    }
+}

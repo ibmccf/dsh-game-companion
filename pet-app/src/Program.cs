@@ -1,0 +1,206 @@
+using System;
+using System.Globalization;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace DshPet
+{
+    internal sealed class CliOptions
+    {
+        public string Profile = "default";
+        public string DataDir = "";
+        public int Port = -1;
+        public string LogLevel = "";
+        public bool Quiet;
+        public bool OpenSettings;
+
+        public static CliOptions Parse(string[] args)
+        {
+            CliOptions options = new CliOptions();
+            if (args == null) return options;
+            for (int i = 0; i < args.Length; i++)
+            {
+                string arg = args[i] == null ? "" : args[i];
+                string value = null;
+                int eq = arg.IndexOf('=');
+                if (eq > 1)
+                {
+                    value = arg.Substring(eq + 1);
+                    arg = arg.Substring(0, eq);
+                }
+                switch (arg.ToLowerInvariant())
+                {
+                    case "--profile":
+                        options.Profile = value == null ? Next(args, ref i) : value;
+                        break;
+                    case "--data-dir":
+                        options.DataDir = value == null ? Next(args, ref i) : value;
+                        break;
+                    case "--port":
+                        {
+                            string text = value == null ? Next(args, ref i) : value;
+                            int port;
+                            if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out port))
+                                options.Port = port;
+                            break;
+                        }
+                    case "--log-level":
+                        options.LogLevel = value == null ? Next(args, ref i) : value;
+                        break;
+                    case "--quiet":
+                        options.Quiet = true;
+                        break;
+                    case "--settings":
+                        options.OpenSettings = true;
+                        break;
+                }
+            }
+            if (options.Profile == null) options.Profile = "default";
+            if (options.DataDir == null) options.DataDir = "";
+            if (options.LogLevel == null) options.LogLevel = "";
+            return options;
+        }
+
+        public string Describe()
+        {
+            return "profile=" + Profile + " port=" + (Port > 0 ? Port.ToString(CultureInfo.InvariantCulture) : "-") +
+                   " settings=" + (OpenSettings ? "1" : "0") + " quiet=" + (Quiet ? "1" : "0");
+        }
+
+        private static string Next(string[] args, ref int index)
+        {
+            if (index + 1 < args.Length) return args[++index];
+            return null;
+        }
+    }
+
+    internal static class Program
+    {
+        [STAThread]
+        private static int Main(string[] args)
+        {
+            CliOptions options = CliOptions.Parse(args);
+            Native.EnableBestDpiAwareness();
+            AppPaths paths = AppPaths.Create(options.Profile, options.DataDir);
+            try
+            {
+                paths.Ensure();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("无法创建数据目录：" + paths.DataDir + "\r\n" + ex.Message,
+                    "肥鱼桌宠", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 3;
+            }
+
+            Log.Init(paths.LogFile, string.IsNullOrEmpty(options.LogLevel) ? "info" : options.LogLevel);
+            Log.Info("app", "starting version=" + AppInfo.Version + " profile=" + paths.Profile + " cli=" + options.Describe());
+
+            Mutex mutex = null;
+            bool created = true;
+            try
+            {
+                mutex = new Mutex(true, "Local\\dsh-standalone-pet-" + paths.Profile, out created);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("app", "single-instance mutex failed: " + ex.GetType().Name);
+                created = true;
+            }
+
+            if (!created)
+            {
+                SignalExisting(paths.Profile, options.OpenSettings);
+                Log.Info("app", "another instance already runs; signalled it and exited");
+                if (mutex != null)
+                {
+                    try { mutex.Close(); } catch { }
+                }
+                return 0;
+            }
+
+            try
+            {
+                AppConfig cfg = AppConfig.Load(paths.ConfigFile, paths.Profile);
+                if (options.Port > 0) cfg.Port = options.Port;
+                if (!string.IsNullOrEmpty(options.LogLevel)) cfg.LogLevel = options.LogLevel;
+                cfg.Clamp();
+                Log.SetLevel(cfg.LogLevel);
+                try
+                {
+                    cfg.Save(paths.ConfigFile);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error("config", "initial save failed: " + ex.GetType().Name);
+                }
+
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.ThreadException += OnThreadException;
+                AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
+
+                using (PetHost host = new PetHost(cfg, paths, options.OpenSettings, options.Quiet))
+                {
+                    Application.Run(host);
+                }
+                Log.Info("app", "stopped");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Log.Error("app", "fatal " + ex.GetType().Name + ": " + ex.Message);
+                if (!options.Quiet)
+                {
+                    MessageBox.Show("肥鱼桌宠启动失败：" + ex.Message + "\r\n\r\n日志：" + paths.LogFile,
+                        "肥鱼桌宠", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                return 2;
+            }
+            finally
+            {
+                if (mutex != null)
+                {
+                    try { mutex.ReleaseMutex(); } catch { }
+                    try { mutex.Close(); } catch { }
+                }
+            }
+        }
+
+        private static void OnThreadException(object sender, ThreadExceptionEventArgs e)
+        {
+            Log.Error("app", "UI exception " + e.Exception.GetType().Name + ": " + e.Exception.Message);
+        }
+
+        private static void OnUnhandledException(object sender, UnhandledExceptionEventArgs e)
+        {
+            Exception ex = e.ExceptionObject as Exception;
+            Log.Error("app", "unhandled " + (ex == null ? "unknown" : ex.GetType().Name));
+        }
+
+        private static void SignalExisting(string profile, bool openSettings)
+        {
+            string suffix = openSettings ? "-settings" : "-show";
+            string name = "Local\\dsh-standalone-pet-" + profile + suffix;
+            for (int attempt = 0; attempt < 20; attempt++)
+            {
+                try
+                {
+                    using (EventWaitHandle handle = EventWaitHandle.OpenExisting(name))
+                    {
+                        handle.Set();
+                        return;
+                    }
+                }
+                catch (WaitHandleCannotBeOpenedException)
+                {
+                    Thread.Sleep(100);
+                }
+                catch (Exception)
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
