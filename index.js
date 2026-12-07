@@ -285,6 +285,8 @@ export const Config = z === undefined
     /** Hearing tags: emotion + acoustic event for each utterance (needs the
      *  SenseVoice weights; missing weights only mean no emotion, never no text). */
     asrTags: z.boolean().default(true).volatile(),
+    /** Pre-roll kept before each utterance, in ms (0 = off). */
+    asrPrerollMs: z.number().default(0).volatile(),
     /** Drop transcripts the model invented out of music or noise. */
     asrArtifactFilter: z.boolean().default(true).volatile(),
     /** Speech gate: auto (Silero when installed) | silero | energy. */
@@ -6650,6 +6652,7 @@ export function apply(ctx, rawConfig) {
         vadEngine: String(readOption(config, 'asrVad', 'auto')).trim().toLowerCase(),
         tagModel: String(readOption(config, 'asrTagModel', '')).trim(),
         vadThreshold: numberOption(readOption(config, 'asrVadThreshold', -42), -80, 0, -42),
+      vadPrerollMs: Math.round(numberOption(readOption(config, 'asrPrerollMs', 0), 0, 1000, 0)),
       }
     }
     if (engine !== ASR_ENGINE_WHISPER && engine !== ASR_ENGINE_HTTP) return null

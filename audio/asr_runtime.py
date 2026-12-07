@@ -22,6 +22,7 @@ tagging pass costs ~0.4 s of CPU for a 7 s utterance, and the audio loop must no
 wait for it.
 """
 
+import numpy as np
 import base64
 import os
 import heapq
@@ -159,6 +160,10 @@ class AsrRuntime:
             # others are built on first use so an unused channel costs nothing.
             self.segmenter = segmenter
             self.segmenters = {DEFAULT_CHANNEL: segmenter}
+            # Pre-roll ring per channel: the segmenter trims the first few
+            # phonemes of a loud line, so the audio *before* the current block
+            # is kept and prepended when an utterance comes back. Off by default.
+            self.preroll = {}
             self.vad_engine = getattr(segmenter, "name", "energy")
             self.vad_note = note
             self.worker = threading.Thread(target=self._worker_loop, daemon=True)
@@ -172,6 +177,7 @@ class AsrRuntime:
             self.worker = None
             self.segmenter = None
             self.segmenters = {}
+            self.preroll = {}
             self.tagger = None
             self.queue = None
             self.backend = None
@@ -193,14 +199,35 @@ class AsrRuntime:
         segmenter = self._segmenter_for(channel_name(channel))
         if segmenter is None or queue_ref is None or not self.running:
             return
+        samples = int(self.config.get("vadPrerollMs") or 0) * 16
+        previous = self._take_preroll(channel_name(channel), pcm, samples) if samples > 0 else None
         for utterance in segmenter.feed(pcm):
             if utterance.size < 1600:  # < 0.1 s, not speech
                 continue
-            item = (channel_name(channel), time.time() - utterance.size / 16000.0, utterance)
+            audio = utterance
+            if previous is not None and previous.size > 0:
+                audio = np.concatenate([previous, np.asarray(utterance, dtype=np.float32)])
+            item = (channel_name(channel), time.time() - audio.size / 16000.0, audio)
             try:
                 queue_ref.put_nowait(item)
             except queue.Full:
                 pass
+
+    def _take_preroll(self, name, pcm, samples):
+        """Return the audio before this block, then remember the newest window."""
+        if samples <= 0:
+            return None
+        ring = getattr(self, "preroll", None)
+        if ring is None:
+            ring = {}
+            self.preroll = ring
+        buf = ring.get(name)
+        if buf is None:
+            buf = np.zeros(0, dtype=np.float32)
+        previous = buf
+        merged = np.concatenate([buf, pcm]) if buf.size else np.asarray(pcm, dtype=np.float32)
+        ring[name] = merged[-samples:].copy()
+        return previous
 
     def _segmenter_for(self, channel):
         """Return the segmenter for one channel, creating it on first use."""

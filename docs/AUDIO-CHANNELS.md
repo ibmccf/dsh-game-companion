@@ -10,7 +10,7 @@
 | A1 | ASR 结果带 `channel`；单 worker 改为通道优先队列（game > player > desktop，同级 FIFO）；**每通道独立分段器**（首次使用时创建，未启用不耗资源）；game 与 player 进 ASR，desktop 只出电平/标签（省 CPU） | `audio/asr_runtime.py`、`audio/service.py` |
 | A2 | 路由探测：认出 `CABLE / VoiceMeeter / Virtual` 设备就把 game 指过去；没有虚拟声卡时 game 降级为与 desktop 同源，状态写 `alias(desktop)`，不报错；**Host 侧**在 `audioSource` 为空且启用 ≥2 通道时改用 `/channels/start`，单路仍走旧 `/start` | `lib/audio-channels.js`、`index.js` |
 | A4 | 跨通道去重加时钟偏差容忍（默认 0，调用方传 150ms；显式窗口不被暗中加宽） | `lib/audio-channels.js`、`index.js` |
-| A3（部分） | 玩家提问即作废队列（`segmentSeq` 自增）并**取消独立桌宠的当前世代**（`updateStream({cancelled:true})`，generation/seq 前移），记 `playback-interrupt` | `index.js` `notePlayerAsk`、`interruptPetPlayback` |
+| A3（部分） | 玩家提问即作废队列（`segmentSeq` 自增）并**取消独立桌宠的当前世代**（`updateStream({cancelled:true})`，generation/seq 前移），记 `playback-interrupt`；**pre-roll** 按 `asrPrerollMs`（默认 0＝关）在每段语音前补 ≤200ms 音频 | `index.js` `notePlayerAsk`/`interruptPetPlayback`、`audio/asr_runtime.py` `_take_preroll` |
 
 ## 2. 接口
 
