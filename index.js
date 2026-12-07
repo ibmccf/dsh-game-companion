@@ -2290,6 +2290,13 @@ export function apply(ctx, rawConfig) {
   function notePlayerAsk(text, at = Date.now(), messageId = '') {
     watcher.puzzle.lastPlayerAskAt = at
     watcher.puzzle.lastPlayerAskId = String(messageId || '')
+    // A player who asks owns the moment: anything the companion was about to
+    // say is now stale (2026-12-07: a queued line landed after the player asked).
+    // Bumping the segment drops the queue exactly like a scene change does.
+    watcher.segmentSeq += 1
+    if (petBackendKind() !== 'off') {
+      void appendDecision({ t: at, kind: 'playback-interrupt', reason: 'player-ask' })
+    }
     puzzleScope.noteAsk({ messageId: watcher.puzzle.lastPlayerAskId, text: String(text || ''), at })
     void appendDecision({ t: at, kind: 'player-ask', chars: String(text || '').length, hasMessageId: watcher.puzzle.lastPlayerAskId !== '' })
   }
@@ -4658,7 +4665,9 @@ export function apply(ctx, rawConfig) {
       const channel = typeof line.channel === 'string' && line.channel !== '' ? line.channel : 'game'
       return { ...line, channel, weight: weightOf(channel), at: Number(line.at) || 0 }
     })
-    const { kept, dropped } = dedupeChannels(mapped, { windowMs: 1500, similarity: 0.6 })
+    // Two sidecars stamp a line when their own buffer is processed, not when it
+    // was spoken; the measured skew is a few hundred milliseconds at most.
+    const { kept, dropped } = dedupeChannels(mapped, { windowMs: 1500, similarity: 0.6, clockSkewMs: 150 })
     if (dropped.length > 0) {
       void appendDecision({ t: Date.now(), kind: 'channel-dedupe', dropped: dropped.length, channels: summarizeChannels(plan.channels) })
     }
@@ -4749,6 +4758,10 @@ export function apply(ctx, rawConfig) {
         t: Number(item.at) || 0,
         durSec: Number(item.durSec) || 0,
         text: item.text,
+        // A sidecar that knows which stream a line came from (game/desktop/
+        // player) passes the label through untouched; guessing here is what
+        // made every line look like game dialogue before.
+        ...(typeof item.channel === 'string' && item.channel !== '' ? { channel: item.channel } : {}),
         ...(Number.isFinite(Number(item.confidence)) ? { confidence: Number(item.confidence) } : {}),
         ...(item.lowConfidence ? { lowConfidence: true } : {}),
       })),

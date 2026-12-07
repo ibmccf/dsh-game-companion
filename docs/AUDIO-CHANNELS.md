@@ -1,0 +1,41 @@
+# 三通道音频（阶段 A）
+
+> 默认关闭；`audioChannels` 留空时行为与旧版一致
+
+## 1. 批次与落点
+
+| 批次 | 做了什么 | 落点 |
+|---|---|---|
+| A0 | 侧车从单 `STATE` 改为通道注册表：每通道独立 stream / segmenter / 事件队列 / 锁；新增 `/channels`、`/channels/start`、`/channels/stop`；事件 id 全局单调，`/events` 合并后按 id 排序 | `audio/service.py` |
+| A1 | ASR 结果带 `channel`；单 worker 改为通道优先队列（game > player > desktop，同级 FIFO）；旧 2 元组入队仍按 game | `audio/asr_runtime.py` |
+| A2 | 路由探测：认出 `CABLE / VoiceMeeter / Virtual` 设备就把 game 指过去；没有虚拟声卡时 game 降级为与 desktop 同源，状态写 `alias(desktop)`，不报错 | `lib/audio-channels.js` |
+| A4 | 跨通道去重加时钟偏差容忍（默认 0，调用方传 150ms；显式窗口不被暗中加宽） | `lib/audio-channels.js`、`index.js` |
+| A3（部分） | 玩家提问即作废队列：`segmentSeq` 自增丢弃待发桌宠句，并记 `playback-interrupt` | `index.js` `notePlayerAsk` |
+
+## 2. 接口
+
+```
+GET  /channels                 -> {"channels":[{"channel","running","source","startedAt","lastError","events","frames"}]}
+POST /channels/start           -> {"channels":[{"channel":"game","source":"loopback"}]}
+POST /channels/stop            -> {"channels":["desktop"]}   # 空数组=全部
+GET  /events?since=N           -> 三通道事件按 id 合并
+GET  /health                   -> 旧字段 + "channels"
+```
+
+旧的 `POST /start`（单流）仍然可用，并在状态里以 `game` 通道出现。
+
+## 3. 已验证（2026-12-07）
+
+| 项 | 结果 |
+|---|---|
+| 侧车通道冒烟 | `ocr\\venv\\Scripts\\python.exe audio/test_channels.py` 8 项全 PASS：/health 含 channels、空表、未知通道被拒、缺设备失败但不崩、进程存活、/events 游标、旧 /start 仍报错、失败通道不留 running |
+| ASR 优先队列 | `ChannelQueue` 入队 desktop/player/game，出队顺序 `game, player, desktop`；未知标签归一为 game |
+| Host 侧 | 通道标签透传、时钟偏差 150ms、提问打断均有断言（`tests/audio-wiring.test.mjs`、`tests/audio-channels.test.mjs`，共 19 例） |
+
+## 4. 未验证 / 已知边界
+
+1. **没有真实声卡联调**：本机没有虚拟声卡，`game` 通道目前只能走 loopback；A2 的「探测到 CABLE 就指过去」只有纯函数测试。
+2. **桌面与玩家通道不喂 ASR**：单分段器无法把两路设备分开，混流会凭空造出台词，所以 A0/A1 只让 `game` 进 ASR；desktop/player 仍产出电平与标签事件。真正的按通道转写要等每通道独立分段器。
+3. **打断只作废队列，不停正在播的语音**：独立桌宠的 `cancelled` 世代取消尚未接线。
+4. **index.js 仍用旧 /start 启动单路**：A0 的 `/channels/start` 已可用，但 Host 侧的启动改造留给下一步，避免一次改两个面。
+5. **没有 AEC**：麦克风外放仍会收进游戏与 TTS，默认关。

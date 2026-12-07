@@ -1,0 +1,24 @@
+/** The audio batch stays wired into the Host and the channel module. */
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const host = readFileSync(join(here, '..', 'index.js'), 'utf8')
+
+test('a channel label from the sidecar reaches the speech line', () => {
+  assert.match(host, /\.\.\.\(typeof item\.channel === 'string' && item\.channel !== '' \? \{ channel: item\.channel \} : \{\}\)/)
+})
+
+test('cross-channel de-duplication is told about the clock skew', () => {
+  assert.match(host, /clockSkewMs: 150/)
+})
+
+test('a player question cancels what was queued', () => {
+  assert.match(host, /reason: 'player-ask'/)
+  const ask = host.indexOf('function notePlayerAsk')
+  const bump = host.indexOf('watcher.segmentSeq += 1', ask)
+  assert.ok(ask > 0 && bump > ask, 'the seat change must sit inside notePlayerAsk')
+})

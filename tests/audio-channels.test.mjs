@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import {
+import { describeRouting, resolveRouting, 
   channelLabel,
   dedupeChannels,
   normalizeChannels,
@@ -126,4 +126,45 @@ test('the log summary marks every channel in one line', () => {
   assert.equal(summarizeChannels(normalizeChannels([]).channels), 'game✓ desktop✓ player✗')
   assert.equal(summarizeChannels([{ channel: 'game', enabled: false }]), 'game✗')
   assert.equal(summarizeChannels([]), '')
+})
+
+test('without a virtual cable the game channel degrades to the desktop loopback', () => {
+  const routing = resolveRouting({
+    channels: [{ channel: 'game', source: 'loopback', enabled: true }, { channel: 'desktop', source: 'loopback', enabled: true }],
+    deviceNames: ['Speakers (Realtek)', 'Microphone (USB)'],
+  })
+  const game = routing.channels.find((entry) => entry.channel === 'game')
+  assert.equal(game.route, 'alias(desktop)')
+  assert.equal(game.source, 'loopback')
+  assert.deepEqual(routing.warnings, ['game-alias-desktop'])
+  assert.match(describeRouting(routing), /游戏=loopback\(降级\)/)
+})
+
+test('a virtual cable is picked up and named in the status line', () => {
+  const routing = resolveRouting({
+    channels: [{ channel: 'game', source: 'loopback', enabled: true }, { channel: 'desktop', source: 'loopback', enabled: true }],
+    deviceNames: ['CABLE Input (VB-Audio Virtual Cable)', 'Speakers (Realtek)'],
+  })
+  const game = routing.channels.find((entry) => entry.channel === 'game')
+  assert.equal(game.route, 'virtual')
+  assert.match(game.source, /^device:CABLE Input/)
+  assert.deepEqual(routing.warnings, [])
+  assert.match(describeRouting(routing), /游戏=device:CABLE Input/)
+})
+
+test('routing never changes the non-game channels', () => {
+  const desktop = { channel: 'desktop', source: 'loopback', enabled: true, weight: 0.4 }
+  const routing = resolveRouting({ channels: [desktop], deviceNames: ['CABLE Input'] })
+  assert.deepEqual(routing.channels[0], desktop)
+  assert.equal(describeRouting({}), '')
+})
+
+test('cross-channel duplicate matching tolerates a small clock skew', () => {
+  const base = { text: '钥匙在门后面', channel: 'game', weight: 1 }
+  // 1.6 s apart: outside the 1.5 s window, but inside it once the skew is added.
+  const outside = dedupeChannels([{ ...base, at: 0 }, { ...base, channel: 'desktop', weight: 0.4, at: 1600 }], { clockSkewMs: 0 })
+  assert.equal(outside.dropped.length, 0)
+  const inside = dedupeChannels([{ ...base, at: 0 }, { ...base, channel: 'desktop', weight: 0.4, at: 1600 }], { clockSkewMs: 150 })
+  assert.equal(inside.dropped.length, 1)
+  assert.equal(inside.dropped[0].line.channel, 'desktop')
 })

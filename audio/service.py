@@ -67,6 +67,42 @@ STATE = {
 
 MAX_EVENTS = 500
 
+# Channel registry (A0). The legacy single-stream STATE above stays as-is so the
+# old /start path keeps working byte for byte; each extra channel gets its own
+# state dict, lock and capture thread, and the plugin reads them through
+# /channels. Event ids stay globally monotonic: index.js keeps one "since"
+# cursor, so two channels numbering from 1 would silently drop lines.
+CHANNELS = {}
+CHANNEL_LOCK = threading.Lock()
+EVENT_ID = {"value": 1}
+EVENT_ID_LOCK = threading.Lock()
+CHANNEL_NAMES = ("game", "desktop", "player")
+
+
+def next_event_id():
+    """One id space for every channel; the Host merges by id, not by arrival."""
+    with EVENT_ID_LOCK:
+        value = EVENT_ID["value"]
+        EVENT_ID["value"] = value + 1
+        return value
+
+
+def blank_state():
+    """A fresh per-channel state with the same shape as the legacy STATE."""
+    return {
+        "running": False,
+        "device": None,
+        "error": "",
+        "events": [],
+        "next_id": 1,
+        "thread": None,
+        "stop": None,
+        "sample_rate": 0,
+        "channels": 0,
+        "frames": 0,
+        "latest": None,
+    }
+
 # Speech-to-text channel; independent from the acoustic feature channel.
 ASR = AsrRuntime()
 
@@ -214,7 +250,20 @@ def classify(db, bass, bpm, flux, silence_sec, flatness=0.5, speech=0.0, high=0.
     return state, tags, sounds
 
 
-def capture_loop(stop_event, device_selector):
+def capture_loop(stop_event, device_selector, state=None, state_lock=None, channel="game"):
+    """Capture one device into `state`.
+
+    Defaults keep the legacy single-stream call working; the channel API passes
+    its own state and lock so three streams never share a counter or a buffer.
+    """
+    if state is None:
+        state = STATE
+    if state_lock is None:
+        state_lock = STATE_LOCK
+    # Only the game channel feeds the shared ASR: one segmenter cannot keep two
+    # devices apart, and a mixed stream would invent dialogue nobody spoke.
+    # Desktop and player still produce level and tag events.
+    asr_channel = "game" if channel == "game" else None
     """Capture audio and append feature events until stop_event is set."""
     import pyaudiowpatch as pyaudio
 
@@ -238,10 +287,10 @@ def capture_loop(stop_event, device_selector):
             input=True,
             input_device_index=int(info["index"]),
         )
-        with STATE_LOCK:
-            STATE["device"] = {"index": int(info["index"]), "name": str(info["name"]), "rate": rate, "channels": channels}
-            STATE["sample_rate"] = rate
-            STATE["channels"] = channels
+        with state_lock:
+            state["device"] = {"index": int(info["index"]), "name": str(info["name"]), "rate": rate, "channels": channels}
+            state["sample_rate"] = rate
+            state["channels"] = channels
 
         window_chunks = max(1, int(WINDOW_MS / CHUNK_MS))
         buffer = []
@@ -262,15 +311,16 @@ def capture_loop(stop_event, device_selector):
             if channels > 1:
                 samples = samples.reshape(-1, channels).mean(axis=1)
             buffer.append(samples)
-            with STATE_LOCK:
-                STATE["frames"] += 1
+            with state_lock:
+                state["frames"] += 1
             if len(buffer) < window_chunks:
                 continue
 
             block = np.concatenate(buffer)
             buffer = []
             block = resample_to_16k(block, rate)
-            ASR.feed(block)
+            if asr_channel is not None:
+                ASR.feed(block, asr_channel)
             rms = float(np.sqrt(np.mean(block ** 2)) + 1e-9)
             db = 20.0 * math.log10(rms)
             spectrum = np.abs(np.fft.rfft(block * np.hanning(len(block))))
@@ -298,8 +348,8 @@ def capture_loop(stop_event, device_selector):
                 silence_sec = 0.0
 
             state, tags, sounds = classify(db, bass, bpm, flux, silence_sec, flatness, speech, high)
-            with STATE_LOCK:
-                STATE["latest"] = {
+            with state_lock:
+                state["latest"] = {
                     "t": int(time.time() * 1000),
                     "db": round(db, 1),
                     "bass": round(bass, 3),
@@ -341,12 +391,12 @@ def capture_loop(stop_event, device_selector):
                             "labels": labels,
                             "silenceSec": 0.0,
                         }
-                        with STATE_LOCK:
-                            sound_event["id"] = STATE["next_id"]
-                            STATE["next_id"] += 1
-                            STATE["events"].append(sound_event)
-                            if len(STATE["events"]) > MAX_EVENTS:
-                                STATE["events"] = STATE["events"][-MAX_EVENTS:]
+                        with state_lock:
+                            sound_event["id"] = state["next_id"]
+                            state["next_id"] += 1
+                            state["events"].append(sound_event)
+                            if len(state["events"]) > MAX_EVENTS:
+                                state["events"] = state["events"][-MAX_EVENTS:]
 
             now = time.time()
             changed = state != previous_state or tags != previous_tags
@@ -368,15 +418,14 @@ def capture_loop(stop_event, device_selector):
                     "speech": round(speech, 3),
                     "silenceSec": round(silence_sec, 1),
                 }
-                with STATE_LOCK:
-                    event["id"] = STATE["next_id"]
-                    STATE["next_id"] += 1
-                    STATE["events"].append(event)
-                    if len(STATE["events"]) > MAX_EVENTS:
-                        STATE["events"] = STATE["events"][-MAX_EVENTS:]
+                with state_lock:
+                    event["id"] = next_event_id()
+                    state["events"].append(event)
+                    if len(state["events"]) > MAX_EVENTS:
+                        state["events"] = state["events"][-MAX_EVENTS:]
     except Exception as exc:  # noqa: BLE001 - surface the reason instead of dying
-        with STATE_LOCK:
-            STATE["error"] = str(exc)
+        with state_lock:
+            state["error"] = str(exc)
     finally:
         try:
             if stream is not None:
@@ -385,8 +434,8 @@ def capture_loop(stop_event, device_selector):
         except Exception:  # noqa: BLE001
             pass
         audio.terminate()
-        with STATE_LOCK:
-            STATE["running"] = False
+        with state_lock:
+            state["running"] = False
 
 
 def start_capture(device_selector):
@@ -420,6 +469,118 @@ def stop_capture():
         stop_event.set()
     SOUND.update({"last": "", "lastAt": 0.0})
     return {"ok": True}
+
+
+
+def _channel_entry(name):
+    with CHANNEL_LOCK:
+        entry = CHANNELS.get(name)
+        if entry is None:
+            entry = {
+                "state": blank_state(),
+                "lock": threading.Lock(),
+                "stop": None,
+                "source": "",
+                "started_at": 0.0,
+            }
+            CHANNELS[name] = entry
+        return entry
+
+
+def start_channel(name, source):
+    """Start one named channel. A second start is reported, not applied twice."""
+    if name not in CHANNEL_NAMES:
+        return {"ok": False, "error": "unknown channel: " + str(name), "channel": str(name)}
+    selector = str(source or "").strip() or "loopback"
+    entry = _channel_entry(name)
+    with entry["lock"]:
+        if entry["state"]["running"]:
+            return {"ok": True, "already": True, "channel": name, "source": entry["source"]}
+        state = blank_state()
+        stop_event = threading.Event()
+        state["stop"] = stop_event
+        state["running"] = True
+        entry["state"] = state
+        entry["stop"] = stop_event
+        entry["source"] = selector
+        entry["started_at"] = time.time()
+        thread = threading.Thread(
+            target=capture_loop,
+            args=(stop_event, selector, state, entry["lock"], name),
+            daemon=True,
+        )
+        state["thread"] = thread
+        thread.start()
+    time.sleep(0.4)
+    with entry["lock"]:
+        if entry["state"]["error"]:
+            entry["state"]["running"] = False
+            return {"ok": False, "channel": name, "source": selector, "error": entry["state"]["error"]}
+        return {"ok": True, "channel": name, "source": selector}
+
+
+def stop_channel(name):
+    entry = _channel_entry(name)
+    with entry["lock"]:
+        stop_event = entry["stop"]
+        entry["state"]["running"] = False
+    if stop_event is not None:
+        stop_event.set()
+    return {"ok": True, "channel": name}
+
+
+def channel_status():
+    """One entry per channel, in a stable order, for /channels and /health."""
+    out = []
+    with CHANNEL_LOCK:
+        names = list(CHANNELS.keys())
+    for name in names:
+        entry = CHANNELS.get(name)
+        if entry is None:
+            continue
+        with entry["lock"]:
+            state = entry["state"]
+            out.append({
+                "channel": name,
+                "running": bool(state["running"]),
+                "source": entry["source"],
+                "startedAt": entry["started_at"],
+                "lastError": state["error"],
+                "events": len(state["events"]),
+                "frames": state["frames"],
+            })
+    # The legacy /start path is the game channel: report it as such.
+    with STATE_LOCK:
+        legacy_running = bool(STATE["running"])
+        legacy_device = STATE["device"]
+        legacy_error = STATE["error"]
+        legacy_events = len(STATE["events"])
+        legacy_frames = STATE["frames"]
+    if legacy_running and not any(item["channel"] == "game" for item in out):
+        out.insert(0, {
+            "channel": "game",
+            "running": True,
+            "source": legacy_device or "",
+            "startedAt": 0.0,
+            "lastError": legacy_error,
+            "events": legacy_events,
+            "frames": legacy_frames,
+        })
+    return out
+
+
+def all_events_since(since):
+    """Every channel's events, merged by id: one cursor serves all streams."""
+    events = []
+    with STATE_LOCK:
+        events.extend(event for event in STATE["events"] if event["id"] > since)
+    with CHANNEL_LOCK:
+        entries = [CHANNELS[name] for name in list(CHANNELS.keys())]
+    for entry in entries:
+        with entry["lock"]:
+            events.extend(event for event in entry["state"]["events"] if event["id"] > since)
+    events.sort(key=lambda event: event["id"])
+    return events
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -459,10 +620,15 @@ class Handler(BaseHTTPRequestHandler):
                     "frames": STATE["frames"],
                     "asr": ASR.status(),
                 }
+            # channel_status() takes the same lock: never call it inside the block.
+            payload["channels"] = channel_status()
             tagger = SOUND["tagger"]
             payload["sound"] = tagger.status() if tagger is not None else {"engine": "off", "ready": False}
             payload["sound"]["error"] = payload["sound"].get("error") or SOUND["error"]
             self._json(200, payload)
+            return
+        if path == "/channels":
+            self._json(200, {"channels": channel_status()})
             return
         if path == "/devices":
             try:
@@ -478,15 +644,20 @@ class Handler(BaseHTTPRequestHandler):
                         since = int(part[6:])
                     except ValueError:
                         since = 0
+            events = all_events_since(since)
             with STATE_LOCK:
-                events = [event for event in STATE["events"] if event["id"] > since]
-                self._json(200, {
-                    "events": events,
-                    "running": STATE["running"],
-                    "nextId": STATE["next_id"],
-                    "device": STATE["device"],
-                    "error": STATE["error"],
-                })
+                legacy_running = STATE["running"]
+                legacy_device = STATE["device"]
+                legacy_error = STATE["error"]
+            channels = channel_status()
+            self._json(200, {
+                "events": events,
+                "running": legacy_running or any(item["running"] for item in channels),
+                "nextId": EVENT_ID["value"],
+                "device": legacy_device,
+                "error": legacy_error,
+                "channels": channels,
+            })
             return
         if path == "/level":
             with STATE_LOCK:
@@ -538,6 +709,29 @@ class Handler(BaseHTTPRequestHandler):
             result = start_capture(selector)
             result["sound"] = sound
             self._json(200, result)
+            return
+        if path == "/channels/start":
+            body = self._body()
+            wanted = body.get("channels")
+            if not isinstance(wanted, list):
+                wanted = [{"channel": body.get("channel", "game"), "source": body.get("source", "loopback")}]
+            results = []
+            for item in wanted:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("enabled") is False:
+                    continue
+                results.append(start_channel(item.get("channel", "game"), item.get("source", "loopback")))
+            self._json(200, {"ok": all(result.get("ok") for result in results) if results else True, "results": results})
+            return
+        if path == "/channels/stop":
+            body = self._body()
+            wanted = body.get("channels")
+            if not isinstance(wanted, list) or not wanted:
+                with CHANNEL_LOCK:
+                    wanted = list(CHANNELS.keys())
+            results = [stop_channel(name) for name in wanted]
+            self._json(200, {"ok": True, "results": results})
             return
         if path == "/stop":
             self._json(200, stop_capture())

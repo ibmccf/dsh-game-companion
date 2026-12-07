@@ -24,6 +24,7 @@ wait for it.
 
 import base64
 import os
+import heapq
 import queue
 import statistics
 import threading
@@ -40,6 +41,62 @@ MAX_SEGMENTS = 32
 SEGMENTS_PER_POLL = 6
 # Upper bound for the base64 payload of one poll response (~1 MB of text).
 SEGMENT_PAYLOAD_BUDGET = 1_400_000
+
+
+# --- channel-aware work queue (A1) ---------------------------------------
+# One worker keeps the CPU budget (a single stream already runs ~9x real time),
+# but the three capture channels must not be served in arrival order: a game
+# line decides what the companion says, a desktop notification does not. So the
+# queue is a small priority heap: game > player > desktop, FIFO inside a level.
+CHANNELS = ("game", "player", "desktop")
+DEFAULT_CHANNEL = "game"
+CHANNEL_PRIORITY = {"game": 0, "player": 1, "desktop": 2}
+
+
+def channel_name(value):
+    """Normalise a label; anything unknown is game, matching the old default."""
+    name = str(value or "").strip().lower()
+    return name if name in CHANNEL_PRIORITY else DEFAULT_CHANNEL
+
+
+class ChannelQueue:
+    """A queue.Queue work-alike ordered by channel priority, then arrival."""
+
+    def __init__(self, maxsize=32):
+        self.maxsize = maxsize
+        self._heap = []
+        self._seq = 0
+        self._cond = threading.Condition()
+
+    def put_nowait(self, item):
+        channel, started_at, pcm = item
+        with self._cond:
+            if len(self._heap) >= self.maxsize:
+                raise queue.Full
+            self._seq += 1
+            heapq.heappush(
+                self._heap,
+                (CHANNEL_PRIORITY.get(channel, CHANNEL_PRIORITY[DEFAULT_CHANNEL]), self._seq, channel, started_at, pcm),
+            )
+            self._cond.notify()
+
+    def get(self, timeout=None):
+        deadline = None if timeout is None else time.time() + float(timeout)
+        with self._cond:
+            while not self._heap:
+                remaining = None if deadline is None else deadline - time.time()
+                if remaining is not None and remaining <= 0:
+                    raise queue.Empty
+                self._cond.wait(remaining)
+            priority, seq, channel, started_at, pcm = heapq.heappop(self._heap)
+            return channel, started_at, pcm
+
+    def qsize(self):
+        with self._cond:
+            return len(self._heap)
+
+    def empty(self):
+        return self.qsize() == 0
 
 
 class AsrRuntime:
@@ -94,7 +151,7 @@ class AsrRuntime:
             self.transcribed = 0
             self.artifacts = 0
             self.last_artifact = ""
-            self.queue = queue.Queue(maxsize=32)
+            self.queue = ChannelQueue(maxsize=32)
             segmenter, note = create_segmenter(config)
             self.segmenter = segmenter
             self.vad_engine = getattr(segmenter, "name", "energy")
@@ -120,8 +177,12 @@ class AsrRuntime:
         return {"ok": True}
 
     # ---- capture side ----------------------------------------------------
-    def feed(self, pcm):
-        """Feed one 16 kHz float32 block; enqueues completed utterances."""
+    def feed(self, pcm, channel=DEFAULT_CHANNEL):
+        """Feed one 16 kHz float32 block; enqueues completed utterances.
+
+        `channel` travels with the utterance so a finished line can still say
+        where it came from after the worker picked it up.
+        """
         segmenter = self.segmenter
         queue_ref = self.queue
         if segmenter is None or queue_ref is None or not self.running:
@@ -129,7 +190,7 @@ class AsrRuntime:
         for utterance in segmenter.feed(pcm):
             if utterance.size < 1600:  # < 0.1 s, not speech
                 continue
-            item = (time.time() - utterance.size / 16000.0, utterance)
+            item = (channel_name(channel), time.time() - utterance.size / 16000.0, utterance)
             try:
                 queue_ref.put_nowait(item)
             except queue.Full:
@@ -181,12 +242,12 @@ class AsrRuntime:
             if not running or queue_ref is None:
                 return
             try:
-                started_at, pcm = queue_ref.get(timeout=1.0)
+                channel, started_at, pcm = queue_ref.get(timeout=1.0)
             except queue.Empty:
                 continue
             if deferred:
                 # dsh-speech: no model here. Park the WAV for the plugin host.
-                self._emit_segment(started_at, pcm, tagger)
+                self._emit_segment(started_at, pcm, tagger, channel)
                 continue
             try:
                 result = backend.transcribe(pcm)
@@ -212,6 +273,7 @@ class AsrRuntime:
                 "t": int(started_at * 1000),
                 "durSec": dur_sec,
                 "text": text,
+                "channel": channel,
                 "language": result.get("language") or "",
                 "ms": int(result.get("ms") or 0),
                 "db": features["db"],
@@ -242,7 +304,7 @@ class AsrRuntime:
                     self.events = self.events[-MAX_EVENTS:]
 
     # ---- deferred (dsh-speech) -------------------------------------------
-    def _emit_segment(self, started_at, pcm, tagger):
+    def _emit_segment(self, started_at, pcm, tagger, channel=DEFAULT_CHANNEL):
         """Queue one utterance as WAV + acoustic tags for the plugin host."""
         dur_sec = round(pcm.size / 16000.0, 2)
         features = prosody(pcm)
@@ -251,6 +313,7 @@ class AsrRuntime:
             "id": 0,
             "t": int(started_at * 1000),
             "durSec": dur_sec,
+            "channel": channel_name(channel),
             "wav": base64.b64encode(pcm_to_wav_bytes(pcm)).decode("ascii"),
             "db": features["db"],
             "style": voice_style(features, dur_sec, baseline),
