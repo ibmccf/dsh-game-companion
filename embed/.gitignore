@@ -1,0 +1,10 @@
+# User-provided ONNX weights - never committed (see README.md).
+models/
+
+# Optional local virtualenv for the sidecar.
+venv/
+.venv/
+
+# Python bytecode.
+__pycache__/
+*.pyc

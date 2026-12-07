@@ -28,6 +28,9 @@ window.__ModuleLoader__.load({
      * the next wake actually sends (the old local copy did drift: it still capped
      * replies at a much longer length than the Host allowed).
      */
+    // The semantic group writes through the same save path as every other row.
+    FIELDS.push('semanticEnabled', 'semanticShadow', 'semanticDedup', 'semanticDedupThreshold', 'semanticDedupWindowSec', 'semanticRecall', 'semanticRecallThreshold', 'semanticRecallTopN', 'semanticRecallBudget', 'semanticModelPath', 'semanticTimeoutMs', 'semanticServicePort')
+
     const WAKE_PROMPT_PRESETS = {
       buddy: { label: '搭子' },
       narrator: { label: '解说员' },
@@ -2168,6 +2171,97 @@ window.__ModuleLoader__.load({
             onChange: (on) => update('decisionLog', on),
           })),
 
+        h(SectionMark, { title: '语义记忆（实验）', hint: '去重与召回：默认关闭，关掉时与旧版一致' }),
+
+        h(Row, { label: '总开关', hint: '打开后才会启动 embed 侧车。缺模型或侧车失败时自动禁用，不影响其它功能。' },
+          h(Toggle, {
+            label: '启用语义去重与召回',
+            checked: draft.values.semanticEnabled === true,
+            disabled,
+            onChange: (on) => update('semanticEnabled', on),
+          })),
+
+        draft.values.semanticEnabled === true
+          ? [
+            h(Row, { label: '影子模式', hint: '只算分、只写日志，不改变任何输出。先用日志确认阈值再关闭。' },
+              h(Toggle, {
+                label: '只记录，不拦截',
+                checked: draft.values.semanticShadow !== false,
+                disabled,
+                onChange: (on) => update('semanticShadow', on),
+              })),
+
+            h(Row, { label: '语义去重', hint: '自动桌宠句与最近说过的话算余弦，超过阈值就不发。聊天正文与 🧩 解谜句不受影响。阈值越大越严格，0.92 约等于「几乎同一句」。' },
+              h('input', {
+                type: 'number', min: 0.6, max: 0.99, step: 0.01,
+                value: String(draft.values.semanticDedupThreshold ?? 0.92),
+                disabled,
+                onChange: (event) => update('semanticDedupThreshold', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('input', {
+                type: 'number', min: 0, max: 3600, step: 30,
+                title: '只和这个窗口内说过的话比较（秒）',
+                value: String(draft.values.semanticDedupWindowSec ?? 600),
+                disabled,
+                onChange: (event) => update('semanticDedupWindowSec', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '语义召回', hint: '唤醒时按当前画面与台词检索旧记忆，只挑最相关的几条放进提示。预算用完即止，不硬切半句。' },
+              h('input', {
+                type: 'number', min: 0.3, max: 0.95, step: 0.01,
+                title: '最低相关度',
+                value: String(draft.values.semanticRecallThreshold ?? 0.6),
+                disabled,
+                onChange: (event) => update('semanticRecallThreshold', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('input', {
+                type: 'number', min: 1, max: 5, step: 1,
+                title: '每次最多几条',
+                value: String(draft.values.semanticRecallTopN ?? 3),
+                disabled,
+                onChange: (event) => update('semanticRecallTopN', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('input', {
+                type: 'number', min: 0, max: 400, step: 20,
+                title: '字符预算',
+                value: String(draft.values.semanticRecallBudget ?? 180),
+                disabled,
+                onChange: (event) => update('semanticRecallBudget', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '侧车', hint: '模型目录留空时自动找 embed/models/bge-small-zh-v1.5-int8。仓库不带权重，用 tools/get-embed-model.ps1 下载。' },
+              h('input', {
+                type: 'text',
+                value: String(draft.values.semanticModelPath || ''),
+                placeholder: '留空自动',
+                disabled,
+                onChange: (event) => update('semanticModelPath', event.target.value),
+                style: inputStyle(disabled),
+              }),
+              h('input', {
+                type: 'number', min: 1024, max: 65535, step: 1,
+                title: '端口',
+                value: String(draft.values.semanticServicePort ?? 8769),
+                disabled,
+                onChange: (event) => update('semanticServicePort', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('input', {
+                type: 'number', min: 50, max: 2000, step: 50,
+                title: '单次超时（毫秒）',
+                value: String(draft.values.semanticTimeoutMs ?? 300),
+                disabled,
+                onChange: (event) => update('semanticTimeoutMs', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+          ]
+          : null,
+
         h(SectionMark, { title: '缓存与保留', hint: '用途：决定「能往回查多久」——截图、台词、时间线；不影响采样频率，也不等于剧情记忆' }),
 
         h(Row, { label: '保留时长（往回查多久）', hint: '这不是记性，是回看窗口：卡关后回头找线索、玩家说「刚才那个」，以及线索簿里的证据帧，都靠它还在不在。档位按实测节奏换算（约 4 秒一张截图、6 秒一句台词、2 秒一条事件），选中即生效；切到自定义才显示四个环形缓冲的具体数值。' },
@@ -2643,6 +2737,20 @@ window.__ModuleLoader__.load({
       if (next.visionVlm === undefined) next.visionVlm = false
       if (next.visionVlmModel === undefined) next.visionVlmModel = ''
       if (!Number.isFinite(next.visionVlmMaxPer10Min)) next.visionVlmMaxPer10Min = 6
+      // Semantic memory (experiment): same defaults as the Host schema, so an
+      // untouched page saves exactly what the Host would have used.
+      if (next.semanticEnabled === undefined) next.semanticEnabled = false
+      if (next.semanticShadow === undefined) next.semanticShadow = true
+      if (next.semanticDedup === undefined) next.semanticDedup = true
+      if (!Number.isFinite(next.semanticDedupThreshold)) next.semanticDedupThreshold = 0.92
+      if (!Number.isFinite(next.semanticDedupWindowSec)) next.semanticDedupWindowSec = 600
+      if (next.semanticRecall === undefined) next.semanticRecall = true
+      if (!Number.isFinite(next.semanticRecallThreshold)) next.semanticRecallThreshold = 0.6
+      if (!Number.isFinite(next.semanticRecallTopN)) next.semanticRecallTopN = 3
+      if (!Number.isFinite(next.semanticRecallBudget)) next.semanticRecallBudget = 180
+      if (next.semanticModelPath === undefined) next.semanticModelPath = ''
+      if (!Number.isFinite(next.semanticTimeoutMs)) next.semanticTimeoutMs = 300
+      if (!Number.isFinite(next.semanticServicePort)) next.semanticServicePort = 8769
       if (!Number.isFinite(next.visionVlmPort)) next.visionVlmPort = 8768
       if (!Number.isFinite(next.frameHistory)) next.frameHistory = 60
       if (!Number.isFinite(next.eventCapacity)) next.eventCapacity = 500
@@ -2754,6 +2862,13 @@ window.__ModuleLoader__.load({
         if (key === 'changeLocalCut' || key === 'changeAreaCut' || key === 'visionVlm') value = value !== false
         if (key === 'visionVlmMaxPer10Min') value = clamp(Number(value), 1, 60, 6)
         if (key === 'visionVlmPort') value = clamp(Number(value), 1024, 65535, 8768)
+        if (key === 'semanticDedupThreshold') value = clamp(Number(value), 0.6, 0.99, 0.92)
+        if (key === 'semanticDedupWindowSec') value = clamp(Number(value), 0, 3600, 600)
+        if (key === 'semanticRecallThreshold') value = clamp(Number(value), 0.3, 0.95, 0.6)
+        if (key === 'semanticRecallTopN') value = clamp(Number(value), 1, 5, 3)
+        if (key === 'semanticRecallBudget') value = clamp(Number(value), 0, 400, 180)
+        if (key === 'semanticTimeoutMs') value = clamp(Number(value), 50, 2000, 300)
+        if (key === 'semanticServicePort') value = clamp(Number(value), 1024, 65535, 8769)
         if (key === 'intervalMs') value = clamp(Number(value), 500, 60000, 1500)
         if (key === 'changeThreshold') value = clamp(fromPercent(Number(value)), 0.001, 1, 0.03)
         if (key === 'captureMode') value = value === 'window' ? 'window' : 'screen'

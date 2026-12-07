@@ -35,8 +35,8 @@
 
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { access, appendFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { access, appendFile, copyFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { basename, dirname, join, resolve } from 'node:path'
 import { CaptureAgent } from './lib/agent-client.js'
 import { createCaptureProvenance } from './lib/capture-provenance.js'
 import { createWgcAgent } from './lib/wgc-agent.js'
@@ -95,9 +95,12 @@ import { classifyScene, isCreditsText, isMenuText } from './lib/scene-style.js'
 import { normalizeChannels, dedupeChannels, summarizeChannels } from './lib/audio-channels.js'
 import { tagToEmotion } from './lib/pet-emotion.js'
 import { farewellMarkerOf } from './lib/farewell.js'
+import { createEmbedClient } from './lib/embed-client.js'
+import { cosineUnit, planDedup, selectRecall } from './lib/semantic.js'
 import { PROACTIVE_HOLD_MS, holdsProactiveTurn } from './lib/proactive-hold.js'
 import { buildFacts, describeFacts, normalizeRegions } from './lib/scene-parse.js'
 import { buildCaptionRequest, parseCaptionResponse, shouldCaption, normalizeVisionConfig } from './lib/vision-client.js'
+import { buildDialogue, buildTimeline, filterWindow, framesToCopy, parseJsonl, renderPrompt, summarize } from './lib/debrief.js'
 import { createSceneEvidence } from './lib/scene-evidence.js'
 import { isBoundaryState, sceneStateOf } from './lib/scene-state.js'
 import { createVisualEvents } from './lib/visual-events.js'
@@ -382,6 +385,19 @@ export const Config = z === undefined
     visionVlmModel: z.string().default('').volatile(),
     visionVlmMaxPer10Min: z.number().default(6).volatile(),
     visionVlmPort: z.number().default(8768).volatile(),
+    /** Semantic memory (experiment): off by default; shadow mode only logs. */
+    semanticEnabled: z.boolean().default(false).volatile(),
+    semanticShadow: z.boolean().default(true).volatile(),
+    semanticDedup: z.boolean().default(true).volatile(),
+    semanticDedupThreshold: z.number().default(0.92).volatile(),
+    semanticDedupWindowSec: z.number().default(600).volatile(),
+    semanticRecall: z.boolean().default(true).volatile(),
+    semanticRecallThreshold: z.number().default(0.6).volatile(),
+    semanticRecallTopN: z.number().default(3).volatile(),
+    semanticRecallBudget: z.number().default(180).volatile(),
+    semanticModelPath: z.string().default('').volatile(),
+    semanticTimeoutMs: z.number().default(300).volatile(),
+    semanticServicePort: z.number().default(8769).volatile(),
     /** Story memory: one space per game, written by the model, read on every wake. */
     memoryEnabled: z.boolean().default(true).volatile(),
     memorySpace: z.string().default('').volatile(),
@@ -760,6 +776,18 @@ const CONFIG_PARAMETERS = {
     memoryByVideoTitle: { type: 'boolean', description: 'Use the real capture-window title as the memory partition. Window mode only; intended for videos whose titles change less often than game titles. Default false.' },
     memoryFactsPerCharacter: { type: 'number', description: 'How many remembered facts ride next to each character in the digest (0–2). 0 keeps the four-line digest.' },
     memoryWritesPer10Min: { type: 'number', description: 'How many NEW memory entries may be created per 10 minutes (1–20). Updates and thread closures are always allowed.' },
+    semanticEnabled: { type: 'boolean', description: 'Semantic memory (experiment): cosine de-duplication and recall. Off by default; when off nothing starts and behaviour matches the old version.' },
+    semanticShadow: { type: 'boolean', description: 'Shadow mode: score and log what would have been dropped or recalled, never change the output.' },
+    semanticDedup: { type: 'boolean', description: 'Drop an automatic pet line whose cosine to a recent line is at or above the threshold. Chat replies and 🧩 puzzle lines are never dropped.' },
+    semanticDedupThreshold: { type: 'number', description: 'Cosine threshold for semantic de-duplication (0.60–0.99). Higher is stricter; 0.92 is roughly "the same sentence".' },
+    semanticDedupWindowSec: { type: 'number', description: 'Only compare with lines said in this window (0–3600 seconds).' },
+    semanticRecall: { type: 'boolean', description: 'Inject up to a few related memories into the wake as a recall block.' },
+    semanticRecallThreshold: { type: 'number', description: 'Minimum cosine for a recall hit (0.30–0.95).' },
+    semanticRecallTopN: { type: 'number', description: 'Maximum recall lines injected per wake (1–5).' },
+    semanticRecallBudget: { type: 'number', description: 'Character budget for the recall block (0–400).' },
+    semanticModelPath: { type: 'string', description: 'Model directory; empty auto-detects embed/models/bge-small-zh-v1.5-int8.' },
+    semanticTimeoutMs: { type: 'number', description: 'Per-call timeout for the embed sidecar (50–2000 ms); a timeout opens the circuit breaker.' },
+    semanticServicePort: { type: 'number', description: 'Embed sidecar port (1024–65535, default 8769).' },
     notifyMinGapMs: { type: 'number', description: 'Minimum gap between two proactive reminders, in milliseconds (0–3600000). 0 means no minimum: every qualifying change may wake the model.' },
     notifyUnlimited: { type: 'boolean', description: 'Drop the per-window reminder cap entirely: real-time mode, one wake per change.' },
     notifyMaxPer10Min: { type: 'number', description: 'Reminder cap per ten-minute window while notifyUnlimited is off; 0 also means unlimited.' },
@@ -2838,6 +2866,181 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  // ---- semantic sidecar (experiment) --------------------------------------
+  // Same shape as the OCR service: start lazily, poll /health, never throw. The
+  // difference is that a missing model is a normal state, not an error: the
+  // sidecar answers model:null and every caller simply skips its work.
+  const semanticService = { child: null, ready: null, client: null, lastError: '', disabledReason: '', index: null, indexDim: 0 }
+
+  /**
+   * Start (once) and return the embed client, or null when the feature is off,
+   * unconfigured, or the sidecar has no model. Never throws.
+   */
+  async function ensureSemanticService() {
+    if (!semanticEnabled()) return null
+    if (semanticService.client !== null) return semanticService.client
+    if (semanticService.disabledReason !== '') return null
+    if (semanticService.ready !== null) return semanticService.ready
+    semanticService.ready = (async () => {
+      const { join: joinPath, dirname: dirOf } = await import('node:path')
+      const { fileURLToPath } = await import('node:url')
+      const { spawn } = await import('node:child_process')
+      const { existsSync } = await import('node:fs')
+      const base = dirOf(fileURLToPath(import.meta.url))
+      const script = joinPath(base, 'embed', 'service.py')
+      if (!existsSync(script)) throw new Error('embed/service.py is missing')
+      // Prefer a dedicated venv, then the ones that already ship onnxruntime.
+      const candidates = [
+        joinPath(base, 'embed', 'venv', 'Scripts', 'python.exe'),
+        joinPath(base, 'ocr', 'venv', 'Scripts', 'python.exe'),
+        joinPath(base, 'asr', 'venv', 'Scripts', 'python.exe'),
+      ]
+      const python = candidates.find((path) => existsSync(path)) || 'python'
+      const port = semanticServicePort()
+      const args = [script, '--port', String(port)]
+      const modelPath = semanticModelPath()
+      if (modelPath !== '') args.push('--model', modelPath)
+      const child = spawn(python, args, { windowsHide: true, stdio: 'ignore' })
+      semanticService.child = child
+      child.on('exit', (code) => {
+        semanticService.child = null
+        if (code !== 0 && code !== null) semanticService.lastError = 'semantic service exited with ' + code
+      })
+      const client = createEmbedClient({ endpoint: semanticUrl(), timeoutMs: semanticTimeoutMs() })
+      const deadline = Date.now() + 30_000
+      let lastError = 'semantic service did not become ready'
+      while (Date.now() < deadline) {
+        if (!semanticService.child) throw new Error(lastError)
+        const health = await client.health()
+        if (health !== null) {
+          if (health.model === null) {
+            void appendDecision({ t: Date.now(), kind: 'semantic', action: 'disabled', reason: 'no-model', port })
+            semanticService.disabledReason = 'no-model'
+            return null
+          }
+          semanticService.client = client
+          void appendDecision({ t: Date.now(), kind: 'semantic', action: 'ready', model: health.model, dim: health.dim, port })
+          return client
+        }
+        await new Promise((resolve) => setTimeout(resolve, 300))
+      }
+      throw new Error(lastError)
+    })()
+    try {
+      return await semanticService.ready
+    } catch (error) {
+      semanticService.lastError = error instanceof Error ? error.message : String(error)
+      semanticService.disabledReason = 'unavailable'
+      semanticService.ready = null
+      void appendDecision({ t: Date.now(), kind: 'semantic', action: 'disabled', reason: 'unavailable', error: semanticService.lastError.slice(0, 120) })
+      return null
+    }
+  }
+
+  /**
+   * Cosine of the line about to be sent against what was said recently.
+   *
+   * Returns null when the answer is "no opinion": feature off, no model, empty
+   * history, or the player just asked something and may be asking for a repeat.
+   *
+   * @param {string} text
+   */
+  async function semanticDedupPlan(text) {
+    const client = await ensureSemanticService()
+    if (client === null) return null
+    const recent = watcher.recentBanter.slice(-5)
+    if (recent.length === 0) return null
+    if (watcher.puzzle.lastPlayerAskAt > 0 && Date.now() - watcher.puzzle.lastPlayerAskAt < 30_000) return null
+    const embedded = await client.embed([text, ...recent])
+    if (embedded === null) return null
+    const [candidate, ...rest] = embedded.vectors
+    if (!candidate) return null
+    const now = Date.now()
+    const lines = recent.map((line, index) => ({ text: line, at: now, vector: rest[index] }))
+    return planDedup({
+      candidate: { text, at: now, vector: candidate },
+      recent: lines,
+      threshold: semanticDedupThreshold(),
+      windowSec: semanticDedupWindowSec(),
+    })
+  }
+
+  /**
+   * Build the recall block for one wake.
+   *
+   * Corpus is what this session already has in memory — subtitle lines and the
+   * companion's own recent lines — so "刚才那句" can come back after the screen
+   * moved on. Long-term memory files are a later batch: mixing them in here
+   * would make the first version's quality impossible to attribute.
+   *
+   * @param {string} screenText
+   * @param {string[]} speechLines
+   * @returns {Promise<string>} '' when the feature is off or nothing fits
+   */
+  async function semanticRecallEcho(screenText, speechLines) {
+    if (!semanticEnabled() || !semanticRecall()) return ''
+    const budget = semanticRecallBudget()
+    if (budget <= 0) return ''
+    const client = await ensureSemanticService()
+    if (client === null) return ''
+    const query = [String(screenText || ''), (speechLines || []).slice(-1).join(' ')].filter((part) => part !== '').join(' ').trim()
+    if (query === '') return ''
+    const now = Date.now()
+    const corpus = []
+    for (const line of watcher.recentScreenLines.slice(-24)) {
+      const text = String(line.text || '').trim()
+      if (text !== '') corpus.push({ text, at: Number(line.at) || 0, kind: 'subtitle' })
+    }
+    for (const line of watcher.recentBanter.slice(-8)) {
+      const text = String(line || '').trim()
+      if (text !== '') corpus.push({ text, at: 0, kind: 'self' })
+    }
+    const unique = []
+    const seen = new Set()
+    for (const entry of corpus) {
+      const key = entry.text.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      unique.push(entry)
+    }
+    if (unique.length === 0) return ''
+    const embedded = await client.embed([query, ...unique.map((entry) => entry.text)])
+    if (embedded === null) return ''
+    const [queryVector, ...vectors] = embedded.vectors
+    if (!queryVector) return ''
+    const hits = unique.map((entry, index) => ({
+      text: entry.text,
+      kind: entry.kind,
+      at: entry.at,
+      score: cosineUnit(queryVector, vectors[index] || []),
+    }))
+    const picked = selectRecall({ hits, topN: semanticRecallTopN(), budget, now })
+    if (picked.lines.length === 0) return ''
+    void appendDecision({
+      t: now,
+      kind: 'semantic',
+      action: 'recall',
+      lines: picked.lines.length,
+      chars: picked.chars,
+      top: Number((picked.lines[0].score || 0).toFixed(4)),
+    })
+    return '（记忆回响：' + picked.lines.map((line) => line.text).join('；') + '）\n'
+  }
+
+  /** Stop the sidecar if this plugin started one. */
+  function stopSemanticService() {
+    const child = semanticService.child
+    semanticService.child = null
+    semanticService.ready = null
+    semanticService.client = null
+    semanticService.disabledReason = ''
+    semanticService.index = null
+    semanticService.indexDim = 0
+    if (child !== null) {
+      try { child.kill() } catch { /* already gone */ }
+    }
+  }
+
   /** Stop the sidecar if this plugin started one. */
   function stopOcrService() {
     const child = ocrService.child
@@ -2916,6 +3119,23 @@ export function apply(ctx, rawConfig) {
   bindDshSpeechService()
   /** DSH voice input advertises auto/zh/en/yue/ja/ko; anything else falls back to auto. */
   const DSH_SPEECH_LANGUAGES = new Set(['auto', 'zh', 'en', 'yue', 'ja', 'ko'])
+  // ---- semantic memory (experiment) ---------------------------------------
+  // Off by default. Every reader below exists so a replay or a test can ask
+  // "what would this have done" without starting the sidecar.
+  const semanticEnabled = () => readOption(config, 'semanticEnabled', false) === true
+  const semanticShadow = () => readOption(config, 'semanticShadow', true) === true
+  const semanticDedup = () => readOption(config, 'semanticDedup', true) === true
+  const semanticDedupThreshold = () => numberOption(readOption(config, 'semanticDedupThreshold', 0.92), 0.6, 0.99, 0.92)
+  const semanticDedupWindowSec = () => Math.round(numberOption(readOption(config, 'semanticDedupWindowSec', 600), 0, 3600, 600))
+  const semanticRecall = () => readOption(config, 'semanticRecall', true) === true
+  const semanticRecallThreshold = () => numberOption(readOption(config, 'semanticRecallThreshold', 0.6), 0.3, 0.95, 0.6)
+  const semanticRecallTopN = () => Math.round(numberOption(readOption(config, 'semanticRecallTopN', 3), 1, 5, 3))
+  const semanticRecallBudget = () => Math.round(numberOption(readOption(config, 'semanticRecallBudget', 180), 0, 400, 180))
+  const semanticModelPath = () => String(readOption(config, 'semanticModelPath', ''))
+  const semanticTimeoutMs = () => Math.round(numberOption(readOption(config, 'semanticTimeoutMs', 300), 50, 2000, 300))
+  const semanticServicePort = () => Math.round(numberOption(readOption(config, 'semanticServicePort', 8769), 1024, 65535, 8769))
+  const semanticUrl = () => `http://127.0.0.1:${semanticServicePort()}`
+
   function dshSpeechLanguage() {
     const value = String(readOption(config, 'asrLanguage', '')).trim().toLowerCase()
     return DSH_SPEECH_LANGUAGES.has(value) ? value : 'auto'
@@ -6056,11 +6276,14 @@ export function apply(ctx, rawConfig) {
     const screenBlock = recentScreenBlock()
     // A wrap-up wake has one job: close the session instead of describing a menu.
     const wrapUpHint = wrapUp ? '（这一局要收了：说一句告别或总结，别报画面。）' : ''
-    const text = memo + prefix + speechBlock + screenBlock + sceneBlock + instruction + '\n' + fewShot + saidBlock + markerRule + wrapUpHint + memoryHint + nounBlock
+    // Recall (experiment): related earlier lines ride in front of the wake, so a
+    // long session can call back to something the screen has already left.
+    const recallEcho = await semanticRecallEcho(uiText, speechLines)
+    const text = memo + recallEcho + prefix + speechBlock + screenBlock + sceneBlock + instruction + '\n' + fewShot + saidBlock + markerRule + wrapUpHint + memoryHint + nounBlock
     // With a frame attached the model does not need the game_look round trip.
     // The note goes last so it wins over a custom instruction that still says
     // "call game_look first".
-    const textWithImage = memo + prefix + speechBlock + screenBlock + sceneBlock + instruction + '\n' + fewShot + '（本条消息已附图，直接看，不必再调 game_look。）' + saidBlock + markerRule + wrapUpHint + memoryHint + nounBlock
+    const textWithImage = memo + recallEcho + prefix + speechBlock + screenBlock + sceneBlock + instruction + '\n' + fewShot + '（本条消息已附图，直接看，不必再调 game_look。）' + saidBlock + markerRule + wrapUpHint + memoryHint + nounBlock
     // Overlay appendix: appended after the untouched watch contract, trimmed by
     // its own budget. With the overlay off this is '' and the prompt is exactly
     // the historical string.
@@ -6168,7 +6391,7 @@ export function apply(ctx, rawConfig) {
    * handed to the pet backend, then the window closes so ordinary chat replies
    * are not mirrored.
    */
-  ctx.on('session/event', (session, event) => {
+  ctx.on('session/event', async (session, event) => {
     if (petBackendKind() === 'off' || !watcher.running) return
     const receipt = activeDelivery
     if (!receipt || !captureValid(receipt.token) || Date.now() - receipt.sourceAt > 90_000) return
@@ -6269,6 +6492,29 @@ export function apply(ctx, rawConfig) {
     // petLastText. Assigning it here would make the very first send look like a
     // repeat, so every reply was dropped while its animation still played.
     if (value === '') return
+    // Semantic de-duplication (experiment, off by default). The exact-string
+    // check inside petSay cannot see a reworded template; the cosine to what was
+    // said in the last few minutes can. Puzzle lines are exempt because a clue
+    // may legitimately repeat, and chat is never dropped — only the bubble.
+    if (value !== '' && replyMarker !== 'puzzle' && semanticEnabled() && semanticDedup()) {
+      const plan = await semanticDedupPlan(value)
+      if (plan !== null && plan.duplicate === true) {
+        void appendDecision({
+          t: Date.now(),
+          kind: 'semantic',
+          action: 'dedup',
+          score: Number(Number(plan.bestScore || 0).toFixed(4)),
+          threshold: semanticDedupThreshold(),
+          shadow: semanticShadow(),
+          chars: value.length,
+          beatId: receipt.beatId,
+        })
+        if (!semanticShadow()) {
+          noteSuppress('pet-bubble', 'semantic-repeat')
+          return
+        }
+      }
+    }
     // Remember it: the next beat must not reuse this joke, and OCR will read
     // this exact string back out of the bubble a second from now.
     watcher.recentBanter.push(value)
@@ -7362,6 +7608,7 @@ export function apply(ctx, rawConfig) {
     if (agent !== null) void agent.dispose()
     stopOcrService()
     stopAudioService()
+    stopSemanticService()
   })
 
   ctx.systemPrompt.section({
@@ -8335,6 +8582,171 @@ export function apply(ctx, rawConfig) {
         threads: state.threads.slice(-20),
         events: state.events.slice(-10),
       }
+    },
+  })
+
+  /**
+   * Debrief packer: one session's logs and frames into a review folder.
+   *
+   * The reviews kept repeating the same manual steps — filter the day's jsonl by
+   * a window, pair every reply with its beat, count silences, copy frames — and
+   * every hand-rolled pass used a slightly different denominator. Doing it here
+   * means the numbers are computed the same way every time, and the review model
+   * only has to read.
+   *
+   * Read-only with respect to capture: it never takes a screenshot, never starts
+   * the sampler. It copies frames the sampler already saved.
+   */
+  ctx.tools.register({
+    name: 'game_debrief',
+    description:
+      'Pack the last N minutes (or an explicit window) of this session into a review folder: decisions, OCR/ASR evidence, '
+      + 'speech, a merged timeline, one row per reply with the beat that asked for it, the raw frames, and a filled task '
+      + 'sheet (复盘任务书.md) that states what to check — wake timing, picture/story/relationship understanding, naturalness, '
+      + 'missed clues, misread lines, plus a story summary and the content type. '
+      + 'Reads only what the plugin already logged; it never captures the screen. '
+      + 'Call it when the player asks for a 复盘/debrief, then read the files it returns.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        minutes: { type: 'number', description: 'How far back to pack, in minutes (5–240, default 30). Ignored when from is given.' },
+        from: { type: 'string', description: 'Window start: "YYYY-MM-DD HH:MM", "HH:MM" (today), or epoch milliseconds.' },
+        to: { type: 'string', description: 'Window end; same formats. Default now.' },
+        game: { type: 'string', description: 'Game or video name for the task sheet. Omit to let the reviewer infer it.' },
+        out: { type: 'string', description: 'Output folder. Default: <workspace>/复盘与计划/review-<start>-<end>.' },
+        maxFrames: { type: 'number', description: 'How many raw frames to copy (1–500, default 200).' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean' },
+          path: { type: 'string' },
+          taskSheet: { type: 'string' },
+          counts: { type: 'object', additionalProperties: true },
+          window: { type: 'object', additionalProperties: true },
+          reason: { type: 'string' },
+        },
+        required: ['ok'],
+      },
+      render: (_args, value) => {
+        if (!value.ok) return [{ type: 'text', text: '没打包成：' + (value.reason || 'unknown') + '。' }]
+        const counts = value.counts || {}
+        return [{
+          type: 'text',
+          text: '复盘素材包：' + value.path + '\n'
+            + '决策 ' + (counts.decisions || 0) + ' / 证据 ' + (counts.evidence || 0) + ' / 语音 ' + (counts.speech || 0)
+            + ' / 回复 ' + (counts.replies || 0) + ' / 帧 ' + (counts.framesCopied || 0)
+            + (counts.framesMissing ? '（缺 ' + counts.framesMissing + '）' : '') + '\n'
+            + '任务书：' + value.taskSheet,
+        }]
+      },
+    },
+    async execute(args) {
+      const parseLocal = (text, fallback) => {
+        const raw = String(text === undefined || text === null ? '' : text).trim()
+        if (raw === '') return fallback
+        if (/^\d+$/.test(raw)) return Number(raw)
+        const full = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::(\d{2}))?$/.exec(raw)
+        if (full !== null) return new Date(full[1] + 'T' + full[2] + ':' + (full[3] || '00') + '+08:00').getTime()
+        const short = /^(\d{2}:\d{2})(?::(\d{2}))?$/.exec(raw)
+        if (short === null) return fallback
+        const today = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10)
+        return new Date(today + 'T' + short[1] + ':' + (short[2] || '00') + '+08:00').getTime()
+      }
+      const clock = (ms) => new Date(Number(ms) + 8 * 3600 * 1000).toISOString().slice(11, 19)
+      const to = parseLocal(args && args.to, Date.now())
+      const minutes = Math.round(numberOption(args && args.minutes, 5, 240, 30))
+      const from = parseLocal(args && args.from, to - minutes * 60000)
+      if (!(from > 0) || !(to > from)) return { ok: false, reason: 'invalid-window' }
+      const base = String(readOption(config, 'outDir', '')).trim() || dirname(fileURLToPath(import.meta.url))
+      const logDir = join(base, 'logs')
+      const readRange = async (prefix) => {
+        const records = []
+        for (let day = from - 86400000; day <= to + 86400000; day += 86400000) {
+          const name = new Date(day + 8 * 3600 * 1000).toISOString().slice(0, 10)
+          const text = await readFile(join(logDir, prefix + '-' + name + '.jsonl'), 'utf8').catch(() => '')
+          if (text !== '') records.push(...parseJsonl(text))
+        }
+        return records
+      }
+      const decisions = filterWindow(await readRange('decisions'), { from, to })
+      if (decisions.length === 0) return { ok: false, reason: 'no-records-in-window' }
+      const evidence = filterWindow(await readRange('evidence'), { from, to })
+      const speech = filterWindow(await readRange('speech'), { from, to })
+      const stats = summarize({ decisions, evidence, speech, window: { from, to } })
+      const dialogue = buildDialogue(decisions)
+      const timeline = buildTimeline({ decisions, evidence, speech })
+      const workspace = resolve(base, '..')
+      const stamp = clock(from).replaceAll(':', '') + '-' + clock(to).replaceAll(':', '')
+      const outDir = resolve(String((args && args.out) || '').trim() || join(workspace, '复盘与计划', 'review-' + stamp))
+      await mkdir(join(outDir, 'data'), { recursive: true })
+      await mkdir(join(outDir, 'frames'), { recursive: true })
+      const put = (name, text) => writeFile(join(outDir, 'data', name), text, 'utf8')
+      await put('decisions-window.json', JSON.stringify(decisions, null, 1))
+      await put('evidence-window.json', JSON.stringify(evidence, null, 1))
+      await put('speech-window.json', JSON.stringify(speech, null, 1))
+      await put('stats.json', JSON.stringify(stats, null, 2))
+      const csv = (rows, columns) => [columns.join(','), ...rows.map((row) => columns.map((key) => {
+        const value = row[key] === undefined || row[key] === null ? '' : String(row[key])
+        return /[",\n]/.test(value) ? '"' + value.replaceAll('"', '""') + '"' : value
+      }).join(','))].join('\n') + '\n'
+      await put('timeline.csv', csv(timeline, ['time', 'type', 'ref', 'text']))
+      await put('dialogue.csv', csv(dialogue, ['time', 'trigger', 'beatId', 'text', 'chars', 'marker', 'tag', 'shortened', 'delayMs', 'status', 'reason']))
+      const wanted = framesToCopy(evidence, { max: Math.round(numberOption(args && args.maxFrames, 1, 500, 200)) })
+      let framesCopied = 0
+      let framesMissing = 0
+      const frameRows = []
+      for (const [index, path] of wanted.entries()) {
+        const name = String(index + 1).padStart(3, '0') + '_' + basename(path)
+        try {
+          await copyFile(path, join(outDir, 'frames', name))
+          framesCopied += 1
+          frameRows.push({ idx: index + 1, file: name, source: path, copied: 'yes' })
+        } catch {
+          framesMissing += 1
+          frameRows.push({ idx: index + 1, file: '', source: path, copied: 'missing' })
+        }
+      }
+      await put('frames.csv', csv(frameRows, ['idx', 'file', 'source', 'copied']))
+      const files = [
+        '- data/decisions-window.json — 全部决策（唤醒/吐槽/回复/投递/静默），' + decisions.length + ' 条',
+        '- data/evidence-window.json — OCR/ASR 证据，' + evidence.length + ' 条',
+        '- data/speech-window.json — ASR 语音，' + speech.length + ' 条',
+        '- data/timeline.csv — 三类合并时间线，' + timeline.length + ' 行',
+        '- data/dialogue.csv — 每条回复与触发它的节拍，' + dialogue.length + ' 行',
+        '- data/frames.csv + frames/ — 原始帧，复制 ' + framesCopied + ' 张，缺失 ' + framesMissing + ' 张',
+        '- data/stats.json — 本次口径统计',
+      ].join('\n')
+      const statsBlock = [
+        '| 项 | 数值 |', '| --- | --- |',
+        '| 窗口 | ' + stats.window.start + ' – ' + stats.window.end + ' |',
+        '| 决策 | ' + stats.decisions + ' |',
+        '| 唤醒 / 吐槽 | ' + stats.wakes + ' / ' + stats.banters + ' |',
+        '| 回复（鱼/谜） | ' + stats.replies + '（' + stats.fish + '/' + stats.puzzle + '） |',
+        '| 静默 | ' + stats.silences + '（分母：' + stats.wakes + ' 次唤醒） |',
+        '| 截断 | ' + stats.shortened + '（分母：' + stats.replies + ' 条回复） |',
+        '| OCR / ASR | ' + stats.ocr + ' / ' + stats.asr + ' |',
+        '| 帧 | ' + stats.frames + '（证据引用去重） |',
+        '| 平均字数 / 最长 | ' + stats.avgChars + ' / ' + stats.maxChars + ' |',
+        '| 平均时延 | ' + stats.avgDelayMs + ' ms |',
+        '| 标签分布 | ' + (stats.tags.length === 0 ? '无' : stats.tags.map(([key, count]) => key + ' ' + count).join('、')) + ' |',
+      ].join('\n')
+      const session = [
+        '| 项 | 值 |', '| --- | --- |',
+        '| 游戏/视频 | ' + (String((args && args.game) || '').trim() || '（未填，从日志与帧里判断）') + ' |',
+        '| 时窗 | ' + stats.window.start + ' – ' + stats.window.end + '（Asia/Shanghai） |',
+        '| 素材目录 | ' + outDir + ' |',
+      ].join('\n')
+      const template = await readFile(join(base, 'docs', '复盘提示词.md'), 'utf8').catch(() => '# 复盘\n\n{{SESSION}}\n\n{{FILES}}\n\n{{STATS}}\n')
+      const taskSheet = join(outDir, '复盘任务书.md')
+      await writeFile(taskSheet, renderPrompt(template, { session, files, stats: statsBlock }), 'utf8')
+      await writeFile(join(outDir, 'README.md'), '# 复盘素材包 · ' + stats.window.start + '–' + stats.window.end + '\n\n由 game_debrief 从插件日志生成，只读不采集。\n\n## 目录\n\n' + files + '\n', 'utf8')
+      void appendDecision({ t: Date.now(), kind: 'debrief', path: outDir, from, to, decisions: decisions.length, frames: framesCopied })
+      return { ok: true, path: outDir, taskSheet, counts: { decisions: decisions.length, evidence: evidence.length, speech: speech.length, replies: dialogue.length, framesCopied, framesMissing }, window: { from, to, start: stats.window.start, end: stats.window.end } }
     },
   })
 

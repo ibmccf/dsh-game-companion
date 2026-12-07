@@ -1,0 +1,7 @@
+# Runtime for embed/service.py (Python 3.9+).
+# Lower bounds only: pip picks a wheel that matches the installed interpreter.
+# The sidecar imports these lazily; without them it still starts and reports
+# model:null, so a missing dependency disables semantic memory, not the plugin.
+onnxruntime>=1.16
+tokenizers>=0.15
+numpy>=1.23

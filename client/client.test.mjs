@@ -274,7 +274,7 @@ const tierShowsSummary = tierText.includes('保留时长') && tierText.includes(
 accepted = { ...accepted, retentionPreset: 'custom' }
 for (const listener of listeners) listener()
 const backToCustom = collectText(render(() => tab.component(), false)).includes('磁盘保留帧数')
-const sectionTitles = ['画面与采样', '非文字画面（可选）', '恐怖解谜扩展', '画面文字（OCR）', '声音与语音（ASR）', '唤醒与提醒', '剧情记忆', '缓存与保留', '桌宠与吐槽', '环境自检']
+const sectionTitles = ['画面与采样', '非文字画面（可选）', '恐怖解谜扩展', '画面文字（OCR）', '声音与语音（ASR）', '唤醒与提醒', '剧情记忆', '语义记忆（实验）', '缓存与保留', '桌宠与吐槽', '环境自检']
 const sections = sectionTitles.map(label => collectText(tierTree).includes(label))
 const boxes = findAll(tierTree, 'section').length
 console.log('custom numbers:', customShowsNumbers, '| tier hides them:', tierHidesNumbers, '| summary:', tierShowsSummary, '| back to custom:', backToCustom, '| sections:', sections.join(','), '| boxes:', boxes)
@@ -394,6 +394,7 @@ const rhythmText = (node) => collectText(node).some(t => typeof t === 'string' &
 const rhythmSelect = findAll(rhythmTree, 'select').find(rhythmText)
 if (!rhythmSelect) throw new Error('banter rhythm select missing')
 const isScoreInput = (node) => Boolean(node.props) && node.props.type === 'number' && node.props.min === 20 && node.props.max === 100
+console.log('DEBUG', JSON.stringify(findAll(rhythmTree, 'input').filter(isScoreInput).map((n) => ({ v: n.props.value, l: n.props['aria-label'], min: n.props.min, max: n.props.max }))))
 const noScoreInput = findAll(rhythmTree, 'input').every(node => !isScoreInput(node))
 rhythmSelect.props.onChange({ target: { value: 'events' } })
 const eventsTree = render(() => tab.component(), false)
