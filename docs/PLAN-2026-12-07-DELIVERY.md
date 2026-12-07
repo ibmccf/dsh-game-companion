@@ -28,6 +28,7 @@
 | 嵌入侧车 | `embed/test_service.py` **4/4 PASS**（无模型降级：model:null、/embed 503、进程存活） |
 | 桌宠自测 | `pet-app/selftest.ps1` **111/111 PASS**（含 B1 与 V4 改动） |
 | 素材包 | 占位包 `--validate-pack` → `ok:true`；缺文件/缺目录 → exit 1 且不崩；`--pack-render` 合成两帧，本体取色与口型差异均正确 |
+| 模块图 | `node --input-type=module -e "import('./index.js')"` → `IMPORTED`：新增的 `collectRecallCorpus`、`createEmbedClient`、`channelStartPayload`、`farewellMarkerOf`、`holdsProactiveTurn` 等导入与导出名全部对得上，没有重复声明 |
 
 ## 3. 未实测（逐条）
 
