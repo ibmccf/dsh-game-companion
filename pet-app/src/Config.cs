@@ -34,6 +34,45 @@ namespace DshPet
             {
                 dir = Path.Combine(root, "profiles", profile);
             }
+            // A profile can end up unwritable (antivirus, controlled folder access,
+            // a half-created folder). Fall back to a directory that actually takes
+            // a file, so settings, logs and the click sound still work.
+            string originalDir = dir;
+            string chosen = dir;
+            if (!Writable(chosen))
+            {
+                string[] candidates = new string[]
+                {
+                    // Next to the exe first: a packaged copy sits in a normal folder
+                    // and survives temp cleanups, unlike %TEMP%.
+                    Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dsh-pet-data"),
+                    Path.Combine(Path.GetTempPath(), "dsh-standalone-pet" + (profile == "default" ? "" : "-" + profile))
+                };
+                for (int c = 0; c < candidates.Length; c++)
+                {
+                    if (!Writable(candidates[c])) continue;
+                    chosen = candidates[c];
+                    break;
+                }
+            }
+            dir = chosen;
+            if (!string.Equals(chosen, originalDir, StringComparison.OrdinalIgnoreCase))
+            {
+                // Keep whatever the user already configured in the old place.
+                try
+                {
+                    string oldConfig = Path.Combine(originalDir, "config.json");
+                    string newConfig = Path.Combine(chosen, "config.json");
+                    if (File.Exists(oldConfig) && !File.Exists(newConfig))
+                    {
+                        Directory.CreateDirectory(chosen);
+                        File.Copy(oldConfig, newConfig, false);
+                    }
+                }
+                catch
+                {
+                }
+            }
             AppPaths p = new AppPaths();
             p.Profile = profile;
             p.DataDir = dir;
@@ -41,6 +80,24 @@ namespace DshPet
             p.LogDir = Path.Combine(dir, "logs");
             p.LogFile = Path.Combine(p.LogDir, "pet.log");
             return p;
+            }
+
+            /// <summary>True when a probe file can be created and deleted in dir.</summary>
+            public static bool Writable(string dir)
+            {
+                if (string.IsNullOrEmpty(dir)) return false;
+                try
+                {
+                    Directory.CreateDirectory(dir);
+                    string probe = Path.Combine(dir, ".write-probe");
+                    using (FileStream fs = new FileStream(probe, FileMode.Create, FileAccess.Write, FileShare.None)) fs.WriteByte(0);
+                    File.Delete(probe);
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
         }
 
         public void Ensure()

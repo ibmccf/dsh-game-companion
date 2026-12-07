@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Globalization;
 using System.Threading;
 using System.Windows.Forms;
@@ -175,6 +175,70 @@ namespace DshPet
                                       " key=" + (string.IsNullOrEmpty(ttsConfig.Speech.CloudKey) ? "empty" : "set"));
                 }
                 return ok ? 0 : 1;
+            }
+            // One-shot self check: paths, permissions, audio, voices. Run it from a
+            // console when the pet is silent and nothing writes to the data dir.
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] != "--selfcheck") continue;
+                System.Collections.Generic.List<string> report = new System.Collections.Generic.List<string>();
+                Action<string> say = delegate(string line) { Console.WriteLine(line); report.Add(line); };
+                CliOptions checkOptions = CliOptions.Parse(args);
+                AppPaths checkPaths = AppPaths.Create(checkOptions.Profile, checkOptions.DataDir);
+                say("version=" + AppInfo.Version);
+                say("data=" + checkPaths.DataDir);
+                say("config=" + checkPaths.ConfigFile);
+                try
+                {
+                    checkPaths.Ensure();
+                    say("ensure=ok");
+                }
+                catch (Exception ex)
+                {
+                    say("ensure=FAILED " + ex.GetType().Name + ": " + ex.Message);
+                }
+                try
+                {
+                    string probe = System.IO.Path.Combine(checkPaths.DataDir, "probe.tmp");
+                    System.IO.File.WriteAllText(probe, "x");
+                    System.IO.File.Delete(probe);
+                    say("write=ok");
+                }
+                catch (Exception ex)
+                {
+                    say("write=FAILED " + ex.GetType().Name + ": " + ex.Message);
+                }
+                say("configExists=" + System.IO.File.Exists(checkPaths.ConfigFile));
+                if (System.IO.File.Exists(checkPaths.ConfigFile))
+                {
+                    try
+                    {
+                        AppConfig existing = AppConfig.Load(checkPaths.ConfigFile, checkPaths.Profile);
+                        say("savedEngine=" + existing.Speech.Engine + " savedMode=" + existing.Speech.CloudMode +
+                                          " savedKeyLen=" + (existing.Speech.CloudKey == null ? 0 : existing.Speech.CloudKey.Length));
+                    }
+                    catch (Exception ex)
+                    {
+                        say("configRead=FAILED " + ex.GetType().Name);
+                    }
+                }
+                say("audioDevices=" + Native.waveOutGetNumDevs().ToString(System.Globalization.CultureInfo.InvariantCulture));
+                say("cache=" + AzureTts.CacheDir());
+                say("writable.local=" + AppPaths.Writable(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dsh-standalone-pet")).ToString());
+                say("writable.temp=" + AppPaths.Writable(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "dsh-standalone-pet")).ToString());
+                say("writable.exe=" + AppPaths.Writable(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dsh-pet-data")).ToString());
+                try
+                {
+                    System.Collections.Generic.List<string> voices = SpeechCatalog.GetInstalledVoices();
+                    say("sapiVoices=" + voices.Count.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    for (int v = 0; v < voices.Count && v < 5; v++) say("  voice=" + voices[v]);
+                }
+                catch (Exception ex)
+                {
+                    say("sapiVoices=FAILED " + ex.GetType().Name);
+                }
+                try { System.IO.File.WriteAllLines(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "selfcheck.txt"), report.ToArray()); } catch { }
+                return 0;
             }
             CliOptions options = CliOptions.Parse(args);
             Native.EnableBestDpiAwareness();

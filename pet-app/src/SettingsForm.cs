@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -49,6 +49,7 @@ namespace DshPet
         {
             _config = config;
             _paths = paths;
+            Text = "设置 · 肥鱼桌宠 " + AppInfo.Version + " · " + (paths == null ? "" : paths.DataDir);
             BuildUi();
             LoadValues();
         }

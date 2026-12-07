@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -71,7 +71,7 @@ namespace DshPet
             _moveItem.Checked = ui.MoveMode;
             _skipItem.Enabled = true;
 
-            string text = "肥鱼桌宠 · " + (ui.Visible ? "显示" : "隐藏");
+            string text = "肥鱼桌宠 " + AppInfo.Version + " · " + (ui.Visible ? "显示" : "隐藏");
             if (ui.Muted) text += " · 静音";
             if (!serverRunning) text += " · 端口异常";
             if (text.Length > 63) text = text.Substring(0, 63);
