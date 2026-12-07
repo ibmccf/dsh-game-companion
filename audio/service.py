@@ -511,12 +511,16 @@ def start_channel(name, source):
         )
         state["thread"] = thread
         thread.start()
-    time.sleep(0.4)
+    # Give the capture thread a moment to fail loudly (bad device, busy device).
+    time.sleep(0.6)
     with entry["lock"]:
-        if entry["state"]["error"]:
+        error = entry["state"]["error"]
+        alive = thread.is_alive()
+    if error or not alive:
+        with entry["lock"]:
             entry["state"]["running"] = False
-            return {"ok": False, "channel": name, "source": selector, "error": entry["state"]["error"]}
-        return {"ok": True, "channel": name, "source": selector}
+        return {"ok": False, "channel": name, "source": selector, "error": error or "device unavailable"}
+    return {"ok": True, "channel": name, "source": selector}
 
 
 def stop_channel(name):
@@ -706,7 +710,12 @@ class Handler(BaseHTTPRequestHandler):
             # The sound tagger is configured before capture starts: loading a
             # model mid-stream would drop the first second of audio.
             sound = configure_sound(bool(body.get("soundTags")), body.get("soundModel"))
-            result = start_capture(selector)
+            # A machine with no capture device must get a JSON error, not a
+            # dropped connection: the old path let the exception escape do_POST.
+            try:
+                result = start_capture(selector)
+            except Exception as exc:  # noqa: BLE001 - report, never kill the handler
+                result = {"ok": False, "error": str(exc)}
             result["sound"] = sound
             self._json(200, result)
             return
