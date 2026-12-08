@@ -59,3 +59,6 @@ desktop.ini
 pet-app/dist/
 pet-app/.selftest-data/
 .selftest-data/
+pet-app/dist-check/
+# A bug once wrote pet selftest output into a folder literally named "undefined".
+undefined/
