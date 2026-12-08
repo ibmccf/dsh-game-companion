@@ -472,6 +472,15 @@ export const Config = z === undefined
     changeDriftSec: z.number().default(4).volatile(),
     minGapMs: z.number().default(3000).volatile(),
     /**
+     * P0 skeleton switches (see docs/P0_IMPLEMENTATION_PLAN.md). Every default
+     * reproduces today's behaviour; no call site reads them yet, so declaring
+     * them cannot change what the plugin does.
+     */
+    sheetColumnsPolicy: z.string().default('count').volatile(),
+    wakeSheet: z.boolean().default(false).volatile(),
+    screenProbeAgent: z.boolean().default(false).volatile(),
+    requireLook: z.boolean().default(false).volatile(),
+    /**
      * Text/line-driven wake (the "the picture didn't move but the dialogue did"
      * channel). Scored from OCR/clue/ASR text that is already captured: no extra
      * screenshot, no capture lock. Off by default would hide the whole fix, but
@@ -808,6 +817,10 @@ const CONFIG_PARAMETERS = {
     intervalMs: { type: 'number', description: 'Sampler interval in milliseconds (500–60000).' },
     changeThreshold: { type: 'number', description: 'Share of cells that must change before a frame is saved (0.001–1).' },
     minGapMs: { type: 'number', description: 'Minimum gap between two processed motion events (a saved frame and its wake), in milliseconds (0–600000, default 3000). A large value throttles the saved-frame rate: the observed 3.3 s cadence at the default comes from this cap, not from the capture itself. Lower it for denser frames, 0 disables the cap. Read live, so it also applies while 盯屏 is already running.' },
+    sheetColumnsPolicy: { type: 'string', enum: ['count', 'legibility'], description: 'How a contact sheet picks its column count. count (default, today) uses two columns up to four frames and three above; legibility picks the widest count that still reaches the 16 px glyph target, so a dialogue-heavy sheet stays at two columns. Skeleton only: nothing reads this yet, and the value changes no output.' },
+    wakeSheet: { type: 'boolean', description: 'Skeleton switch: attach one contact sheet plus one full-resolution frame on a wake instead of a single frame. Off by default, which is exactly today\'s one-PNG wake. Skeleton only: nothing reads this yet.' },
+    screenProbeAgent: { type: 'boolean', description: 'Skeleton switch: run screen-mode probes through the long-lived capture agent instead of spawning powershell.exe per probe (1.5 s interval plus 0.6–1.5 s spawn). Off by default. Skeleton only: nothing reads this yet.' },
+    requireLook: { type: 'boolean', description: 'Skeleton switch: withhold the next batch of data when the model did not look (strict gate) instead of nudging up to five times and then stopping silently. Off by default, which is today\'s nudge behaviour. Skeleton only: nothing reads this yet.' },
     changeDrift: { type: 'boolean', description: 'Also detect slow fades and gradual pans by comparing with a sample a few seconds old (long-baseline diff). Window capture only; a fast cut still uses the normal path.' },
     changeDriftSec: { type: 'number', description: 'How many seconds back the long baseline looks (3–5, default 4).' },
     changeLocalCut: { type: 'boolean', description: 'Also treat a hot 3x2 block as real motion (a small dialogue box, an item appearing). A subtitle rewrite never counts.' },
@@ -10925,6 +10938,10 @@ export function apply(ctx, rawConfig) {
         intervalMs: Math.round(numberOption(readOption(config, 'intervalMs', 1500), 500, 60000, 1500)),
         changeThreshold: numberOption(readOption(config, 'changeThreshold', 0.03), 0.001, 1, 0.03),
         minGapMs: minGapMs(),
+        sheetColumnsPolicy: String(readOption(config, 'sheetColumnsPolicy', 'count')) === 'legibility' ? 'legibility' : 'count',
+        wakeSheet: readOption(config, 'wakeSheet', false) === true,
+        screenProbeAgent: readOption(config, 'screenProbeAgent', false) === true,
+        requireLook: readOption(config, 'requireLook', false) === true,
         keepFrames: keepFrames(),
         frameHistory: frameHistory(),
         eventCapacity: eventCapacity(),
@@ -11069,6 +11086,17 @@ export function apply(ctx, rawConfig) {
       if (typeof args.intervalMs === 'number') patch.intervalMs = Math.round(numberOption(args.intervalMs, 500, 60000, 1500))
       if (typeof args.changeThreshold === 'number') patch.changeThreshold = numberOption(args.changeThreshold, 0.001, 1, 0.03)
       if (typeof args.minGapMs === 'number') patch.minGapMs = Math.round(numberOption(args.minGapMs, 0, 600000, 3000))
+      // P0 skeleton switches: values are validated, but no call site reads them yet.
+      if (args.sheetColumnsPolicy !== undefined) {
+        const policy = String(args.sheetColumnsPolicy)
+        if (policy !== 'count' && policy !== 'legibility') {
+          throw new Error('sheetColumnsPolicy 不合法：需要 count 或 legibility（收到 ' + JSON.stringify(args.sheetColumnsPolicy) + '）')
+        }
+        patch.sheetColumnsPolicy = policy
+      }
+      if (typeof args.wakeSheet === 'boolean') patch.wakeSheet = args.wakeSheet
+      if (typeof args.screenProbeAgent === 'boolean') patch.screenProbeAgent = args.screenProbeAgent
+      if (typeof args.requireLook === 'boolean') patch.requireLook = args.requireLook
       if (typeof args.changeDrift === 'boolean') patch.changeDrift = args.changeDrift
       if (typeof args.changeDriftSec === 'number') patch.changeDriftSec = Math.round(numberOption(args.changeDriftSec, 3, 5, 4))
       if (typeof args.keepFrames === 'number') patch.keepFrames = Math.round(numberOption(args.keepFrames, 1, 4500, 60))

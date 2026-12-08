@@ -263,3 +263,48 @@ test('minGapMs is configurable, clamped, and reported as the frame throttle', as
     host.cleanup()
   }
 })
+test('the P0 skeleton switches are declared, default to today', async (t) => {
+  const host = harness(t, { captureMode: 'window', processName: 'msedge' })
+  try {
+    const before = await host.config.execute({ action: 'status' })
+    assert.equal(before.values.sheetColumnsPolicy, 'count', 'the count rule is still the default column policy')
+    assert.deepEqual(
+      [before.values.wakeSheet, before.values.screenProbeAgent, before.values.requireLook],
+      [false, false, false],
+      'every skeleton switch ships off',
+    )
+
+    const on = await host.config.execute({
+      action: 'set',
+      wakeSheet: true,
+      screenProbeAgent: true,
+      requireLook: true,
+      sheetColumnsPolicy: 'legibility',
+    })
+    assert.equal(on.applied, true)
+    assert.equal(on.values.wakeSheet, true)
+    assert.equal(on.values.screenProbeAgent, true)
+    assert.equal(on.values.requireLook, true)
+    assert.equal(on.values.sheetColumnsPolicy, 'legibility')
+    assert.equal(host.store.wakeSheet, true, 'the live config row carries the value')
+    assert.equal(host.writes.at(-1).length, 4, 'one write carrying the four switches')
+
+    await assert.rejects(
+      () => host.config.execute({ action: 'set', sheetColumnsPolicy: 'biggest' }),
+      /sheetColumnsPolicy 不合法/,
+      'a typo must be rejected, not stored as a silent default',
+    )
+
+    const back = await host.config.execute({
+      action: 'set',
+      wakeSheet: false,
+      screenProbeAgent: false,
+      requireLook: false,
+      sheetColumnsPolicy: 'count',
+    })
+    assert.equal(back.values.wakeSheet, false)
+    assert.equal(back.values.sheetColumnsPolicy, 'count')
+  } finally {
+    host.cleanup()
+  }
+})
