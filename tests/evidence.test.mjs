@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { createEvidenceStore } from '../lib/evidence.js'
+import { createEvidenceStore, durableFrame } from '../lib/evidence.js'
 
 /** A store with a deterministic clock. */
 function store(capacity = 4) {
@@ -91,4 +91,29 @@ test('clear empties the ring but keeps ids counting', () => {
   instance.clear()
   assert.deepEqual(instance.list(), [])
   assert.equal(add({ text: 'b' }).evId, 'ev_000002')
+})
+test('a saved frame is cited as itself', () => {
+  const cited = durableFrame('C:\\frames\\frame-2026-12-08T05-32-43.png', 'C:\\frames\\old.png')
+  assert.deepEqual(cited, { frame: 'C:\\frames\\frame-2026-12-08T05-32-43.png', ephemeral: false })
+})
+
+test('a temporary OCR band is replaced by the newest saved frame it came from', () => {
+  const cited = durableFrame('C:\\frames\\ocr-band-1796708825895-743c.png', 'C:\\frames\\frame-2026-12-08T05-32-43.png')
+  assert.equal(cited.frame, 'C:\\frames\\frame-2026-12-08T05-32-43.png', 'the citation must resolve after the band is pruned')
+  assert.equal(cited.ephemeral, true, 'the caller can still tell it was a band read')
+})
+
+test('an ephemeral band with nothing durable behind it cites nothing instead of a dead path', () => {
+  const cited = durableFrame('/tmp/frames/ocr-band-1-abc.png', '')
+  assert.equal(cited.frame, '')
+  assert.equal(cited.ephemeral, true)
+})
+
+test('a band name on any separator is recognised', () => {
+  assert.equal(durableFrame('/a/b/ocr-band-9-x.png', 'saved.png').frame, 'saved.png')
+  assert.equal(durableFrame('C:\\a\\ocr-band-9-x.png', 'saved.png').frame, 'saved.png')
+})
+
+test('an empty candidate is not treated as a band', () => {
+  assert.deepEqual(durableFrame('', 'saved.png'), { frame: '', ephemeral: false })
 })

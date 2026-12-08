@@ -113,7 +113,7 @@ import { HINT_AUTH_TTL_MS, createPuzzleScope } from './lib/puzzle-scope.js'
 import { createSegmentTracker } from './lib/segment.js'
 import { createCast, speakerEvidence } from './lib/speaker.js'
 import { messageSourceKind, sessionMessageOf, userMessageOf } from './lib/session-event.js'
-import { createEvidenceStore } from './lib/evidence.js'
+import { createEvidenceStore, durableFrame } from './lib/evidence.js'
 import { isScanDue, scanIntervalMs } from './lib/scan.js'
 import { solve as solvePuzzleSpec, statusLabel as solverStatusLabel, validateSpec as validateSolverSpec, verify as verifyPuzzleSpec } from './lib/solver/index.mjs'
 import { createZ3Client } from './lib/solver/z3-client.js'
@@ -4569,10 +4569,13 @@ export function apply(ctx, rawConfig) {
    */
   function noteEvidence(input) {
     if (!puzzleMode()) return ''
+    // 引用必须指向还能打开的帧：OCR 读的是临时 band 裁图，用完即删，
+    // 直接引用它会让复盘打包缺帧（上一轮 120 张里缺 20 张，全是 band）。
+    const cited = durableFrame((input && input.frame) || '', watcher.lastPath || '')
     const entry = evidence.add({
       t: Number(input && input.t) || Date.now(),
       source: (input && input.source) || 'ocr',
-      frame: String((input && input.frame) || watcher.lastPath || ''),
+      frame: cited.frame,
       region: String((input && input.region) || ''),
       text: String((input && input.text) || ''),
       score: Number(input && input.score) || 0,
