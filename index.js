@@ -100,7 +100,7 @@ import { createEmbedClient } from './lib/embed-client.js'
 import { collectRecallCorpus, cosineUnit, planDedup, selectRecall } from './lib/semantic.js'
 import { PROACTIVE_HOLD_MS, holdsProactiveTurn } from './lib/proactive-hold.js'
 import { buildFacts, describeFacts, normalizeRegions } from './lib/scene-parse.js'
-import { BUDGET_WINDOW_MS, MAX_FRAME_AGE_MS, fallbackLine, normalizeVisionConfig, probeOllamaModel, requestOllamaCaption, shouldCaption, warmOllamaModel } from './lib/vision-client.js'
+import { BUDGET_WINDOW_MS, MAX_FRAME_AGE_MS, VISION_STATS_EMPTY, bumpVisionStats, fallbackLine, normalizeVisionConfig, probeOllamaModel, requestOllamaCaption, shouldCaption, warmOllamaModel } from './lib/vision-client.js'
 import { SALIENT_DEFAULTS, createSalientGate, decodeCells, destructionVerdict, goreSignature, salientPrompt } from './lib/gore-watch.js'
 import { createCaptionTracker } from './lib/vision-caption.js'
 import { intersectionOverUnion, validateCaptureRect } from './lib/rect-fit.js'
@@ -398,6 +398,13 @@ export const Config = z === undefined
     visionVlm: z.boolean().default(false).volatile(),
     visionVlmModel: z.string().default('').volatile(),
     visionVlmMaxPer10Min: z.number().default(6).volatile(),
+    /**
+     * How long one caption may take. The module default (4000 ms) was tuned for a
+     * sidecar that no longer exists; a 2B vision model on CPU needs closer to ten
+     * seconds, and at 4 s every call in the 2026-12-08 review timed out (129/129).
+     * Read live through visionConfig(), so raising it applies without a reload.
+     */
+    visionVlmTimeoutMs: z.number().default(12000).volatile(),
     visionVlmPort: z.number().default(8768).volatile(),
     /**
      * 小 VLM 主动唤醒：只在「画面主体被破坏」时报一次，带当时那一帧。
@@ -864,6 +871,7 @@ const CONFIG_PARAMETERS = {
     visionVlmModel: { type: 'string', description: "Installed Ollama vision model, e.g. qwen3.5:0.8b or qwen3-vl:2b-instruct. Hosted/cloud tags are refused." },
     visionVlmPort: { type: 'number', description: 'Loopback Ollama port (default 11434). The old skeleton port 8768 is treated as 11434.' },
     visionVlmMaxPer10Min: { type: 'number', description: 'Caption budget per ten minutes (0–60, default 6).' },
+    visionVlmTimeoutMs: { type: 'number', description: 'How long one small-VLM caption may take, in milliseconds (1000–60000, default 12000). The module default of 4000 was tuned for a sidecar that no longer exists; on a 2B model it made every call time out (129/129 on 2026-12-08). Read live, so a change applies to the next caption without a reload.' },
     visionSalient: { type: 'boolean', description: 'Small VLM may wake the model itself, but only when the picture shows the subject being destroyed (beheading, bursting, tearing). The wake carries that very frame plus the caption; everything else stays a supplement.' },
     visionSalientMaxPer10Min: { type: 'number', description: 'How many VLM-initiated wakes are allowed per ten minutes (1–60, default 12).' },
     visionSalientGapSec: { type: 'number', description: 'Minimum gap between two VLM-initiated wakes, in seconds (2–120, default 8).' },
@@ -1028,6 +1036,8 @@ const watcher = {  running: false,
   /** Outcome of the newest caption, surfaced by the configuration page self-check. */
   lastCaptionAt: 0,
   lastCaptionReason: '',
+  /** Counters behind the status line: attempts vs captions, so "129 calls, 0 captions" is visible. */
+  visionStats: { ...VISION_STATS_EMPTY },
   /** Length of the last line sent, so a long paragraph buys a longer silence. */
   lastBanterChars: 0,
   /** What the last change was: cuts, partial motion, overlay text or a flash. */
@@ -3456,6 +3466,20 @@ export function apply(ctx, rawConfig) {
   const semanticServicePort = () => Math.round(numberOption(readOption(config, 'semanticServicePort', 8769), 1024, 65535, 8769))
   const semanticUrl = () => `http://127.0.0.1:${semanticServicePort()}`
 
+  /**
+   * 语义记忆服务的实际状态，供状态行使用。
+   *
+   * 上一轮实测过「配置开着、服务没起（semantic service did not become ready）」，
+   * 而状态行里根本没有这一行：玩家以为开着，实际什么都没跑。开与没开必须一眼可分。
+   */
+  const semanticState = () => ({
+    enabled: semanticEnabled(),
+    shadow: semanticShadow(),
+    ready: semanticService.client !== null,
+    reason: semanticService.disabledReason,
+    error: semanticService.lastError,
+  })
+
   function dshSpeechLanguage() {
     const value = String(readOption(config, 'asrLanguage', '')).trim().toLowerCase()
     return DSH_SPEECH_LANGUAGES.has(value) ? value : 'auto'
@@ -4226,6 +4250,9 @@ export function apply(ctx, rawConfig) {
       enabled: readOption(config, 'visionVlm', false) === true,
       model: readOption(config, 'visionVlmModel', ''),
       maxPer10Min: readOption(config, 'visionVlmMaxPer10Min', 6),
+      // Passed explicitly: normalizeVisionConfig falls back to 4000 ms, which no
+      // local vision model can meet, so leaving it out is what caused 129/129 timeouts.
+      timeoutMs: Math.round(numberOption(readOption(config, 'visionVlmTimeoutMs', 12000), 1000, 60000, 12000)),
       // 8768 was the old sidecar skeleton; Ollama itself listens on 11434.
       port: configured === 8768 ? 11434 : configured,
     })
@@ -4664,6 +4691,21 @@ export function apply(ctx, rawConfig) {
       wakeMaxChars: key('wakeMaxChars'),
       intervalMs: key('intervalMs'),
       changeThreshold: key('changeThreshold'),
+      minGapMs: numberOption(key('minGapMs'), 0, 600000, 3000),
+      // 小 VLM 的**生效值**而不是配置里的原始值：4000 ms 的模块默认让上一轮
+      // 巡场 129/129 全超时，而快照里一个 vision 字段都没有，事后无从解释。
+      visionVlm: visionConfig().enabled,
+      visionVlmModel: visionConfig().model,
+      visionVlmPort: visionConfig().port,
+      visionVlmMaxPer10Min: visionConfig().maxPer10Min,
+      visionVlmTimeoutMs: visionConfig().timeoutMs,
+      visionSalient: visionSalient(),
+      visionAmbient: visionAmbient(),
+      // P0 骨架开关的生效值：默认关即今天的采集与唤醒行为。
+      sheetColumnsPolicy: String(key('sheetColumnsPolicy') || 'count'),
+      wakeSheet: key('wakeSheet') === true,
+      screenProbeAgent: key('screenProbeAgent') === true,
+      requireLook: key('requireLook') === true,
       // Which product the session ran as, plus the puzzle knobs. Without these a
       // debrief cannot explain "why did it stay quiet the whole time".
       gameMode: puzzleMode() ? MODE_PUZZLE : 'watch',
@@ -5797,6 +5839,19 @@ export function apply(ctx, rawConfig) {
    * @param {string[]} ocrLines
    * @returns {Promise<object|null>}
    */
+  /**
+   * Fold one small-VLM outcome into the counters the status line reports.
+   *
+   * A transport error whose text mentions timeout/abort counts as a timeout:
+   * that is the failure mode the 2026-12-08 review hit, and lumping it into
+   * "error" would hide it again.
+   */
+  function noteVision(status, reason = '') {
+    const text = String(reason || '')
+    const shaped = status === 'error' && /timeout|abort/i.test(text) ? 'timeout' : status
+    watcher.visionStats = bumpVisionStats(watcher.visionStats, { status: shaped, reason: text, at: Date.now() })
+  }
+
   async function maybeCaption(trigger, framePath, ocrLines = []) {
     const config = visionConfig()
     if (!config.enabled) return null
@@ -5812,6 +5867,7 @@ export function apply(ctx, rawConfig) {
       now,
     })
     if (!decision.use) {
+      noteVision('skipped', decision.reason)
       void appendDecision({ t: now, kind: 'vision-caption', trigger, status: 'skipped', reason: decision.reason })
       return null
     }
@@ -5826,9 +5882,11 @@ export function apply(ctx, rawConfig) {
       })
       const json = await response.json().catch(() => null)
       const parsed = parseCaptionResponse(json)
+      noteVision(parsed.ok ? 'ok' : 'error', parsed.ok ? '' : parsed.reason)
       void appendDecision({ t: Date.now(), kind: 'vision-caption', trigger, status: parsed.ok ? 'ok' : 'empty', reason: parsed.reason, chars: parsed.caption.length })
       return parsed.ok ? parsed : null
     } catch (error) {
+      noteVision('error', error instanceof Error ? error.message : String(error))
       void appendDecision({ t: Date.now(), kind: 'vision-caption', trigger, status: 'unavailable', reason: error instanceof Error ? error.message.slice(0, 80) : String(error).slice(0, 80) })
       return null
     }
@@ -5909,6 +5967,7 @@ export function apply(ctx, rawConfig) {
     const now = Date.now()
     // 刚有一次带图唤醒：那一刻的帧模型已经亲眼看过，巡场不必重复。
     if (watcher.lastImageWakeAt > 0 && now - watcher.lastImageWakeAt < ambientAfterWakeMs()) {
+      noteVision('skipped', 'after-wake')
       void appendDecision({ t: now, kind: 'vision-salient', status: 'skipped', reason: 'after-wake' })
       return null
     }
@@ -5918,12 +5977,14 @@ export function apply(ctx, rawConfig) {
     const analysisCap = visionAmbient() ? ambientMaxPer10Min() : salientMaxPer10Min()
     const budget = salientGate.analysisAllowed({ now, maxPer10Min: analysisCap })
     if (!budget.allowed) {
+      noteVision('skipped', 'budget')
       void appendDecision({ t: now, kind: 'vision-salient', status: 'skipped', reason: 'budget', used: budget.used, cap: budget.cap })
       return null
     }
     // 帧太旧就别看了：看一张早就过去的画面只会让描述变成猜。
     const sampledAt = Number(input.sampledAt) || 0
     if (sampledAt > 0 && now - sampledAt > MAX_FRAME_AGE_MS) {
+      noteVision('skipped', 'stale')
       void appendDecision({ t: now, kind: 'vision-salient', status: 'skipped', reason: 'stale' })
       return null
     }
@@ -5943,10 +6004,13 @@ export function apply(ctx, rawConfig) {
       result = null
     }
     if (!result || result.ok !== true) {
-      void appendDecision({ t: Date.now(), kind: 'vision-salient', status: 'unavailable', reason: (result && result.reason) || 'error' })
+      const reason = (result && result.reason) || 'error'
+      noteVision(reason === 'timeout' ? 'timeout' : 'error', reason)
+      void appendDecision({ t: Date.now(), kind: 'vision-salient', status: 'unavailable', reason })
       return null
     }
     const verdict = destructionVerdict(result.caption)
+    noteVision('ok')
     void appendDecision({
       t: Date.now(), kind: 'vision-salient', status: verdict.destroyed ? 'destroyed' : 'quiet',
       reason: verdict.kind, preview: verdict.what.slice(0, 60), parsed: verdict.parsed,
@@ -8863,6 +8927,22 @@ export function apply(ctx, rawConfig) {
       }
     }
 
+    // 5b. 语义记忆：配置开着但服务没起来，必须看起来像故障，而不是像关着。
+    const semantic = semanticState()
+    if (!semantic.enabled) {
+      push('semantic', '语义记忆', 'off', '关着：不做相似句去重与回忆。')
+    } else if (semantic.ready) {
+      push('semantic', '语义记忆', 'ok', '就绪 · 127.0.0.1:' + semanticServicePort()
+        + ' · 去重 ' + (semanticDedup() ? '开' : '关')
+        + ' · 回忆 ' + (semanticRecall() ? '开' : '关')
+        + (semantic.shadow ? ' · 影子运行（只记录）' : ''))
+    } else if (semantic.reason === 'no-model') {
+      push('semantic', '语义记忆', 'warn', '服务起来了但没有模型：设 semanticModelPath，或换一份带模型的安装。')
+    } else {
+      push('semantic', '语义记忆', 'fail', '配置已开，服务没就绪（' + fallbackLine(semantic.reason || 'unavailable') + '）'
+        + (semantic.error ? '：' + semantic.error : '') + '。这一局不会去重、不会回忆。')
+    }
+
     // 6. Small VLM: the switch, the local daemon and the model behind it.
     const vision = visionConfig()
     if (!vision.enabled) {
@@ -8873,10 +8953,15 @@ export function apply(ctx, rawConfig) {
         ? ` · 最近一次描述 ${ago(watcher.lastCaptionAt)}`
         : ''
       const failed = watcher.lastCaptionReason ? ` · 最近一次失败：${fallbackLine(watcher.lastCaptionReason)}` : ''
+      // 调用与成功的分母分开报：129 次调用 0 条描述是上一轮的真实事故，
+      // 只写「最近一次描述 无」会让人误判成「从没调用过」。
+      const counted = watcher.visionStats.calls > 0 || watcher.visionStats.skipped > 0
+        ? ` · 调用 ${watcher.visionStats.calls} / 成功 ${watcher.visionStats.ok} / 超时 ${watcher.visionStats.timeout} / 跳过 ${watcher.visionStats.skipped}`
+        : ''
       if (probe.ok) {
         push('vision', '小 VLM 描述', recent === '' ? 'warn' : 'ok',
-          `${vision.model} 可用 · 127.0.0.1:${vision.port} · 每 10 分钟 ≤${vision.maxPer10Min} 次`
-          + (recent === '' ? ' · 还没生成过描述（需要一次没有文字的唤醒）' : recent) + failed)
+          `${vision.model} 可用 · 127.0.0.1:${vision.port} · 每 10 分钟 ≤${vision.maxPer10Min} 次 · 超时 ${vision.timeoutMs}ms`
+          + (recent === '' ? ' · 还没生成过描述（需要一次没有文字的唤醒）' : recent) + counted + failed)
       } else if (probe.reason === 'offline') {
         push('vision', '小 VLM 描述', 'fail',
           `Ollama 没在 127.0.0.1:${vision.port} 上运行：先启动 Ollama，再确认模型 ${vision.model || '(未填)'} 已下载。`)
@@ -10916,9 +11001,10 @@ export function apply(ctx, rawConfig) {
           `唤醒：${value.values?.autoNotify ? '开' : '关'} · ${WAKE_PROMPT_PRESETS[value.values?.wakePromptPreset]?.label || (value.values?.useCustomWakePrompt ? '自定义' : '搭子')}提示词${value.values?.wakePromptPreset === 'custom' && value.values?.wakePrompt ? '（' + String(value.values.wakePrompt).slice(0, 24) + '…）' : ''} · 实际 ${String(value.values?.wakePromptEffective ?? '').length} 字 · 间隔 ${Math.round(notifyMinGapMs() / 1000)} 秒${value.values?.shadowMode ? ' · 全局影子运行（不发）' : ''} · 文本唤醒 ${value.values?.textWakeEnabled === false ? '关' : '开'}（阈值 ${value.values?.textWakeMinScore ?? 45}、间隔 ${value.values?.textWakeGapSec ?? 60} 秒、${value.values?.textWakeMaxPer10Min ?? 6} 条/10 分钟）${value.values?.changeDrift === false ? '' : ' · 长基线 ' + (value.values?.changeDriftSec ?? 4) + ' 秒'}${value.values?.wakeMergeWhileBusy === false ? '' : ' · 忙时合并'}`,
           `语音进唤醒 ${value.values?.wakeSpeechSec ?? '?'} 秒 / ${value.values?.wakeSpeechLines ?? '?'} 句 · 播报上限 ${value.values?.wakeMaxChars ?? '?'} 字 · OCR band ${value.values?.ocrBandRect ? value.values.ocrBandRect : (value.values?.ocrBandTop ?? '?') + '~' + (value.values?.ocrBandBottom ?? '?')} · 遮罩 ${JSON.stringify(value.values?.maskWindows ?? '')} · 锁窗 ${value.values?.lockWindow ? '开' : '关'} · 热词 ${(value.values?.asrHotwords || '(空)').slice(0, 40)}${value.values?.asrHotwordsByVideo ? '（按视频）' : ''} · 置信度 ≥${value.values?.asrMinConfidence ?? 0.55}`,
           `听觉：情绪打标 ${value.values?.asrTags === false ? '关' : '开'} · 声音事件 ${value.values?.asrSounds === false ? '关' : '开'} · 静音判定 ${value.values?.asrVad ?? 'auto'} · 编造过滤 ${value.values?.asrArtifactFilter === false ? '关' : '开'}`,
-          `小 VLM：${value.values?.visionVlm ? '开 · ' + (value.values?.visionVlmModel || '(未填模型)') + ' · 127.0.0.1:' + (value.values?.visionVlmPort ?? 11434) + ' · 每 10 分钟 ≤' + (value.values?.visionVlmMaxPer10Min ?? 6) + ' 次' : '关'}`,
+          `小 VLM：${value.values?.visionVlm ? '开 · ' + (value.values?.visionVlmModel || '(未填模型)') + ' · 127.0.0.1:' + (value.values?.visionVlmPort ?? 11434) + ' · 每 10 分钟 ≤' + (value.values?.visionVlmMaxPer10Min ?? 6) + ' 次 · 超时 ' + (value.values?.visionVlmTimeoutMs ?? 12000) + 'ms · 调用 ' + (value.values?.visionCalls ?? 0) + ' / 成功 ' + (value.values?.visionStatsOk ?? 0) + ' / 超时 ' + (value.values?.visionStatsTimeout ?? 0) + ' / 跳过 ' + (value.values?.visionStatsSkipped ?? 0) + (value.values?.visionLastError ? ' · 最近错误 ' + value.values.visionLastError : '') : '关'}`,
           `主动唤醒：${value.values?.visionSalient ? '开 · 只报主体被破坏 · 每 10 分钟 ≤' + (value.values?.visionSalientMaxPer10Min ?? 12) + ' 次 · 间隔 ≥' + (value.values?.visionSalientGapSec ?? 8) + ' 秒 · 事后压 ' + (value.values?.visionSalientHoldSec ?? 6) + ' 秒 · 已叫 ' + salientGate.snapshot(Date.now()).wakes + ' 次、压掉普通唤醒 ' + watcher.salientSuppressed + ' 次' : '关'}`,
           `巡场：${value.values?.visionAmbient ? '开 · 每 ' + (value.values?.visionAmbientSec ?? 30) + ' 秒 · 带图唤醒后静默 ' + (value.values?.visionAmbientAfterWakeSec ?? 6) + ' 秒 · 每 10 分钟 ≤' + (value.values?.visionAmbientMaxPer10Min ?? 20) + ' 次' : '关'} · 最近一次描述 ${watcher.lastCaptionAt > 0 ? ago(watcher.lastCaptionAt) : '无'}`,
+          '语义记忆：' + (value.values?.semanticEnabled ? (value.values?.semanticReady ? '就绪' : '没就绪（' + (value.values?.semanticReason || '?') + '）') + (value.values?.semanticShadow ? ' · 影子' : '') : '关'),
           `血腥/闪光快通道：${value.values?.goreFastChannel ? '开（低于常规阈值也存帧，不唤醒）' : '关'}`,
           `裁剪来源：${videoBoxSource() === 'model' ? '模型写入 · 每 10 分钟 ≤' + captureRectModelMaxPer10Min() + ' 次 · IoU <' + captureRectModelMinIoU() + ' 才写 · 写完 heuristic 停 ' + captureRectModelHoldSec() + ' 秒 · 已写 ' + videoBoxState.modelWrites.length + ' 次' + (videoBoxState.lastReject ? ' · 上次被退回：' + videoBoxState.lastReject : '') : videoBoxSource() === 'heuristic' ? '自动跟踪播放器' : '关（用 captureRect 手动值或整帧）'}`,
         ]
@@ -10983,6 +11069,16 @@ export function apply(ctx, rawConfig) {
         visionVlmModel: String(readOption(config, 'visionVlmModel', '')),
         visionVlmPort: visionConfig().port,
         visionVlmMaxPer10Min: visionConfig().maxPer10Min,
+        visionVlmTimeoutMs: visionConfig().timeoutMs,
+        visionCalls: watcher.visionStats.calls,
+        visionStatsOk: watcher.visionStats.ok,
+        visionStatsTimeout: watcher.visionStats.timeout,
+        visionStatsSkipped: watcher.visionStats.skipped,
+        visionLastError: watcher.visionStats.lastError,
+        semanticEnabled: semanticState().enabled,
+        semanticReady: semanticState().ready,
+        semanticReason: semanticState().reason,
+        semanticError: semanticState().error,
         hudRect: hudRect(), banterShadow: banterShadow(), shadowMode: shadowMode(), dedicatedWatchDialogue: dedicatedWatchDialogue(), trustAudioSource: observedAudioTrusted(),
         banterEverySec: banterEverySec(),
         banterWindowSec: banterWindowSec(),
@@ -11168,6 +11264,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.visionVlm === 'boolean') patch.visionVlm = args.visionVlm
       if (typeof args.visionVlmModel === 'string') patch.visionVlmModel = args.visionVlmModel.trim().slice(0, 120)
       if (typeof args.visionVlmPort === 'number') patch.visionVlmPort = Math.round(numberOption(args.visionVlmPort, 1024, 65535, 11434))
+      if (typeof args.visionVlmTimeoutMs === 'number') patch.visionVlmTimeoutMs = Math.round(numberOption(args.visionVlmTimeoutMs, 1000, 60000, 12000))
       if (typeof args.visionVlmMaxPer10Min === 'number') patch.visionVlmMaxPer10Min = Math.round(numberOption(args.visionVlmMaxPer10Min, 0, 60, 6))
       if (typeof args.hudRect === 'string') patch.hudRect = args.hudRect.trim()
       if (typeof args.banterShadow === 'boolean') patch.banterShadow = args.banterShadow

@@ -308,3 +308,37 @@ test('the P0 skeleton switches are declared, default to today', async (t) => {
     host.cleanup()
   }
 })
+test('the small-VLM timeout is configurable, clamped and reported', async (t) => {
+  const host = harness(t, { captureMode: 'window', processName: 'msedge' })
+  try {
+    const before = await host.config.execute({ action: 'status' })
+    assert.equal(before.values.visionVlmTimeoutMs, 12000, 'the shipped default is 12 s, not the module 4 s that timed out 129/129')
+
+    const raised = await host.config.execute({ action: 'set', visionVlmTimeoutMs: 20000 })
+    assert.equal(raised.values.visionVlmTimeoutMs, 20000)
+    assert.equal(host.store.visionVlmTimeoutMs, 20000, 'the live config row carries the value')
+
+    const low = await host.config.execute({ action: 'set', visionVlmTimeoutMs: 10 })
+    assert.equal(low.values.visionVlmTimeoutMs, 1000, 'a sub-second budget is clamped up, never stored')
+    const high = await host.config.execute({ action: 'set', visionVlmTimeoutMs: 999999 })
+    assert.equal(high.values.visionVlmTimeoutMs, 60000)
+  } finally {
+    host.cleanup()
+  }
+})
+
+test('the status reports attempts next to successes, so "never called" is distinguishable', async (t) => {
+  const host = harness(t, { captureMode: 'window', processName: 'msedge' })
+  try {
+    const status = await host.config.execute({ action: 'status' })
+    assert.deepEqual(
+      [status.values.visionCalls, status.values.visionStatsOk, status.values.visionStatsTimeout, status.values.visionStatsSkipped],
+      [0, 0, 0, 0],
+      'a fresh session reports four zeroes, not a missing field',
+    )
+    assert.equal(status.values.visionLastError, '')
+    assert.equal(status.values.sheetColumnsPolicy, 'count', 'the P0 switches are visible in the same payload')
+  } finally {
+    host.cleanup()
+  }
+})
