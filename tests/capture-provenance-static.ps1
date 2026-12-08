@@ -90,4 +90,14 @@ Assert ([FakeGrabber]::Copies -eq 3) 'saving/validating must never copy the live
 foreach ($needle in 'CheckOcclusion', 'target_covered', 'target_minimized', 'target_not_foreground', 'DwmGetWindowAttribute') {
     Assert (-not ($native.Value.Contains($needle))) "pause policy still present: $needle"
 }
-'Windows PowerShell parses and compiles native code; fake-native no-pause cases passed (no native calls).'
+# Exercise the actual WGC process matcher for draft and HWND-pinned previews;
+# parse the script and extract this pure function without starting the helper.
+$wgc = Join-Path $PSScriptRoot '../lib/native/wgc/wgc-capture.ps1'
+$wgcAst = [System.Management.Automation.Language.Parser]::ParseFile($wgc, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw ($errors | Out-String) }
+$matcher = $wgcAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-PreviewProcess' }, $true)
+. ([scriptblock]::Create($matcher.Extent.Text))
+Assert (Test-PreviewProcess 'MyGame' 'gAm') 'WGC matches case-insensitive literal substrings'
+Assert (-not (Test-PreviewProcess 'MyGame' '*game*')) 'WGC must not interpret process wildcards'
+Assert (-not (Test-PreviewProcess 'MyGame' 'MyGame.exe')) 'WGC compares ProcessName without extending it'
+'Windows PowerShell parses and compiles native code; fake-native and WGC process matcher cases passed (no native calls).'

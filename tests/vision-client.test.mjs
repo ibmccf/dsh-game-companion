@@ -8,6 +8,11 @@
  */
 
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 
 import {
@@ -19,7 +24,10 @@ import {
   fallbackLine,
   normalizeVisionConfig,
   parseCaptionResponse,
+  probeOllamaModel,
+  requestOllamaCaption,
   shouldCaption,
+  warmOllamaModel,
 } from '../lib/vision-client.js'
 
 const DEFAULT_CONFIG = { enabled: false, model: '', maxPer10Min: 6, timeoutMs: 4000, port: 8768, warnings: [] }
@@ -191,4 +199,171 @@ test('every degradation reason has a line a human can read', () => {
   assert.equal(fallbackLine('a-reason-from-the-future'), '看不清就先不猜')
   assert.equal(fallbackLine('constructor'), '看不清就先不猜')
   assert.equal(fallbackLine(undefined), '看不清就先不猜')
+})
+
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jv1sAAAAASUVORK5CYII=', 'base64')
+const ollamaFailure = (reason) => ({ ok: false, caption: '', reason })
+const localVision = { capabilities: ['completion', 'vision'] }
+
+async function ollamaFixture(t, onRequest) {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-ollama-vision-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const framePath = join(directory, 'game.png')
+  await writeFile(framePath, PNG)
+  const calls = []
+  const server = createServer(async (req, res) => {
+    try {
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      const call = { path: req.url, method: req.method, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }
+      calls.push(call)
+      const answer = onRequest ? await onRequest(call, res) : call.path === '/api/show' ? localVision : { message: { content: '  门上有白色标记。  ' } }
+      if (answer !== undefined) res.end(JSON.stringify(answer))
+    } catch {
+      res.statusCode = 500
+      res.end()
+    }
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => new Promise((resolve) => {
+    server.close(resolve)
+    server.closeAllConnections()
+  }))
+  const { port } = server.address()
+  const prompt = '只描述看得清的画面。'
+  const caption = (options = {}) => requestOllamaCaption({
+    model: 'qwen3.5:0.8b', port, framePath, prompt, signal: AbortSignal.timeout(2000), ...options,
+  })
+  return { caption, calls, directory, framePath, prompt, port, server }
+}
+
+for (const model of ['qwen3.5:0.8b', 'qwen3-vl:2b-instruct']) {
+  test(`Ollama sends ${model} one base64 image with bounded context and generation`, async (t) => {
+    const fixture = await ollamaFixture(t)
+    assert.deepEqual(await fixture.caption({ model }), { ok: true, caption: '门上有白色标记。', reason: 'ok' })
+    assert.deepEqual(fixture.calls, [
+      { path: '/api/show', method: 'POST', body: { model } },
+      {
+        path: '/api/chat', method: 'POST', body: {
+          model,
+          messages: [{ role: 'user', content: fixture.prompt, images: [PNG.toString('base64')] }],
+          stream: false,
+          think: false,
+          keep_alive: '30m',
+          options: { num_ctx: 2048, num_predict: 96, temperature: 0.2 },
+        },
+      },
+    ])
+  })
+}
+
+test('warming loads the vision encoder with a tiny image so the first caption is fast', async (t) => {
+  const fixture = await ollamaFixture(t)
+  assert.deepEqual(await warmOllamaModel({ model: 'qwen3-vl:2b-instruct', port: fixture.port, signal: AbortSignal.timeout(2000) }),
+    { ok: true, reason: 'ok' })
+  assert.deepEqual(fixture.calls.map((call) => call.path), ['/api/show', '/api/chat'])
+  const chat = fixture.calls[1].body
+  assert.equal(chat.model, 'qwen3-vl:2b-instruct')
+  assert.equal(chat.keep_alive, '30m', 'weights stay resident between wakes')
+  assert.equal(chat.messages[0].images.length, 1, 'an image warms the vision encoder too')
+  assert.equal(chat.options.num_predict, 1)
+  // A hosted alias must be refused before any request is made.
+  assert.deepEqual(await warmOllamaModel({ model: 'qwen3-vl:235b-cloud', port: fixture.port }),
+    { ok: false, reason: 'nonlocal-model' })
+})
+
+test('the self-check probe reads capabilities without loading weights', async (t) => {
+  const fixture = await ollamaFixture(t)
+  assert.deepEqual(await probeOllamaModel({ model: 'qwen3-vl:2b-instruct', port: fixture.port, signal: AbortSignal.timeout(2000) }),
+    { ok: true, reason: 'ok' })
+  assert.deepEqual(fixture.calls.map((call) => call.path), ['/api/show'], 'no chat call: the probe never runs inference')
+  assert.deepEqual(await probeOllamaModel({ model: 'qwen3-vl:235b-cloud', port: fixture.port }), { ok: false, reason: 'nonlocal-model' })
+})
+
+test('Ollama rejects invalid configuration and explicit hosted tags before any request', async (t) => {
+  const { caption, calls } = await ollamaFixture(t)
+  for (const model of ['qwen3-vl:235b-cloud', 'x:Cloud', 'cloud/model', 'x:small-hosted']) {
+    assert.deepEqual(await caption({ model }), ollamaFailure('nonlocal-model'), model)
+  }
+  assert.deepEqual(await caption({ model: 'https://ollama.com/model' }), ollamaFailure('bad-model'))
+  assert.deepEqual(await caption({ model: '' }), ollamaFailure('missing-model'))
+  assert.deepEqual(await caption({ port: '11434@outside.example' }), ollamaFailure('bad-port'))
+  assert.deepEqual(await caption({ prompt: '门'.repeat(2000) }), ollamaFailure('bad-prompt'))
+  assert.deepEqual(await caption({ signal: {} }), ollamaFailure('bad-signal'))
+  const controller = new AbortController()
+  controller.abort()
+  assert.deepEqual(await caption({ signal: controller.signal }), ollamaFailure('aborted'))
+  assert.deepEqual(calls, [])
+})
+
+test('Ollama preflight rejects remote aliases, text-only models and absent models before sending an image', async (t) => {
+  const { caption, calls } = await ollamaFixture(t, (call, res) => {
+    if (call.body.model === 'aliased-host') return { ...localVision, remote_host: 'https://ollama.com' }
+    if (call.body.model === 'aliased-model') return { ...localVision, remote_model: 'x:cloud' }
+    if (call.body.model === 'text') return { capabilities: ['completion'] }
+    res.statusCode = 404
+    return { error: 'model not found' }
+  })
+  for (const model of ['aliased-host', 'aliased-model']) {
+    assert.deepEqual(await caption({ model }), ollamaFailure('nonlocal-model'))
+  }
+  assert.deepEqual(await caption({ model: 'text' }), ollamaFailure('not-vision'))
+  assert.deepEqual(await caption({ model: 'missing' }), ollamaFailure('no-model'))
+  assert.deepEqual(calls.map(({ path }) => path), Array(4).fill('/api/show'))
+})
+
+test('Ollama rejects missing, empty, non-file and oversized frames before chat', async (t) => {
+  const { caption, calls, directory, framePath } = await ollamaFixture(t)
+  assert.deepEqual(await caption({ framePath: join(directory, 'missing.png') }), ollamaFailure('bad-frame'))
+  assert.deepEqual(await caption({ framePath: directory }), ollamaFailure('bad-frame'))
+  await writeFile(framePath, '')
+  assert.deepEqual(await caption(), ollamaFailure('bad-frame'))
+  await writeFile(framePath, Buffer.alloc(4 * 1024 * 1024 + 1))
+  assert.deepEqual(await caption(), ollamaFailure('frame-too-large'))
+  assert.deepEqual(calls.map(({ path }) => path), Array(4).fill('/api/show'))
+})
+
+test('Ollama refuses redirects, bounded overflow, malformed and blank chat responses', async (t) => {
+  let responseMode
+  const { caption, calls } = await ollamaFixture(t, (call, res) => {
+    if (call.path === '/api/show') return localVision
+    if (responseMode === 'redirect') {
+      res.writeHead(307, { location: '/followed' })
+      res.end()
+    } else if (responseMode === 'response-too-large') {
+      res.write(' '.repeat(256 * 1024))
+      res.end(' ')
+    } else if (responseMode === 'bad-response') {
+      res.end('not json')
+    } else if (responseMode === 'empty') {
+      return { message: { content: ' ', thinking: 'Private reasoning must be ignored.' } }
+    } else {
+      res.statusCode = 503
+      res.end()
+    }
+  })
+  for (const reason of ['redirect', 'response-too-large', 'bad-response', 'empty', 'http-503']) {
+    responseMode = reason
+    assert.deepEqual(await caption(), ollamaFailure(reason))
+  }
+  assert.deepEqual(calls.map(({ path }) => path), Array.from({ length: 5 }, () => ['/api/show', '/api/chat']).flat())
+})
+
+test('Ollama honors abort and timeout while waiting for a response body', async (t) => {
+  const controller = new AbortController()
+  const { caption, calls } = await ollamaFixture(t, (call, res) => {
+    if (call.path === '/api/show') return localVision
+    res.write('{')
+    if (call.body.model === 'cancel') setImmediate(() => controller.abort())
+  })
+  assert.deepEqual(await caption({ model: 'cancel', signal: controller.signal }), ollamaFailure('aborted'))
+  assert.deepEqual(await caption({ signal: AbortSignal.timeout(150) }), ollamaFailure('timeout'))
+  assert.deepEqual(calls.map(({ path }) => path), ['/api/show', '/api/chat', '/api/show', '/api/chat'])
+})
+
+test('Ollama reports a closed local port as offline', async (t) => {
+  const { caption, server } = await ollamaFixture(t)
+  await new Promise((resolve) => server.close(resolve))
+  assert.deepEqual(await caption(), ollamaFailure('offline'))
 })

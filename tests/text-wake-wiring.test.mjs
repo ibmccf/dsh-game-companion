@@ -70,11 +70,10 @@ test('the long baseline is published by WGC and consumed by the sampler', () => 
 
 test('the configuration page shows the switch under the proactive wake section', () => {
   assert.match(client, /'textWakeEnabled'/)
-  assert.match(client, /台词\/线索也提醒/)
   assert.match(client, /画面不动、台词有信息也叫醒我/)
   // It must sit inside the autoNotify block, before the context rows.
   const section = client.indexOf("label: '变化时主动提醒'")
-  const switchAt = client.indexOf('台词/线索也提醒')
+  const switchAt = client.indexOf('画面不动、台词有信息也叫醒我')
   const later = client.indexOf("label: '唤醒时附带画面'")
   assert.ok(section > 0 && switchAt > section && later > switchAt, 'switch placement')
 })

@@ -914,3 +914,9 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
   - **影子**：新增 `shadowMode`（默认关，配置页「全局影子运行」）。开启后唤醒、吐槽、事实吐槽、惊吓短句都只写 `wake-shadow / banter-shadow / scare-shadow`，自动外发为 0；`lib/visual-events.js` 另记录少量无对白视觉候选 `visual-shadow`。
   - **采集没有暂停状态**：窗口模式锁定窗口后不再要求它在前台、不被遮挡，也不因标题变化暂停；启动时按标题/进程查找目标窗口（跳过 DSH 自己的窗口），之后按客户区矩形抓取屏幕像素。只有窗口消失、被替换或整块移出所有显示器这些“没有像素可抓”的情况才报一次采集失败，下一拍自动重试。代价是：切到聊天软件时，聊天窗口会进入画面和 OCR；需要干净素材时仍应把目标窗口放在最前。
   - **测试与回放**：`tests/scare-gate`、`pet-contract`、`pet-queue`、`session-event`、`scene-evidence`、`delivery-ledger`、`puzzle-scope`、`segment`、`speaker`、`shadow-mode` 等；`tools/replay-first-batch.mjs` 至 `replay-fourth-batch.mjs` 用 2026-12-05 数据离线回放。
+- **build 46**（2026-12-08 小 VLM 接通本机 Ollama）：
+  - **传输**：`lib/vision-client.js` 新增 `requestOllamaCaption` / `warmOllamaModel`。只连 `127.0.0.1:<port>`，先 `/api/show` 校验 `vision` 能力与是否为远程别名（`remote_model` / `remote_host`），再 `/api/chat` 传一帧 base64；`keep_alive 30m`、`num_ctx 2048`、`num_predict 96`、`temperature 0.2`；帧上限 4 MB、回复上限 256 KB，拒绝重定向。
+  - **缓存**：新增 `lib/vision-caption.js`。描述按「帧路径 + 采样时间」缓存 30 秒；每次只允许一个推理在跑；唤醒最多等 2.5 秒，模型慢时唤醒照常发出，结果留给下一次唤醒。
+  - **提示词**：文本为空、仅画面变化的唤醒会在 `screenBlock` 之后插入一行 `[画面] …`；OCR 已经读到字时不调用（`has-text`）。预算沿用 `visionVlmMaxPer10Min`。
+  - **预热**：开盯屏时先带一张 1×1 图片预热，权重与视觉编码器同时就绪（实测冷加载约 60 秒、预热后 0.3–0.5 秒）。`visionVlmPort` 默认 11434，旧值 8768 自动映射。
+  - **设置**：配置页保留「小 VLM 描述」，模型名支持 `qwen3-vl:2b-instruct` 与 `qwen3.5:0.8b` 候选；`game_config` 同步 `visionVlm*` 字段。烘焙测试：`tests/vision-client`、`tests/vision-caption`。

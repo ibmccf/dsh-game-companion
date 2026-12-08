@@ -40,6 +40,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { CaptureAgent } from './lib/agent-client.js'
 import { createCaptureProvenance } from './lib/capture-provenance.js'
 import { createWgcAgent } from './lib/wgc-agent.js'
+import { captureWindowPreview, createWindowPreviewRoute } from './lib/window-preview.js'
 import {
   DEFAULT_WINDOW_CAPTURE_BACKEND,
   isWindowCaptureBackend,
@@ -99,7 +100,10 @@ import { createEmbedClient } from './lib/embed-client.js'
 import { collectRecallCorpus, cosineUnit, planDedup, selectRecall } from './lib/semantic.js'
 import { PROACTIVE_HOLD_MS, holdsProactiveTurn } from './lib/proactive-hold.js'
 import { buildFacts, describeFacts, normalizeRegions } from './lib/scene-parse.js'
-import { buildCaptionRequest, parseCaptionResponse, shouldCaption, normalizeVisionConfig } from './lib/vision-client.js'
+import { BUDGET_WINDOW_MS, MAX_FRAME_AGE_MS, fallbackLine, normalizeVisionConfig, probeOllamaModel, requestOllamaCaption, shouldCaption, warmOllamaModel } from './lib/vision-client.js'
+import { SALIENT_DEFAULTS, createSalientGate, decodeCells, destructionVerdict, goreSignature, salientPrompt } from './lib/gore-watch.js'
+import { createCaptionTracker } from './lib/vision-caption.js'
+import { intersectionOverUnion, validateCaptureRect } from './lib/rect-fit.js'
 import { buildDialogue, buildTimeline, filterWindow, framesToCopy, parseJsonl, renderPrompt, summarize } from './lib/debrief.js'
 import { createSceneEvidence } from './lib/scene-evidence.js'
 import { isBoundaryState, sceneStateOf } from './lib/scene-state.js'
@@ -395,6 +399,38 @@ export const Config = z === undefined
     visionVlmModel: z.string().default('').volatile(),
     visionVlmMaxPer10Min: z.number().default(6).volatile(),
     visionVlmPort: z.number().default(8768).volatile(),
+    /**
+     * 小 VLM 主动唤醒：只在「画面主体被破坏」时报一次，带当时那一帧。
+     * 关着的时候它只做补充描述，不说话。
+     */
+    visionSalient: z.boolean().default(false).volatile(),
+    visionSalientMaxPer10Min: z.number().default(12).volatile(),
+    visionSalientGapSec: z.number().default(8).volatile(),
+    /** 主动唤醒后压掉普通画面唤醒的时长；这一段里同一件事只说一遍。 */
+    visionSalientHoldSec: z.number().default(6).volatile(),
+    /** 定时巡场：画面没有新文字时也按间隔看一眼，结果只补充描述、不叫醒。 */
+    visionAmbient: z.boolean().default(false).volatile(),
+    visionAmbientSec: z.number().default(30).volatile(),
+    /** 刚发生过一次带图唤醒时，巡场先安静这么久，别重看同一帧。 */
+    visionAmbientAfterWakeSec: z.number().default(6).volatile(),
+    visionAmbientMaxPer10Min: z.number().default(20).volatile(),
+    /** 血腥/闪光快通道：低于常规阈值也存帧，只留证据、不唤醒。 */
+    goreFastChannel: z.boolean().default(false).volatile(),
+    /**
+     * 谁来定 captureRect：off | heuristic（网格找播放器）| model（模型看唤醒图写入）。
+     * 留空时回落到旧的 autoVideoBox 布尔。
+     */
+    videoBoxSource: z.string().default('').volatile(),
+    captureRectModelMaxPer10Min: z.number().default(3).volatile(),
+    captureRectModelMinIoU: z.number().default(0.85).volatile(),
+    captureRectModelMinArea: z.number().default(0.15).volatile(),
+    captureRectModelMaxArea: z.number().default(0.95).volatile(),
+    captureRectModelAspectMin: z.number().default(0.5).volatile(),
+    captureRectModelAspectMax: z.number().default(2.6).volatile(),
+    captureRectModelHoldSec: z.number().default(300).volatile(),
+    captureRectModelAllowClear: z.boolean().default(true).volatile(),
+    captureRectModelHistory: z.number().default(3).volatile(),
+    captureRectModelVerifySec: z.number().default(15).volatile(),
     /** Semantic memory (experiment): off by default; shadow mode only logs. */
     semanticEnabled: z.boolean().default(false).volatile(),
     semanticShadow: z.boolean().default(true).volatile(),
@@ -600,6 +636,45 @@ const WATCH_PARAMETERS = {
   required: ['action'],
 }
 
+const CAPTURE_RECT_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    action: {
+      type: 'string',
+      enum: ['set', 'clear', 'read'],
+      description: 'set = write a crop for the game/video area; clear = back to the whole window; read = inspect the current state without writing.',
+    },
+    rect: {
+      type: 'string',
+      description: 'For action=set: "x,y,w,h" as fractions of the capture (0–1), e.g. "0.14,0.28,0.73,0.45". Read the wake image and estimate the player rectangle; never send pixels.',
+    },
+    reason: {
+      type: 'string',
+      description: 'One short line: what on that frame told you the crop was wrong (browser chrome, player moved, subtitle bar included).',
+    },
+    confidence: { type: 'number', description: '0–1, how sure you are about the rectangle.' },
+  },
+  required: ['action'],
+}
+
+const CAPTURE_RECT_OUTPUT = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean' },
+    reason: { type: 'string' },
+    source: { type: 'string' },
+    rect: { type: 'array', items: { type: 'number' } },
+    previous: { type: 'array', items: { type: 'number' } },
+    history: { type: 'integer' },
+    writesLeft: { type: 'integer' },
+    pixelRect: { type: 'array', items: { type: 'number' } },
+    message: { type: 'string' },
+  },
+  required: ['ok', 'reason', 'source'],
+}
+
 const WATCH_OUTPUT = {
   type: 'object',
   additionalProperties: false,
@@ -732,6 +807,7 @@ const CONFIG_PARAMETERS = {
     processName: { type: 'string', description: 'Process name to save (window mode).' },
     intervalMs: { type: 'number', description: 'Sampler interval in milliseconds (500–60000).' },
     changeThreshold: { type: 'number', description: 'Share of cells that must change before a frame is saved (0.001–1).' },
+    minGapMs: { type: 'number', description: 'Minimum gap between two processed motion events (a saved frame and its wake), in milliseconds (0–600000, default 3000). A large value throttles the saved-frame rate: the observed 3.3 s cadence at the default comes from this cap, not from the capture itself. Lower it for denser frames, 0 disables the cap. Read live, so it also applies while 盯屏 is already running.' },
     changeDrift: { type: 'boolean', description: 'Also detect slow fades and gradual pans by comparing with a sample a few seconds old (long-baseline diff). Window capture only; a fast cut still uses the normal path.' },
     changeDriftSec: { type: 'number', description: 'How many seconds back the long baseline looks (3–5, default 4).' },
     changeLocalCut: { type: 'boolean', description: 'Also treat a hot 3x2 block as real motion (a small dialogue box, an item appearing). A subtitle rewrite never counts.' },
@@ -771,6 +847,30 @@ const CONFIG_PARAMETERS = {
     petAnimations: { type: 'boolean', description: 'Let the pet act: a trailing （吓）（困）（吃）（乐）（尬）（疑） on a line plays the matching dsh-pet animation, and an occasional 「无」 reply earns a thinking beat.' },
     petWithFrame: { type: 'boolean', description: 'Attach the newest frame to the pet line. Off by default: the player is already looking at that frame.' },
     banterMode: { type: 'string', enum: ['off', 'lines', 'facts'], description: 'Off, dialogue lines, or confirmed HUD facts (replaces generic background reactions; use hudRect).' },
+    visionVlm: { type: 'boolean', description: 'Add one local-Ollama caption to a wake whose frame OCR could not read. Off by default; never delays the wake (bounded grace, cached per frame).' },
+    visionVlmModel: { type: 'string', description: "Installed Ollama vision model, e.g. qwen3.5:0.8b or qwen3-vl:2b-instruct. Hosted/cloud tags are refused." },
+    visionVlmPort: { type: 'number', description: 'Loopback Ollama port (default 11434). The old skeleton port 8768 is treated as 11434.' },
+    visionVlmMaxPer10Min: { type: 'number', description: 'Caption budget per ten minutes (0–60, default 6).' },
+    visionSalient: { type: 'boolean', description: 'Small VLM may wake the model itself, but only when the picture shows the subject being destroyed (beheading, bursting, tearing). The wake carries that very frame plus the caption; everything else stays a supplement.' },
+    visionSalientMaxPer10Min: { type: 'number', description: 'How many VLM-initiated wakes are allowed per ten minutes (1–60, default 12).' },
+    visionSalientGapSec: { type: 'number', description: 'Minimum gap between two VLM-initiated wakes, in seconds (2–120, default 8).' },
+    visionSalientHoldSec: { type: 'number', description: 'After a VLM-initiated wake, suppress the ordinary picture wake for this long, in seconds (0–60, default 6).' },
+    visionAmbient: { type: 'boolean', description: 'Let the small VLM look at the newest sampled frame on an interval even when OCR read text; the result only rides along as a supplement, it never wakes the model by itself.' },
+    visionAmbientSec: { type: 'number', description: 'Ambient analysis interval in seconds (10–300, default 30).' },
+    visionAmbientAfterWakeSec: { type: 'number', description: 'Stay quiet this many seconds after an image wake, so the VLM does not re-read the same frame (0–120, default 6).' },
+    visionAmbientMaxPer10Min: { type: 'number', description: 'Ambient analysis budget per ten minutes (1–120, default 20). Separate from the wake caption budget.' },
+    goreFastChannel: { type: 'boolean', description: 'Low-threshold gore/flash channel: save a frame when one block suddenly turns dark red or a hard white flash lands, even below the normal change threshold. It only keeps the evidence and never wakes the model.' },
+    videoBoxSource: { type: 'string', enum: ['', 'off', 'heuristic', 'model'], description: "Who decides the captureRect crop: off, heuristic (find the largest player-like rectangle in a coarse colour grid) or model (the model writes fractions after seeing a wake frame). Empty falls back to the legacy autoVideoBox switch." },
+    captureRectModelMaxPer10Min: { type: 'number', description: 'How many model-written crops are allowed per ten minutes (1–10, default 3).' },
+    captureRectModelMinIoU: { type: 'number', description: 'A new crop must differ this much from the current one (IoU below it) before it is written; above it the write is treated as jitter (0.5–0.99, default 0.85).' },
+    captureRectModelMinArea: { type: 'number', description: 'Smallest accepted crop area, as a share of the window (0.05–0.5, default 0.15).' },
+    captureRectModelMaxArea: { type: 'number', description: 'Largest accepted crop area, as a share of the window (0.5–1, default 0.95).' },
+    captureRectModelAspectMin: { type: 'number', description: 'Minimum accepted width/height ratio for a model-written crop (default 0.5).' },
+    captureRectModelAspectMax: { type: 'number', description: 'Maximum accepted width/height ratio for a model-written crop (default 2.6).' },
+    captureRectModelHoldSec: { type: 'number', description: 'After a model-written crop the heuristic tracker stays paused this long, so the two writers cannot pull against each other (0–600, default 300).' },
+    captureRectModelAllowClear: { type: 'boolean', description: 'Let the model clear the crop back to the whole window when it judges there is nothing to crop (default true).' },
+    captureRectModelHistory: { type: 'number', description: 'How many previous crops are kept for rollback (1–10, default 3).' },
+    captureRectModelVerifySec: { type: 'number', description: 'Wait this long, then check the model-written crop against the next sampled grid; a mismatch rolls it back (0–60, default 15).' },
     hudRect: { type: 'string', description: 'x,y,w,h of the facts HUD, relative to the window client area.' },
     banterShadow: { type: 'boolean', description: 'Log facts and would-send decisions without sending.' },
     dedicatedWatchDialogue: { type: 'boolean', description: 'Route automatic watch notices to a reusable dedicated conversation.' },
@@ -912,6 +1012,9 @@ const watcher = {  running: false,
   sceneLinesAt: 0,
   /** Timestamps of recent VLM calls, so the per-10-minute budget is enforced. */
   visionCalls: [],
+  /** Outcome of the newest caption, surfaced by the configuration page self-check. */
+  lastCaptionAt: 0,
+  lastCaptionReason: '',
   /** Length of the last line sent, so a long paragraph buys a longer silence. */
   lastBanterChars: 0,
   /** What the last change was: cuts, partial motion, overlay text or a flash. */
@@ -952,6 +1055,22 @@ const watcher = {  running: false,
   wakeImages: 0,
   /** When the last image-carrying wake went out; it counts as "the model saw it". */
   lastImageWakeAt: 0,
+  /** 小 VLM 巡场：上次分析时间、上次分析过的帧、上一张 64x36 网格（血腥快通道用）。 */
+  lastAmbientAt: 0,
+  lastAmbientFrame: '',
+  /** 巡场只说了「没被破坏」时留下的那句话，供下一轮唤醒当补充描述。 */
+  lastCaption: '',
+  lastDensity: null,
+  /** 上一次快通道存帧的时间：同一个红闪不重复存。 */
+  lastGoreAt: 0,
+  /** 主动唤醒后压掉普通唤醒的截止时间，以及被压掉的次数。 */
+  salientHoldUntil: 0,
+  salientSuppressed: 0,
+  /** 这一帧已经由主动唤醒说过了，普通唤醒不要再补一遍。 */
+  salientSaidFrame: '',
+  /** 被压住的普通唤醒：id -> 计时器，停表时统一取消。 */
+  heldWakes: new Map(),
+  wakeHoldSeq: 0,
   /** Last notice sent to the owning session; the pet echo window starts here. */
   lastWakeAt: 0,
   /** Lines already sent to the pet backend. */
@@ -1362,7 +1481,7 @@ export function apply(ctx, rawConfig) {
   // A long-lived PowerShell agent does GDI BitBlt in-process, so one frame costs
   // milliseconds instead of the 0.6-1.5 s a fresh powershell.exe costs. It is
   // created on first use and reused for the life of the plugin instance.
-  const agentState = { agent: null, kind: '', pending: null, broken: false, lastError: '', saving: false, dimension: null, offFrame: null, title: '' }
+  const agentState = { agent: null, kind: '', pending: null, broken: false, lastError: '', saving: false, dimension: null, offFrame: null, title: '', ambientTimer: null }
 
   /** Which agent kind the next start should use; the watch freezes it. */
   function desiredAgentKind(override) {
@@ -1472,7 +1591,18 @@ export function apply(ctx, rawConfig) {
    * `game_watch status`, and the first rescale of a size change is logged once.
    */
   const captureScope = createCaptureProvenance()
-  const videoBoxState = { confirmed: null, pending: null, verified: false }
+  const videoBoxState = {
+    confirmed: null, pending: null, verified: false,
+    /** 模型写过的旧框，最新的一版在末尾；回滚从这里取。 */
+    history: [],
+    /** 最近十分钟的写入时间戳，预算用。 */
+    modelWrites: [],
+    /** 模型最后一次写入的时间；heuristic 在这之后让位 captureRectModelHoldSec 秒。 */
+    modelAt: 0,
+    /** 等待复核的框：{rect, previous, at, reason}。 */
+    pendingVerify: null,
+    lastReject: '',
+  }
   const factTracker = createFactTracker()
   const scareGate = createScareGate()
   const sceneEvidence = createSceneEvidence()
@@ -1480,6 +1610,10 @@ export function apply(ctx, rawConfig) {
   const segmentTracker = createSegmentTracker()
   const visualEvents = createVisualEvents()
   const cast = createCast()
+  /** One cached local-VLM caption for the newest frame; see lib/vision-caption.js. */
+  const captionTracker = createCaptionTracker({ ttlMs: 30_000, graceMs: 2500 })
+  /** 主体被破坏的主动唤醒闸门：预算、间隔、两票、事后静默。见 lib/gore-watch.js。 */
+  const salientGate = createSalientGate()
   const selfSaid = createSelfEchoRing()
   const suppressLog = new Map()
   let captureLogKey = ''
@@ -1493,18 +1627,58 @@ export function apply(ctx, rawConfig) {
   const captureValid = (token = captureToken()) => watcher.running && captureScope.valid(token)
   const captureAccepted = (meta, token) => watcher.running && captureScope.accepts(meta, token)
 
-  const autoVideoBox = () => readOption(config, 'autoVideoBox', false) === true
+  /**
+   * 裁剪框的写入者。
+   *
+   * `videoBoxSource` 是新的三档开关；留空时回落到旧的 `autoVideoBox` 布尔，
+   * 老配置因此不需要迁移。两个写入者互斥：谁在写，另一个就别动。
+   */
+  const videoBoxSource = () => {
+    const configured = String(readOption(config, 'videoBoxSource', '')).trim().toLowerCase()
+    if (configured === 'off' || configured === 'heuristic' || configured === 'model') return configured
+    return readOption(config, 'autoVideoBox', false) === true ? 'heuristic' : 'off'
+  }
+  const autoVideoBox = () => videoBoxSource() === 'heuristic'
+  const modelVideoBox = () => videoBoxSource() === 'model'
   const videoBoxIntervalMs = () => Math.round(numberOption(readOption(config, 'videoBoxIntervalSec', 10), 5, 120, 10) * 1000)
+  const captureRectModelMaxPer10Min = () => Math.round(numberOption(readOption(config, 'captureRectModelMaxPer10Min', 3), 1, 10, 3))
+  const captureRectModelMinIoU = () => numberOption(readOption(config, 'captureRectModelMinIoU', 0.85), 0.5, 0.99, 0.85)
+  const captureRectModelMinArea = () => numberOption(readOption(config, 'captureRectModelMinArea', 0.15), 0.05, 0.5, 0.15)
+  const captureRectModelMaxArea = () => numberOption(readOption(config, 'captureRectModelMaxArea', 0.95), 0.5, 1, 0.95)
+  const captureRectModelAspectMin = () => numberOption(readOption(config, 'captureRectModelAspectMin', 0.5), 0.2, 2, 0.5)
+  const captureRectModelAspectMax = () => numberOption(readOption(config, 'captureRectModelAspectMax', 2.6), 1, 5, 2.6)
+  const captureRectModelHoldSec = () => Math.round(numberOption(readOption(config, 'captureRectModelHoldSec', 300), 0, 600, 300))
+  const captureRectModelAllowClear = () => readOption(config, 'captureRectModelAllowClear', true) !== false
+  const captureRectModelHistorySize = () => Math.round(numberOption(readOption(config, 'captureRectModelHistory', 3), 1, 10, 3))
+  const captureRectModelVerifySec = () => Math.round(numberOption(readOption(config, 'captureRectModelVerifySec', 15), 0, 60, 15))
+
+  /** 主动唤醒开关：同时要求小 VLM 本身是开的，否则等于空转。 */
+  const visionSalient = () => readOption(config, 'visionSalient', false) === true && visionConfig().enabled
+  const visionAmbient = () => readOption(config, 'visionAmbient', false) === true && visionConfig().enabled
+  const goreFastChannel = () => readOption(config, 'goreFastChannel', false) === true
+  const salientMaxPer10Min = () => Math.round(numberOption(readOption(config, 'visionSalientMaxPer10Min', SALIENT_DEFAULTS.maxPer10Min), 1, 60, SALIENT_DEFAULTS.maxPer10Min))
+  const salientGapMs = () => Math.round(numberOption(readOption(config, 'visionSalientGapSec', 8), 2, 120, 8) * 1000)
+  const salientHoldMs = () => Math.round(numberOption(readOption(config, 'visionSalientHoldSec', 6), 0, 60, 6) * 1000)
+  const ambientIntervalMs = () => Math.round(numberOption(readOption(config, 'visionAmbientSec', 30), 10, 300, 30) * 1000)
+  const ambientAfterWakeMs = () => Math.round(numberOption(readOption(config, 'visionAmbientAfterWakeSec', 6), 0, 120, 6) * 1000)
+  const ambientMaxPer10Min = () => Math.round(numberOption(readOption(config, 'visionAmbientMaxPer10Min', 20), 1, 120, 20))
 
   function resetVideoBox() {
-    Object.assign(videoBoxState, { confirmed: null, pending: null, verified: false })
+    Object.assign(videoBoxState, {
+      confirmed: null, pending: null, verified: false,
+      history: [], modelWrites: [], modelAt: 0, pendingVerify: null, lastReject: '',
+    })
   }
 
   function observeVideoBox(frame) {
-    if (!autoVideoBox() || frame.sourceMode !== 'window' || typeof frame.density !== 'string') return false
+    if (videoBoxSource() === 'off' || frame.sourceMode !== 'window' || typeof frame.density !== 'string') return false
     const gw = 64
     const gh = 36
     const cells = Buffer.from(frame.density, 'base64')
+    // 模型刚写过：heuristic 让位。也顺手把待复核的框拿这张网格验一下。
+    if (videoBoxState.pendingVerify !== null) verifyModelBox(cells, gw, gh)
+    if (!autoVideoBox()) return false
+    if (videoBoxState.modelAt > 0 && Date.now() - videoBoxState.modelAt < captureRectModelHoldSec() * 1000) return false
     const previous = videoBoxState.confirmed
     const box = findBox({ cells, gw, gh, previous, sourceWidth: frame.sourceW, sourceHeight: frame.sourceH })
     const detected = box ? fractionsOf(box, gw, gh) : null
@@ -1523,10 +1697,124 @@ export function apply(ctx, rawConfig) {
     return true
   }
 
-  /** Convert a normalized box into the current frame's native pixel rect. */
+  /**
+   * 校验并写入模型给的裁剪框。
+   *
+   * 规则在 lib/rect-fit.js 里（纯函数、单测过）；这里只负责时机与副作用：只收
+   * 带图唤醒后两分钟内的写入、看预算、写历史、记 decision、安排一次复核。
+   * 拒绝时一定回一句为什么——被悄悄丢弃的写入，事后和「模型没写」无法区分。
+   *
+   * @param {{rect: string|number[], reason?: string, confidence?: number}} input
+   * @returns {{ok: boolean, rect?: number[]|null, previous?: number[]|null, reason: string}}
+   */
+  function writeModelCaptureRect(input = {}) {
+    if (!modelVideoBox()) return { ok: false, reason: 'source-not-model' }
+    const now = Date.now()
+    // 写入只发生在一张唤醒图之后的两分钟内：没有帧，就没有判断的资格。
+    if (watcher.lastImageWakeAt === 0 || now - watcher.lastImageWakeAt > 120_000) {
+      return { ok: false, reason: 'no-recent-wake' }
+    }
+    videoBoxState.modelWrites = videoBoxState.modelWrites.filter((at) => now - at < 600_000)
+    if (videoBoxState.modelWrites.length >= captureRectModelMaxPer10Min()) return { ok: false, reason: 'budget' }
+
+    const checked = validateCaptureRect({
+      rect: input.rect,
+      current: videoBoxState.confirmed,
+      limits: {
+        minArea: captureRectModelMinArea(),
+        maxArea: captureRectModelMaxArea(),
+        aspectMin: captureRectModelAspectMin(),
+        aspectMax: captureRectModelAspectMax(),
+        minIoU: captureRectModelMinIoU(),
+      },
+    })
+    if (!checked.ok) {
+      videoBoxState.lastReject = checked.reason
+      return { ok: false, reason: checked.reason, rect: checked.rect }
+    }
+
+    const proposed = checked.rect
+    const current = videoBoxState.confirmed
+    const previous = current === null ? null : current.slice()
+    if (previous !== null) {
+      videoBoxState.history.push(previous)
+      while (videoBoxState.history.length > captureRectModelHistorySize()) videoBoxState.history.shift()
+    }
+    Object.assign(videoBoxState, {
+      confirmed: proposed, pending: null, verified: true,
+      modelAt: now, lastReject: '',
+      pendingVerify: { rect: proposed, previous, at: now, reason: String(input.reason || '').slice(0, 60) },
+    })
+    videoBoxState.modelWrites.push(now)
+    void appendDecision({
+      t: now, kind: 'video-box', action: 'model-set', rect: proposed,
+      previous, reason: String(input.reason || '').slice(0, 60),
+      confidence: Number.isFinite(Number(input.confidence)) ? Number(input.confidence) : undefined,
+    })
+    return { ok: true, rect: proposed, previous, reason: 'ok' }
+  }
+
+  /** 模型判断「这画面不该裁」时清空回整窗；同样只在模型模式与唤醒窗口内。 */
+  function clearModelCaptureRect(input = {}) {
+    if (!modelVideoBox()) return { ok: false, reason: 'source-not-model' }
+    if (!captureRectModelAllowClear()) return { ok: false, reason: 'clear-disabled' }
+    const now = Date.now()
+    if (watcher.lastImageWakeAt === 0 || now - watcher.lastImageWakeAt > 120_000) {
+      return { ok: false, reason: 'no-recent-wake' }
+    }
+    const previous = videoBoxState.confirmed === null ? null : videoBoxState.confirmed.slice()
+    if (previous !== null) {
+      videoBoxState.history.push(previous)
+      while (videoBoxState.history.length > captureRectModelHistorySize()) videoBoxState.history.shift()
+    }
+    Object.assign(videoBoxState, {
+      confirmed: null, pending: null, verified: false,
+      modelAt: now, pendingVerify: null, lastReject: '',
+    })
+    void appendDecision({
+      t: now, kind: 'video-box', action: 'model-clear', previous,
+      reason: String(input.reason || '').slice(0, 60),
+    })
+    return { ok: true, rect: null, previous, reason: 'ok' }
+  }
+
+  /**
+   * 复核一次模型写的框：拿下一张网格重新找播放器，差太多就回滚。
+   *
+   * 没有检测结果时什么都不做——找不到播放器不等于框是错的（全屏画面本来
+   * 就找不到「播放器」），把这种情况当失败会让模型每次全屏都被回滚。
+   */
+  function verifyModelBox(cells, gw, gh) {
+    const pending = videoBoxState.pendingVerify
+    if (pending === null) return
+    const waitMs = captureRectModelVerifySec() * 1000
+    if (Date.now() - pending.at < waitMs) return
+    videoBoxState.pendingVerify = null
+    if (waitMs === 0) return
+    let detected = null
+    try {
+      const box = findBox({ cells, gw, gh, previous: pending.rect })
+      detected = box ? fractionsOf(box, gw, gh) : null
+    } catch {
+      detected = null
+    }
+    if (detected === null) return
+    if (intersectionOverUnion(pending.rect, detected) >= 0.5) return
+    // 回滚：优先回到写入前的框，没有就退到历史里的上一版。
+    const back = pending.previous !== null ? pending.previous : (videoBoxState.history.pop() ?? null)
+    Object.assign(videoBoxState, {
+      confirmed: back, pending: null, verified: back !== null,
+      modelAt: back === null ? 0 : Date.now() - captureRectModelHoldSec() * 1000,
+      lastReject: 'verify-mismatch',
+    })
+    void appendDecision({ t: Date.now(), kind: 'video-box', action: 'model-revert',
+      rect: back, rejected: pending.rect, detected })
+  }
+
+  /** 转成当前窗口尺寸的像素框。 */
   function activeVideoRect(size = agentState.dimension) {
     const box = videoBoxState.confirmed
-    if (!autoVideoBox() || !box || !size?.width || !size?.height) return null
+    if (videoBoxSource() === 'off' || !box || !size?.width || !size?.height) return null
     const x = Math.round(box[0] * size.width)
     const y = Math.round(box[1] * size.height)
     const w = Math.min(size.width - x, Math.round(box[2] * size.width))
@@ -3919,12 +4207,16 @@ export function apply(ctx, rawConfig) {
       return {}
     }
   }
-  const visionConfig = () => normalizeVisionConfig({
-    enabled: readOption(config, 'visionVlm', false) === true,
-    model: readOption(config, 'visionVlmModel', ''),
-    maxPer10Min: readOption(config, 'visionVlmMaxPer10Min', 6),
-    port: readOption(config, 'visionVlmPort', 8768),
-  })
+  const visionConfig = () => {
+    const configured = Math.round(numberOption(readOption(config, 'visionVlmPort', 11434), 1, 65535, 11434))
+    return normalizeVisionConfig({
+      enabled: readOption(config, 'visionVlm', false) === true,
+      model: readOption(config, 'visionVlmModel', ''),
+      maxPer10Min: readOption(config, 'visionVlmMaxPer10Min', 6),
+      // 8768 was the old sidecar skeleton; Ollama itself listens on 11434.
+      port: configured === 8768 ? 11434 : configured,
+    })
+  }
   const banterWindowSec = () => Math.round(numberOption(readOption(config, 'banterWindowSec', 30), 10, 120, 30))
   /** Beat rhythm: 'events' only when the moment scores high enough. */
   const banterTrigger = () => (String(readOption(config, 'banterTrigger', 'lines')).toLowerCase() === 'events' ? 'events' : 'lines')
@@ -5149,8 +5441,13 @@ export function apply(ctx, rawConfig) {
     return petQueue
   }
 
-  /** A normal companion line stops being useful quickly. */
-  const PET_LINE_TTL_MS = 10_000
+  /**
+   * A normal companion line stops being useful quickly — but "quickly" has to
+   * fit the turn that produces it. Ten seconds was shorter than a wake reply
+   * with a frame read, so most lines were born expired and never reached the
+   * pet (2026-12-08: three of four pushes dropped as `replaced/expired`).
+   */
+  const PET_LINE_TTL_MS = 40_000
   /**
    * An ending card may not wait behind the reminder cadence, but it also must not
    * re-wake on every OCR re-read of the same screen. One ending wake per window.
@@ -5524,6 +5821,178 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  /**
+   * The `[画面] …` line a wake may carry, from the local Ollama vision model.
+   *
+   * Only text-free frames qualify: when OCR already read the screen the model
+   * gets the words instead of a second opinion. The caption is cached per frame,
+   * so a slow model never holds a wake, and a new frame invalidates the old text.
+   */
+  async function wakeCaptionBlock({ framePath, sampledAt, uiText, token }) {
+    const config = visionConfig()
+    if (!config.enabled) return ''
+    if (typeof framePath !== 'string' || framePath === '') return ''
+    const now = Date.now()
+    const calls = (Array.isArray(watcher.visionCalls) ? watcher.visionCalls : []).filter((at) => now - at < BUDGET_WINDOW_MS)
+    watcher.visionCalls = calls
+    const decision = shouldCaption({
+      config,
+      trigger: 'no-text-change',
+      ocrLines: uiText === '' ? [] : [uiText],
+      frameAgeMs: Number.isFinite(sampledAt) && sampledAt > 0 ? Math.max(0, now - sampledAt) : Infinity,
+      callsInWindow: calls.length,
+    })
+    if (!decision.use) {
+      void appendDecision({ t: now, kind: 'vision-caption', trigger: 'no-text-change', status: 'skipped', reason: decision.reason })
+      return ''
+    }
+    const result = await captionTracker.attempt({
+      framePath,
+      sampledAt,
+      run: async (signal) => {
+        calls.push(Date.now())
+        return requestOllamaCaption({
+          model: config.model,
+          port: config.port,
+          framePath,
+          signal,
+          prompt: '用一句中文描述这个游戏画面里正在发生什么，只写看得见的内容（人物、动作、明显的变化），不要推测剧情，不要给解法。',
+        })
+      },
+    })
+    if (result.caption === '') {
+      if (result.status !== 'pending' && result.status !== 'busy') {
+        watcher.lastCaptionReason = result.reason || result.status
+        void appendDecision({ t: Date.now(), kind: 'vision-caption', trigger: 'no-text-change', status: 'unavailable', reason: result.reason || result.status })
+      }
+      return ''
+    }
+    if (!captureValid(token) || watcher.lastPath !== framePath) return ''
+    watcher.lastCaptionAt = Date.now()
+    watcher.lastCaptionReason = ''
+    void appendDecision({
+      t: Date.now(), kind: 'vision-caption', trigger: 'no-text-change',
+      status: result.status === 'cached' || result.status === 'late' ? 'cached' : 'ok',
+      chars: result.caption.length, preview: result.caption.slice(0, 60),
+    })
+    return '[画面] ' + result.caption + '\n'
+  }
+
+  /**
+   * 小 VLM 的第二条通道：巡场看帧，只在「主体被破坏」时主动叫醒。
+   *
+   * 为什么不让它自由说话：一个 2B 模型看见红墙就会说成血案。这里把它的输出
+   * 收窄成一行 JSON，再用 `destructionVerdict` 读成结论；读不出破坏就只有补充
+   * 描述，不会变成唤醒。它的描述永远只是假设层：不进线索簿、不进记忆。
+   *
+   * @param {{framePath: string, sampledAt: number, changeKind?: string, goreHit?: boolean}} input
+   * @returns {Promise<{destroyed: boolean, kind: string, what: string}|null>}
+   */
+  async function analyzeSalience(input = {}) {
+    const framePath = typeof input.framePath === 'string' ? input.framePath : ''
+    if (framePath === '') return null
+    if (!visionSalient() && !visionAmbient()) return null
+    const config = visionConfig()
+    const now = Date.now()
+    // 刚有一次带图唤醒：那一刻的帧模型已经亲眼看过，巡场不必重复。
+    if (watcher.lastImageWakeAt > 0 && now - watcher.lastImageWakeAt < ambientAfterWakeMs()) {
+      void appendDecision({ t: now, kind: 'vision-salient', status: 'skipped', reason: 'after-wake' })
+      return null
+    }
+    if (watcher.lastAmbientFrame === framePath) return null
+    // 分析预算：巡场开着就用巡场的额度，否则用主动唤醒的额度。两个数是两个通道
+    // 各自的上限，不能拿大的那个冒充「总预算」，否则关掉一个还按它的额度花钱。
+    const analysisCap = visionAmbient() ? ambientMaxPer10Min() : salientMaxPer10Min()
+    const budget = salientGate.analysisAllowed({ now, maxPer10Min: analysisCap })
+    if (!budget.allowed) {
+      void appendDecision({ t: now, kind: 'vision-salient', status: 'skipped', reason: 'budget', used: budget.used, cap: budget.cap })
+      return null
+    }
+    // 帧太旧就别看了：看一张早就过去的画面只会让描述变成猜。
+    const sampledAt = Number(input.sampledAt) || 0
+    if (sampledAt > 0 && now - sampledAt > MAX_FRAME_AGE_MS) {
+      void appendDecision({ t: now, kind: 'vision-salient', status: 'skipped', reason: 'stale' })
+      return null
+    }
+    salientGate.noteAnalysis(now)
+    watcher.lastAmbientAt = now
+    watcher.lastAmbientFrame = framePath
+    let result
+    try {
+      result = await requestOllamaCaption({
+        model: config.model,
+        port: config.port,
+        framePath,
+        signal: AbortSignal.timeout(config.timeoutMs),
+        prompt: salientPrompt(),
+      })
+    } catch {
+      result = null
+    }
+    if (!result || result.ok !== true) {
+      void appendDecision({ t: Date.now(), kind: 'vision-salient', status: 'unavailable', reason: (result && result.reason) || 'error' })
+      return null
+    }
+    const verdict = destructionVerdict(result.caption)
+    void appendDecision({
+      t: Date.now(), kind: 'vision-salient', status: verdict.destroyed ? 'destroyed' : 'quiet',
+      reason: verdict.kind, preview: verdict.what.slice(0, 60), parsed: verdict.parsed,
+    })
+    // 不是破坏：只留一句补充描述给下一轮唤醒，不叫醒、不记账。
+    if (!verdict.destroyed) {
+      watcher.lastCaption = verdict.what
+      watcher.lastCaptionAt = Date.now()
+      return verdict
+    }
+    const corroboration = input.goreHit === true || input.changeKind === 'cut' || input.changeKind === 'flash'
+    const decision = salientGate.verdict({
+      now: Date.now(),
+      destroyed: true,
+      strong: verdict.strong,
+      corroboration,
+      gapMs: salientGapMs(),
+      voteWindowMs: SALIENT_DEFAULTS.voteWindowMs,
+      maxPer10Min: salientMaxPer10Min(),
+    })
+    if (!decision.wake) {
+      void appendDecision({ t: Date.now(), kind: 'vision-salient', status: 'held', reason: decision.reason })
+      return verdict
+    }
+    // 别把过期的那一帧当成「现在」。两次采样以内仍然算现场。
+    if (!captureValid() || Date.now() - (Number(input.sampledAt) || Date.now()) > 2 * 1500 + 1500) return verdict
+    const holdUntil = salientGate.noteWake(Date.now(), salientHoldMs())
+    watcher.salientHoldUntil = holdUntil
+    watcher.salientSaidFrame = framePath
+    void appendDecision({
+      t: Date.now(), kind: 'vision-salient-wake', reason: decision.reason,
+      caption: verdict.what.slice(0, 80), frame: framePath, holdUntil,
+    })
+    detach(maybeNotify({
+      // 不传 ratio：主动唤醒不该被写成「换镜 100%」，它带的是另一句话。
+      text: '', kind: 'salient', cuts: watcher.cuts, frame: framePath,
+      sampledAt: Number(input.sampledAt) || Date.now(),
+      salient: { caption: verdict.what, kind: verdict.kind },
+    }), 'wake')
+    return verdict
+  }
+
+  /** 巡场对下一轮唤醒的补充描述：只在几十秒内、且确实有一句话时才带。 */
+  function ambientSupplementBlock() {
+    if (!visionAmbient() && !visionSalient()) return ''
+    if (watcher.lastCaptionAt === 0 || watcher.lastCaption === '') return ''
+    if (Date.now() - watcher.lastCaptionAt > 60_000) return ''
+    return '[画面近况] ' + String(watcher.lastCaption).slice(0, 60) + '（本地小模型的描述，只作参考）\n'
+  }
+
+  /** Load the local vision weights before the first wake needs them. */
+  function warmVisionModel() {
+    const config = visionConfig()
+    if (!config.enabled) return
+    void warmOllamaModel({ model: config.model, port: config.port, signal: AbortSignal.timeout(180_000) })
+      .then((result) => appendDecision({ t: Date.now(), kind: 'vision-warm', status: result.ok ? 'ok' : 'failed', reason: result.reason }))
+      .catch(() => {})
+  }
+
   /** How long one bubble of a split reply stays up before the next one. */
   const PET_SEGMENT_HOLD_MS = 2600
   /** Gap between two bubbles of the same reply: long enough to read, short enough to stay one thought. */
@@ -5641,6 +6110,16 @@ export function apply(ctx, rawConfig) {
   const notifyUnlimited = () => readOption(config, 'notifyUnlimited', false) === true
   /** 0 also means unlimited, so an explicit count of zero behaves like the switch. */
   const notifyMaxPer10Min = () => Math.round(numberOption(readOption(config, 'notifyMaxPer10Min', 10), 0, 1000, 10))
+  /**
+   * 存帧/事件的最小间隔。
+   *
+   * 这个值限制的是「两次被处理的变化之间至少隔多久」，不是截图速度：默认 3000 ms
+   * 把存帧率钉在每分钟 20 张以内，实测 13:26–13:49 那段的存帧间隔中位 3.32 s 正是
+   * 它造成的。历史版本把它写死在 watcher.settings 里、配置页也不暴露，所以整段
+   * 会话都改不了。现在按调用点实时读配置：改完立刻生效，不必重开盯屏。
+   * 0 = 不限间隔（每个达标变化都处理），上限 10 分钟。
+   */
+  const minGapMs = () => Math.round(numberOption(readOption(config, 'minGapMs', 3000), 0, 600000, 3000))
 
   /** Remember the agent that last drove this plugin, so change notices can wake it. */
   function rememberAgent(exec) {
@@ -6135,6 +6614,21 @@ export function apply(ctx, rawConfig) {
     if (!captureValid()) return
     const token = captureToken()
     const now = Date.now()
+    const salient = info && typeof info.salient === 'object' && info.salient !== null ? info.salient : null
+    // 一次主动唤醒之后，普通画面唤醒要让位：同一件事不说两遍。
+    // 主动唤醒自己不受这条约束（否则它会把自己的静默窗口当成拒绝）。
+    if (salient === null && watcher.salientHoldUntil > now) {
+      watcher.salientSuppressed += 1
+      salientGate.noteSuppressed()
+      void appendDecision({ t: now, kind: 'wake', status: 'suppressed', reason: 'salient-hold', until: watcher.salientHoldUntil })
+      return
+    }
+    if (salient === null && watcher.salientSaidFrame !== '' && info && info.frame === watcher.salientSaidFrame) {
+      watcher.salientSuppressed += 1
+      salientGate.noteSuppressed()
+      void appendDecision({ t: now, kind: 'wake', status: 'suppressed', reason: 'salient-frame-said', frame: watcher.salientSaidFrame })
+      return
+    }
     if (isScareMutedNow()) {
       if (puzzleMode()) noteSuppress('wake', 'scare')
       return
@@ -6155,7 +6649,7 @@ export function apply(ctx, rawConfig) {
     })
     if (ending !== null && watcher.endingSeenAt === 0) watcher.endingSeenAt = now
     const wrapUp = isWrapUpDue({ pending: watcher.wrapUpPending, sent: watcher.wrapUpSent })
-    const priority = endingFresh || wrapUp
+    const priority = endingFresh || wrapUp || salient !== null
     const sceneKind = currentScene()
     if (isSceneSuppressed({ sceneKind, priority })) {
       if (puzzleMode()) noteSuppress('wake', 'scene:' + sceneKind)
@@ -6219,6 +6713,11 @@ export function apply(ctx, rawConfig) {
     }
 
     const bits = []
+    if (salient !== null) {
+      // 主动唤醒只带一件事：画面主体被破坏。帧是当时那一帧，不是现在的屏幕。
+      bits.push('【小VLM主动】画面主体被破坏（' + String(salient.kind || 'gore') + '）：' + String(salient.caption || '').slice(0, 60))
+      bits.push('这一帧就是被破坏的那一下，不是现在的屏幕')
+    }
     if (endingFresh) bits.push('【结局标记】' + ending.marker + '：这一局已经走到结局')
     if (wrapUp) bits.push('【收尾】结局后已回到标题/菜单')
     if (info && typeof info.ratio === 'number') {
@@ -6333,20 +6832,40 @@ export function apply(ctx, rawConfig) {
       : '（第一次见到的专有名词候选：' + freshNouns.map((candidate) => candidate.term).join('、')
         + '。先用 game_memory action=candidates 看它出现的原句，确认是人名/地名再记；普通词不要记。）'
     const sceneBlock = sceneFactBlock()
+    // 巡场留下的那句「没被破坏」的描述，只在这一轮当补充；不进线索、不进记忆。
+    const ambientBlock = ambientSupplementBlock()
+    // A frame the OCR could not read is exactly what the local caption is for.
+    const captionBlock = uiText === '' && info && typeof info.frame === 'string'
+      ? await wakeCaptionBlock({
+        framePath: info.frame,
+        sampledAt: Number(info.sampledAt) || 0,
+        uiText,
+        token,
+      })
+      : ''
     // The last few subtitle lines, so the wake carries the last beats instead of
     // only the newest OCR reading. This is what keeps 「刚才那句」 available when
     // the screen has already moved on to a load screen.
     const screenBlock = recentScreenBlock()
     // A wrap-up wake has one job: close the session instead of describing a menu.
     const wrapUpHint = wrapUp ? '（这一局要收了：说一句告别或总结，别报画面。）' : ''
+    // 主动唤醒只有一件事：这一下画面主体被破坏了。短、轻、不玩梗。
+    const salientInfo = info && typeof info.salient === 'object' && info.salient !== null ? info.salient : null
+    const salientHint = salientInfo !== null
+      ? '（小VLM主动唤醒：只说这一下的反应，短句，不开玩笑，不解释画面，不建议下一步。）'
+      : ''
+    // 模型负责裁剪时，唤醒图就是唯一的证据：框不对可以自己校准，但不必每帧都改。
+    const cropHint = modelVideoBox()
+      ? '（这一帧如果明显能看出裁剪不对——浏览器栏目、字幕条、播放器跑出框——可以用 game_capture_rect 写一次 0–1 比例；看不出就不用动。）'
+      : ''
     // Recall (experiment): related earlier lines ride in front of the wake, so a
     // long session can call back to something the screen has already left.
     const recallEcho = await semanticRecallEcho(uiText, speechLines)
-    const text = memo + recallEcho + prefix + speechBlock + screenBlock + sceneBlock + instruction + '\n' + fewShot + saidBlock + markerRule + wrapUpHint + memoryHint + nounBlock
+    const text = memo + recallEcho + prefix + speechBlock + screenBlock + ambientBlock + sceneBlock + captionBlock + instruction + '\n' + fewShot + saidBlock + markerRule + wrapUpHint + salientHint + cropHint + memoryHint + nounBlock
     // With a frame attached the model does not need the game_look round trip.
     // The note goes last so it wins over a custom instruction that still says
     // "call game_look first".
-    const textWithImage = memo + recallEcho + prefix + speechBlock + screenBlock + sceneBlock + instruction + '\n' + fewShot + '（本条消息已附图，直接看，不必再调 game_look。）' + saidBlock + markerRule + wrapUpHint + memoryHint + nounBlock
+    const textWithImage = memo + recallEcho + prefix + speechBlock + screenBlock + ambientBlock + sceneBlock + captionBlock + instruction + '\n' + fewShot + '（本条消息已附图，直接看，不必再调 game_look。）' + saidBlock + markerRule + wrapUpHint + salientHint + cropHint + memoryHint + nounBlock
     // Overlay appendix: appended after the untouched watch contract, trimmed by
     // its own budget. With the overlay off this is '' and the prompt is exactly
     // the historical string.
@@ -7606,6 +8125,83 @@ export function apply(ctx, rawConfig) {
     return { ratio, rows: Array.isArray(frame.longRows) ? frame.longRows : null, ageMs }
   }
 
+  /**
+   * 普通画面唤醒的出口。
+   *
+   * 开着主动唤醒时先压 `visionSalientHoldSec` 秒：同一帧的小 VLM 结论往往就在这
+   * 几秒里到。它说「主体被破坏」就由它发，这边取消；它不吭声就到点照发，带上
+   * 它的补充描述。压住本身也记账，复盘时能看出晚了几秒、为什么晚。
+   *
+   * @param {object} info same shape as `maybeNotify`
+   */
+  function scheduleChangeWake(info) {
+    const holdMs = visionSalient() ? salientHoldMs() : 0
+    if (holdMs <= 0) {
+      detach(maybeNotify(info), 'wake')
+      return
+    }
+    const framePath = String((info && info.frame) || '')
+    const generation = watcher.generation
+    const id = watcher.wakeHoldSeq + 1
+    watcher.wakeHoldSeq = id
+    const timer = setTimeout(() => {
+      watcher.heldWakes.delete(id)
+      if (!watcher.running || watcher.generation !== generation) return
+      // 小 VLM 已经就这一帧主动说过一次，普通唤醒不必再补一遍。
+      if (framePath !== '' && watcher.salientSaidFrame === framePath) return
+      detach(maybeNotify(info), 'wake')
+    }, holdMs)
+    watcher.heldWakes.set(id, timer)
+    void appendDecision({ t: Date.now(), kind: 'wake-hold', holdMs, frame: framePath })
+  }
+
+  /**
+   * 血腥/闪光快通道存下的证据帧。
+   *
+   * 它不叫醒任何人：`goreFastChannel` 的承诺就是「先把帧留下来」。但既然帧已经
+   * 存好了，开着主动唤醒时顺手让小 VLM 看一眼——这一帧本来就是要找的那一下，
+   * 由它决定要不要叫，而不是由 3% 的阈值决定。
+   *
+   * @param {{signature: {kind: string, share: number}, nowMs: number}} input
+   */
+  async function saveGoreEvidence(input = {}) {
+    if (!watcher.running || agentState.saving) return
+    const token = captureToken()
+    agentState.saving = true
+    try {
+      const saved = await saveFromAgent(agentState.agent, watcher.settings.maxWidth)
+      if (!captureAccepted(saved.capture, token)) {
+        await rm(saved.path, { force: true }).catch(() => {})
+        return
+      }
+      watcher.changes += 1
+      watcher.lastFrameAt = saved.capture.sampledAt
+      watcher.lastPath = saved.path
+      const record = { path: saved.path, at: watcher.lastFrameAt, ratio: 0, change: 'gore-fast', capture: saved.capture }
+      watcher.frames.push(record)
+      if (watcher.frames.length > frameHistory()) watcher.frames.splice(0, watcher.frames.length - frameHistory())
+      const signature = input.signature || { kind: '', share: 0 }
+      void appendDecision({
+        t: Number(input.nowMs) || Date.now(), kind: 'gore-fast',
+        change: signature.kind, share: signature.share, frame: saved.path,
+      })
+      kickOcr(watcher.lastFrameAt)
+      if (visionSalient()) {
+        detach(analyzeSalience({
+          framePath: saved.path,
+          sampledAt: saved.capture.sampledAt,
+          changeKind: signature.kind === 'flash' ? 'flash' : 'gore',
+          goreHit: signature.kind === 'gore',
+        }), 'vision-salient')
+      }
+      await pruneFrames(framesDir(), keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
+    } catch (error) {
+      watcher.error = error instanceof Error ? error.message : String(error)
+    } finally {
+      agentState.saving = false
+    }
+  }
+
   async function onAgentFrame(frame) {
     noteCapture(frame)
     const token = captureToken()
@@ -7621,6 +8217,25 @@ export function apply(ctx, rawConfig) {
     // against the sampled grid a few seconds back (published by the WGC backend);
     // only reach for it when the pairwise diff itself stayed quiet.
     const drift = changeDrift() && !boxChanged && frame.diff < threshold ? driftChangeOf(frame, threshold) : null
+    // 血腥/闪光快通道：常规阈值还没到也看一眼粗网格——一块地方突然变深红、或者
+    // 整块白光闪过，就先存帧。它只留证据，从不唤醒；唤醒由小 VLM 另外决定。
+    let goreHit = false
+    if (!boxChanged && goreFastChannel() && typeof frame.density === 'string') {
+      const cells = decodeCells(frame.density, 64, 36)
+      if (cells !== null) {
+        const before = watcher.lastDensity
+        watcher.lastDensity = cells
+        watcher.lastDensityAt = Date.now()
+        if (before !== null) {
+          const signature = goreSignature(before, cells, 64, 36)
+          if (signature.kind !== '' && Date.now() - watcher.lastGoreAt >= 2000) {
+            watcher.lastGoreAt = Date.now()
+            goreHit = true
+            detach(saveGoreEvidence({ signature, cells, nowMs: Date.now() }), 'gore-fast')
+          }
+        }
+      }
+    }
     if (!boxChanged && drift === null && frame.diff < threshold) return
     const rows = drift !== null ? drift.rows : (Array.isArray(frame.rows) ? frame.rows : null)
     const change = classifySample({
@@ -7647,7 +8262,7 @@ export function apply(ctx, rawConfig) {
       if (watcher.lastMotion !== null && watcher.lastMotion.change !== 'overlay') markFlash()
       return
     }
-    if (!boxChanged && now - watcher.lastEventAt < watcher.settings.minGapMs) return
+    if (!boxChanged && now - watcher.lastEventAt < minGapMs()) return
     watcher.lastEventAt = now
     if (!boxChanged && drift === null && change.kind === 'overlay') {
       recordMotion(change, null)
@@ -7677,7 +8292,11 @@ export function apply(ctx, rawConfig) {
       if (watcher.frames.length > frameHistory()) watcher.frames.splice(0, watcher.frames.length - frameHistory())
       // The timeline got the event either way; only a cut or a big move is worth
       // interrupting the player for.
-      if (!boxChanged && shouldWakeWithCriteria(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts, drift: change.drift === true, frame: record.path, sampledAt: record.at }), 'wake')
+      if (!boxChanged && shouldWakeWithCriteria(change)) scheduleChangeWake({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts, drift: change.drift === true, frame: record.path, sampledAt: record.at })
+      // 小 VLM 巡场：每一张新存下来的帧都可能值得看一眼，看完只留补充描述。
+      if (visionAmbient() || visionSalient()) {
+        detach(analyzeSalience({ framePath: record.path, sampledAt: record.at, changeKind: change.kind }), 'vision-salient')
+      }
       await pruneFrames(framesDir(), keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
     } catch (error) {
       watcher.error = error instanceof Error ? error.message : String(error)
@@ -7695,7 +8314,7 @@ export function apply(ctx, rawConfig) {
       if (generation === watcher.generation) noteCapture(meta)
     })
     const started = await agent.start({ ...agentOptions(settings, settings.fps, 12),
-      videoBoxIntervalMs: autoVideoBox() ? videoBoxIntervalMs() : 0 })
+      videoBoxIntervalMs: videoBoxSource() === 'off' ? 0 : videoBoxIntervalMs() })
     if (generation !== watcher.generation) return started
     if (agentState.offFrame !== null) agentState.offFrame()
     agentState.offFrame = agent.onFrame((frame) => {
@@ -7717,11 +8336,49 @@ export function apply(ctx, rawConfig) {
     watcher.fps = settings.fps
     watcher.lastRatio = 0
     noteCapture(started)
+    startAmbientLoop()
     return started
+  }
+
+  /**
+   * 定时巡场：画面长时间不动时也要有人看一眼。
+   *
+   * 采样器只在画面变化时存帧，所以「静止但值得看」的画面（一张立绘、一具
+   * 尸体、一行没被 OCR 读到的字）永远等不到分析。这个循环只做一件事：隔
+   * `visionAmbientSec` 秒把最新那一帧交给小 VLM；它自己不会叫醒任何人。
+   */
+  function startAmbientLoop() {
+    stopAmbientLoop()
+    if (!visionAmbient() && !visionSalient()) return
+    const generation = watcher.generation
+    agentState.ambientTimer = setInterval(() => {
+      if (!watcher.running || watcher.generation !== generation) return
+      if (watcher.lastPath === '') return
+      if (Date.now() - watcher.lastAmbientAt < ambientIntervalMs()) return
+      // 刚带图唤醒过：那一帧模型已经看过，不必再分析一遍。
+      if (watcher.lastImageWakeAt > 0 && Date.now() - watcher.lastImageWakeAt < ambientAfterWakeMs()) return
+      detach(analyzeSalience({
+        framePath: watcher.lastPath,
+        sampledAt: watcher.lastFrameAt,
+        changeKind: '',
+      }), 'vision-salient')
+    }, Math.max(5000, Math.min(ambientIntervalMs(), 60_000)))
+    if (typeof agentState.ambientTimer.unref === 'function') agentState.ambientTimer.unref()
+  }
+
+  /** 停止巡场循环；每次重开都按新配置重建。 */
+  function stopAmbientLoop() {
+    if (agentState.ambientTimer !== null) {
+      clearInterval(agentState.ambientTimer)
+      agentState.ambientTimer = null
+    }
   }
 
   /** Stop native sampling and detach the frame listener. */
   function stopNativeWatch() {
+    previewRoute.cancel()
+    captionTracker.reset()
+    stopAmbientLoop()
     stopTitlePoll()
     if (agentState.offCaptureStatus) {
       agentState.offCaptureStatus()
@@ -8193,6 +8850,37 @@ export function apply(ctx, rawConfig) {
       }
     }
 
+    // 6. Small VLM: the switch, the local daemon and the model behind it.
+    const vision = visionConfig()
+    if (!vision.enabled) {
+      push('vision', '小 VLM 描述', 'off', '没有启用：画面没有文字时不会补描述。')
+    } else {
+      const probe = await probeOllamaModel({ model: vision.model, port: vision.port, signal: AbortSignal.timeout(3000) })
+      const recent = watcher.lastCaptionAt > 0
+        ? ` · 最近一次描述 ${ago(watcher.lastCaptionAt)}`
+        : ''
+      const failed = watcher.lastCaptionReason ? ` · 最近一次失败：${fallbackLine(watcher.lastCaptionReason)}` : ''
+      if (probe.ok) {
+        push('vision', '小 VLM 描述', recent === '' ? 'warn' : 'ok',
+          `${vision.model} 可用 · 127.0.0.1:${vision.port} · 每 10 分钟 ≤${vision.maxPer10Min} 次`
+          + (recent === '' ? ' · 还没生成过描述（需要一次没有文字的唤醒）' : recent) + failed)
+      } else if (probe.reason === 'offline') {
+        push('vision', '小 VLM 描述', 'fail',
+          `Ollama 没在 127.0.0.1:${vision.port} 上运行：先启动 Ollama，再确认模型 ${vision.model || '(未填)'} 已下载。`)
+      } else if (probe.reason === 'no-model' || probe.reason === 'missing-model') {
+        push('vision', '小 VLM 描述', 'fail',
+          `Ollama 里没有 ${vision.model || '(未填模型)'}：先执行 ollama pull ${vision.model || '<模型>'}。`)
+      } else if (probe.reason === 'not-vision') {
+        push('vision', '小 VLM 描述', 'fail', `${vision.model} 不支持看图：换一个视觉模型。`)
+      } else if (probe.reason === 'nonlocal-model') {
+        push('vision', '小 VLM 描述', 'fail', `${vision.model} 是远程/云端模型，插件只允许本机模型。`)
+      } else if (probe.reason === 'timeout') {
+        push('vision', '小 VLM 描述', 'warn', `Ollama 在 127.0.0.1:${vision.port} 响应太慢，可能在加载模型。`)
+      } else {
+        push('vision', '小 VLM 描述', 'warn', `无法确认模型状态（${probe.reason}）。`)
+      }
+    }
+
     const bad = checks.filter((check) => check.status === 'fail').length
     const warn = checks.filter((check) => check.status === 'warn').length
     const summary = bad > 0
@@ -8200,7 +8888,6 @@ export function apply(ctx, rawConfig) {
       : warn > 0 ? `都通了，${warn} 项要注意` : '整条链路正常'
     return { at: new Date().toISOString(), running: watcher.running, summary, checks }
   }
-
   /**
    * The master switch: 盯屏开启 starts sampling (native engine, PowerShell
    * fallback) and, when an audio source is configured, the audio channel with
@@ -8226,7 +8913,9 @@ export function apply(ctx, rawConfig) {
       changeThreshold: typeof overrides.threshold === 'number' && Number.isFinite(overrides.threshold)
         ? Math.min(1, Math.max(0.001, overrides.threshold))
         : numberOption(readOption(config, 'changeThreshold', 0.03), 0.001, 1, 0.03),
-      minGapMs: Math.round(numberOption(readOption(config, 'minGapMs', 3000), 0, 600000, 3000)),
+      // Snapshot for diagnostics only: the two gates read minGapMs() live, so an
+      // edit in the settings page applies without restarting 盯屏.
+      minGapMs: minGapMs(),
       maxWidth: target.maxWidth,
     }
     agentState.title = ''
@@ -8237,7 +8926,8 @@ export function apply(ctx, rawConfig) {
     watcher.lastCells = null
     watcher.cells2 = null
     watcher.lastPath = ''
-    watcher.lastRatio = 0
+    watcher.lastCaptionAt = 0
+    watcher.lastCaptionReason = ''
     watcher.lastKind = ''
     watcher.cuts = 0
     watcher.lastEventAt = 0
@@ -8255,6 +8945,14 @@ export function apply(ctx, rawConfig) {
     watcher.wakeImages = 0
     watcher.lastImageWakeAt = 0
     watcher.lastWakeAt = 0
+    // 主动唤醒的挂起计时器：停表时一并取消，否则停表六秒后还会冒出一句。
+    for (const timer of watcher.heldWakes.values()) clearTimeout(timer)
+    watcher.heldWakes.clear()
+    watcher.salientHoldUntil = 0
+    watcher.salientSaidFrame = ''
+    watcher.lastAmbientFrame = ''
+    watcher.lastDensity = null
+    salientGate.reset()
     watcher.endingSeenAt = 0
     watcher.lastEndingWakeAt = 0
     watcher.lastEndingMarker = ''
@@ -8354,6 +9052,8 @@ export function apply(ctx, rawConfig) {
     cast.reset()
     factsReadyAt = 0
     watcher.running = true
+    // Pay the model load now, not inside the first wake.
+    warmVisionModel()
     // The settings this session runs with, written once at the switch: a debrief
     // can then explain behaviour (echo, density, capture) instead of guessing.
     const startedSnapshot = configSnapshot()
@@ -8545,8 +9245,8 @@ export function apply(ctx, rawConfig) {
         captureRect: {
           configured: String(readOption(config, 'captureRect', '')).trim(),
           status: captureRectState.status,
-          ...(watcher.running && autoVideoBox() && watcher.settings?.mode === 'window'
-            ? { note: activeVideoRect() ? `播放器自动裁剪 ${activeVideoRect().join(',')}` : '正在查找播放器，使用手动裁剪或整帧' }
+          ...(watcher.running && videoBoxSource() !== 'off' && watcher.settings?.mode === 'window'
+            ? { note: activeVideoRect() ? `${videoBoxSource() === 'model' ? '模型裁剪' : '播放器自动裁剪'} ${activeVideoRect().join(',')}` : (videoBoxSource() === 'model' ? '模型裁剪暂未写入，使用手动裁剪或整帧' : '正在查找播放器，使用手动裁剪或整帧') }
             : captureRectState.note ? { note: captureRectState.note } : {}),
         },
         pet: {
@@ -8569,6 +9269,77 @@ export function apply(ctx, rawConfig) {
       })
     },
   })
+
+  ctx.tools.register({
+    name: 'game_capture_rect',
+    description:
+      'Read or write the crop applied to every saved frame (the game/video area inside a browser window). '
+      + 'Only useful when videoBoxSource=model: then the crop is yours to judge from a wake frame, because geometry cannot tell a player from a page. '
+      + 'Send fractions of the capture (0–1), never pixels. Writes are refused after the write budget, when the new box barely differs from the current one, '
+      + 'when the area or aspect is implausible, or when no image wake happened in the last two minutes. '
+      + 'A written box is re-checked against the next sampled grid and rolled back when it disagrees.',
+    parameters: CAPTURE_RECT_PARAMETERS,
+    output: {
+      schema: CAPTURE_RECT_OUTPUT,
+      render: (_args, value) => {
+        const rect = Array.isArray(value.rect) ? value.rect.join(',') : '(整窗)'
+        const pixel = Array.isArray(value.pixelRect) ? `（当前窗口 ${value.pixelRect.join(',')} px）` : ''
+        return [{ type: 'text', text: `${value.ok ? '已写入' : '未写入'}：${value.message || value.reason} · 裁剪 ${rect}${pixel}` }]
+      },
+    },
+    async execute(args) {
+      const action = String(args?.action || 'read')
+      if (action === 'read') {
+        const now = Date.now()
+        videoBoxState.modelWrites = videoBoxState.modelWrites.filter((at) => now - at < 600_000)
+        return jsonSafe({
+          ok: true, reason: 'read', source: videoBoxSource(),
+          ...(videoBoxState.confirmed === null ? {} : { rect: videoBoxState.confirmed }),
+          history: videoBoxState.history.length,
+          writesLeft: Math.max(0, captureRectModelMaxPer10Min() - videoBoxState.modelWrites.length),
+          ...(activeVideoRect() === null ? {} : { pixelRect: activeVideoRect() }),
+          message: videoBoxSource() === 'model'
+            ? '当前由模型决定裁剪。'
+            : videoBoxSource() === 'heuristic' ? '当前由网格自动跟踪播放器；模型写入会被拒绝。' : '裁剪来源是 off；模型写入会被拒绝。',
+        })
+      }
+      const result = action === 'clear' ? clearModelCaptureRect(args) : writeModelCaptureRect(args)
+      const message = result.ok
+        ? (action === 'clear' ? '已清空裁剪，回到整窗。' : '裁剪已更新，下一帧生效。')
+        : explainRectReject(result.reason)
+      return jsonSafe({
+        ok: result.ok === true,
+        reason: result.reason,
+        source: videoBoxSource(),
+        ...(result.rect === undefined || result.rect === null ? {} : { rect: result.rect }),
+        ...(result.previous === undefined || result.previous === null ? {} : { previous: result.previous }),
+        history: videoBoxState.history.length,
+        writesLeft: Math.max(0, captureRectModelMaxPer10Min() - videoBoxState.modelWrites.length),
+        ...(activeVideoRect() === null ? {} : { pixelRect: activeVideoRect() }),
+        message,
+      })
+    },
+  })
+
+  /** 拒绝理由的人话版本：模型写失败时要知道该改什么，而不是收到一个代号。 */
+  function explainRectReject(reason) {
+    const lines = {
+      'source-not-model': '裁剪来源不是 model；先用 game_config 把 videoBoxSource 设为 model。',
+      'no-recent-wake': '最近两分钟没有带图唤醒，没有可判断的画面，先不写。',
+      budget: '十分钟内的写入次数用完了，等一会儿或调大 captureRectModelMaxPer10Min。',
+      'bad-rect': 'rect 必须是 4 个 0–1 之间的比例数字，例如 "0.14,0.28,0.73,0.45"。',
+      'not-fractions': '看起来像像素。这里只收占整幅画面的比例（0–1）。',
+      'bad-size': '宽或高不是正数。',
+      'out-of-bounds': '框超出了画面边界。',
+      'too-small': '框太小了，几乎只剩一个元素。',
+      'too-large': '框太大了，几乎就是整窗——这种情况应该用 clear。',
+      'too-tall': '框太窄太高，宽高比不像播放器。',
+      'too-wide': '框太扁太宽，宽高比不像播放器。',
+      jitter: '和当前框几乎一样，这次写入当成抖动丢弃了。',
+      'clear-disabled': '玩家关掉了 captureRectModelAllowClear，不能清空。',
+    }
+    return lines[reason] || ('写入被拒绝：' + String(reason || 'unknown'))
+  }
 
   ctx.tools.register({
     name: 'game_memory',
@@ -10125,13 +10896,18 @@ export function apply(ctx, rawConfig) {
           modeLine,
           `播放器跟踪 ${value.values?.autoVideoBox ? '开，每 ' + value.values.videoBoxIntervalSec + ' 秒检测' : '关'}`,
           ...(puzzleLine ? [puzzleLine] : []),
-          `values: mode=${value.values?.captureMode ?? '?'}, window=${value.values?.windowCaptureBackend ?? 'bitblt'}, title=${JSON.stringify(value.values?.windowTitle ?? '')}, process=${JSON.stringify(value.values?.processName ?? '')}, interval=${value.values?.intervalMs ?? '?'}ms, threshold=${value.values?.changeThreshold ?? '?'}, notify=${value.values?.autoNotify ? (value.values?.notifyUnlimited ? '实时·不限条数' : '限 ' + (value.values?.notifyMaxPer10Min ?? '?') + ' 条/10 分钟') : 'off'}${value.values?.autoNotify ? ` (间隔 ${value.values?.notifyMinGapMs ?? '?'}ms)` : ''}`,
+          `values: mode=${value.values?.captureMode ?? '?'}, window=${value.values?.windowCaptureBackend ?? 'bitblt'}, title=${JSON.stringify(value.values?.windowTitle ?? '')}, process=${JSON.stringify(value.values?.processName ?? '')}, interval=${value.values?.intervalMs ?? '?'}ms, threshold=${value.values?.changeThreshold ?? '?'}, minGap=${value.values?.minGapMs ?? '?'}ms, notify=${value.values?.autoNotify ? (value.values?.notifyUnlimited ? '实时·不限条数' : '限 ' + (value.values?.notifyMaxPer10Min ?? '?') + ' 条/10 分钟') : 'off'}${value.values?.autoNotify ? ` (间隔 ${value.values?.notifyMinGapMs ?? '?'}ms)` : ''}`,
           value.values?.retentionPreset && value.values.retentionPreset !== RETENTION_CUSTOM
             ? `保留：${retentionMinutes(value.values.retentionPreset)} 分钟档（磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条）· OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`
             : `保留：自定义 · 磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条 · OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`,
           `唤醒：${value.values?.autoNotify ? '开' : '关'} · ${WAKE_PROMPT_PRESETS[value.values?.wakePromptPreset]?.label || (value.values?.useCustomWakePrompt ? '自定义' : '搭子')}提示词${value.values?.wakePromptPreset === 'custom' && value.values?.wakePrompt ? '（' + String(value.values.wakePrompt).slice(0, 24) + '…）' : ''} · 实际 ${String(value.values?.wakePromptEffective ?? '').length} 字 · 间隔 ${Math.round(notifyMinGapMs() / 1000)} 秒${value.values?.shadowMode ? ' · 全局影子运行（不发）' : ''} · 文本唤醒 ${value.values?.textWakeEnabled === false ? '关' : '开'}（阈值 ${value.values?.textWakeMinScore ?? 45}、间隔 ${value.values?.textWakeGapSec ?? 60} 秒、${value.values?.textWakeMaxPer10Min ?? 6} 条/10 分钟）${value.values?.changeDrift === false ? '' : ' · 长基线 ' + (value.values?.changeDriftSec ?? 4) + ' 秒'}${value.values?.wakeMergeWhileBusy === false ? '' : ' · 忙时合并'}`,
           `语音进唤醒 ${value.values?.wakeSpeechSec ?? '?'} 秒 / ${value.values?.wakeSpeechLines ?? '?'} 句 · 播报上限 ${value.values?.wakeMaxChars ?? '?'} 字 · OCR band ${value.values?.ocrBandRect ? value.values.ocrBandRect : (value.values?.ocrBandTop ?? '?') + '~' + (value.values?.ocrBandBottom ?? '?')} · 遮罩 ${JSON.stringify(value.values?.maskWindows ?? '')} · 锁窗 ${value.values?.lockWindow ? '开' : '关'} · 热词 ${(value.values?.asrHotwords || '(空)').slice(0, 40)}${value.values?.asrHotwordsByVideo ? '（按视频）' : ''} · 置信度 ≥${value.values?.asrMinConfidence ?? 0.55}`,
           `听觉：情绪打标 ${value.values?.asrTags === false ? '关' : '开'} · 声音事件 ${value.values?.asrSounds === false ? '关' : '开'} · 静音判定 ${value.values?.asrVad ?? 'auto'} · 编造过滤 ${value.values?.asrArtifactFilter === false ? '关' : '开'}`,
+          `小 VLM：${value.values?.visionVlm ? '开 · ' + (value.values?.visionVlmModel || '(未填模型)') + ' · 127.0.0.1:' + (value.values?.visionVlmPort ?? 11434) + ' · 每 10 分钟 ≤' + (value.values?.visionVlmMaxPer10Min ?? 6) + ' 次' : '关'}`,
+          `主动唤醒：${value.values?.visionSalient ? '开 · 只报主体被破坏 · 每 10 分钟 ≤' + (value.values?.visionSalientMaxPer10Min ?? 12) + ' 次 · 间隔 ≥' + (value.values?.visionSalientGapSec ?? 8) + ' 秒 · 事后压 ' + (value.values?.visionSalientHoldSec ?? 6) + ' 秒 · 已叫 ' + salientGate.snapshot(Date.now()).wakes + ' 次、压掉普通唤醒 ' + watcher.salientSuppressed + ' 次' : '关'}`,
+          `巡场：${value.values?.visionAmbient ? '开 · 每 ' + (value.values?.visionAmbientSec ?? 30) + ' 秒 · 带图唤醒后静默 ' + (value.values?.visionAmbientAfterWakeSec ?? 6) + ' 秒 · 每 10 分钟 ≤' + (value.values?.visionAmbientMaxPer10Min ?? 20) + ' 次' : '关'} · 最近一次描述 ${watcher.lastCaptionAt > 0 ? ago(watcher.lastCaptionAt) : '无'}`,
+          `血腥/闪光快通道：${value.values?.goreFastChannel ? '开（低于常规阈值也存帧，不唤醒）' : '关'}`,
+          `裁剪来源：${videoBoxSource() === 'model' ? '模型写入 · 每 10 分钟 ≤' + captureRectModelMaxPer10Min() + ' 次 · IoU <' + captureRectModelMinIoU() + ' 才写 · 写完 heuristic 停 ' + captureRectModelHoldSec() + ' 秒 · 已写 ' + videoBoxState.modelWrites.length + ' 次' + (videoBoxState.lastReject ? ' · 上次被退回：' + videoBoxState.lastReject : '') : videoBoxSource() === 'heuristic' ? '自动跟踪播放器' : '关（用 captureRect 手动值或整帧）'}`,
         ]
         if (value.applied === true) lines.unshift('配置已保存并立即生效。')
         if (value.message) lines.push(value.message)
@@ -10148,6 +10924,7 @@ export function apply(ctx, rawConfig) {
         processName: String(readOption(config, 'processName', '')),
         intervalMs: Math.round(numberOption(readOption(config, 'intervalMs', 1500), 500, 60000, 1500)),
         changeThreshold: numberOption(readOption(config, 'changeThreshold', 0.03), 0.001, 1, 0.03),
+        minGapMs: minGapMs(),
         keepFrames: keepFrames(),
         frameHistory: frameHistory(),
         eventCapacity: eventCapacity(),
@@ -10185,6 +10962,10 @@ export function apply(ctx, rawConfig) {
         decisionLog: decisionLog(),
         petWithFrame: petWithFrame(),
         banterMode: banterMode(),
+        visionVlm: readOption(config, 'visionVlm', false) === true,
+        visionVlmModel: String(readOption(config, 'visionVlmModel', '')),
+        visionVlmPort: visionConfig().port,
+        visionVlmMaxPer10Min: visionConfig().maxPer10Min,
         hudRect: hudRect(), banterShadow: banterShadow(), shadowMode: shadowMode(), dedicatedWatchDialogue: dedicatedWatchDialogue(), trustAudioSource: observedAudioTrusted(),
         banterEverySec: banterEverySec(),
         banterWindowSec: banterWindowSec(),
@@ -10287,6 +11068,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.processName === 'string') patch.processName = args.processName
       if (typeof args.intervalMs === 'number') patch.intervalMs = Math.round(numberOption(args.intervalMs, 500, 60000, 1500))
       if (typeof args.changeThreshold === 'number') patch.changeThreshold = numberOption(args.changeThreshold, 0.001, 1, 0.03)
+      if (typeof args.minGapMs === 'number') patch.minGapMs = Math.round(numberOption(args.minGapMs, 0, 600000, 3000))
       if (typeof args.changeDrift === 'boolean') patch.changeDrift = args.changeDrift
       if (typeof args.changeDriftSec === 'number') patch.changeDriftSec = Math.round(numberOption(args.changeDriftSec, 3, 5, 4))
       if (typeof args.keepFrames === 'number') patch.keepFrames = Math.round(numberOption(args.keepFrames, 1, 4500, 60))
@@ -10355,6 +11137,10 @@ export function apply(ctx, rawConfig) {
       if (typeof args.decisionLog === 'boolean') patch.decisionLog = args.decisionLog
       if (typeof args.petWithFrame === 'boolean') patch.petWithFrame = args.petWithFrame
       if (['off', 'lines', 'facts'].includes(args.banterMode)) patch.banterMode = args.banterMode
+      if (typeof args.visionVlm === 'boolean') patch.visionVlm = args.visionVlm
+      if (typeof args.visionVlmModel === 'string') patch.visionVlmModel = args.visionVlmModel.trim().slice(0, 120)
+      if (typeof args.visionVlmPort === 'number') patch.visionVlmPort = Math.round(numberOption(args.visionVlmPort, 1024, 65535, 11434))
+      if (typeof args.visionVlmMaxPer10Min === 'number') patch.visionVlmMaxPer10Min = Math.round(numberOption(args.visionVlmMaxPer10Min, 0, 60, 6))
       if (typeof args.hudRect === 'string') patch.hudRect = args.hudRect.trim()
       if (typeof args.banterShadow === 'boolean') patch.banterShadow = args.banterShadow
       if (typeof args.dedicatedWatchDialogue === 'boolean') patch.dedicatedWatchDialogue = args.dedicatedWatchDialogue
@@ -10388,6 +11174,31 @@ export function apply(ctx, rawConfig) {
       if (typeof args.captureRect === 'string') patch.captureRect = args.captureRect.trim()
       if (typeof args.autoVideoBox === 'boolean') patch.autoVideoBox = args.autoVideoBox
       if (Number.isFinite(args.videoBoxIntervalSec)) patch.videoBoxIntervalSec = Math.min(120, Math.max(5, args.videoBoxIntervalSec))
+      // 小 VLM 主动唤醒 / 巡场 / 血腥快通道
+      if (typeof args.visionSalient === 'boolean') patch.visionSalient = args.visionSalient
+      if (Number.isFinite(args.visionSalientMaxPer10Min)) patch.visionSalientMaxPer10Min = Math.round(numberOption(args.visionSalientMaxPer10Min, 1, 60, 12))
+      if (Number.isFinite(args.visionSalientGapSec)) patch.visionSalientGapSec = Math.round(numberOption(args.visionSalientGapSec, 2, 120, 8))
+      if (Number.isFinite(args.visionSalientHoldSec)) patch.visionSalientHoldSec = Math.round(numberOption(args.visionSalientHoldSec, 0, 60, 6))
+      if (typeof args.visionAmbient === 'boolean') patch.visionAmbient = args.visionAmbient
+      if (Number.isFinite(args.visionAmbientSec)) patch.visionAmbientSec = Math.round(numberOption(args.visionAmbientSec, 10, 300, 30))
+      if (Number.isFinite(args.visionAmbientAfterWakeSec)) patch.visionAmbientAfterWakeSec = Math.round(numberOption(args.visionAmbientAfterWakeSec, 0, 120, 6))
+      if (Number.isFinite(args.visionAmbientMaxPer10Min)) patch.visionAmbientMaxPer10Min = Math.round(numberOption(args.visionAmbientMaxPer10Min, 1, 120, 20))
+      if (typeof args.goreFastChannel === 'boolean') patch.goreFastChannel = args.goreFastChannel
+      // captureRect 的写入者与模型写入的约束
+      if (typeof args.videoBoxSource === 'string') {
+        const source = args.videoBoxSource.trim().toLowerCase()
+        patch.videoBoxSource = (source === 'off' || source === 'heuristic' || source === 'model') ? source : ''
+      }
+      if (Number.isFinite(args.captureRectModelMaxPer10Min)) patch.captureRectModelMaxPer10Min = Math.round(numberOption(args.captureRectModelMaxPer10Min, 1, 10, 3))
+      if (Number.isFinite(args.captureRectModelMinIoU)) patch.captureRectModelMinIoU = numberOption(args.captureRectModelMinIoU, 0.5, 0.99, 0.85)
+      if (Number.isFinite(args.captureRectModelMinArea)) patch.captureRectModelMinArea = numberOption(args.captureRectModelMinArea, 0.05, 0.5, 0.15)
+      if (Number.isFinite(args.captureRectModelMaxArea)) patch.captureRectModelMaxArea = numberOption(args.captureRectModelMaxArea, 0.5, 1, 0.95)
+      if (Number.isFinite(args.captureRectModelAspectMin)) patch.captureRectModelAspectMin = numberOption(args.captureRectModelAspectMin, 0.2, 2, 0.5)
+      if (Number.isFinite(args.captureRectModelAspectMax)) patch.captureRectModelAspectMax = numberOption(args.captureRectModelAspectMax, 1, 5, 2.6)
+      if (Number.isFinite(args.captureRectModelHoldSec)) patch.captureRectModelHoldSec = Math.round(numberOption(args.captureRectModelHoldSec, 0, 600, 300))
+      if (typeof args.captureRectModelAllowClear === 'boolean') patch.captureRectModelAllowClear = args.captureRectModelAllowClear
+      if (Number.isFinite(args.captureRectModelHistory)) patch.captureRectModelHistory = Math.round(numberOption(args.captureRectModelHistory, 1, 10, 3))
+      if (Number.isFinite(args.captureRectModelVerifySec)) patch.captureRectModelVerifySec = Math.round(numberOption(args.captureRectModelVerifySec, 0, 60, 15))
       if (typeof args.maskWindows === 'string') patch.maskWindows = args.maskWindows.trim()
       if (typeof args.lockWindow === 'boolean') patch.lockWindow = args.lockWindow
       if (typeof args.wakeSpeechSec === 'number') patch.wakeSpeechSec = Math.round(numberOption(args.wakeSpeechSec, 5, 120, 15))
@@ -10420,7 +11231,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.petInterruptOnAsk === 'boolean') patch.petInterruptOnAsk = args.petInterruptOnAsk
       if (typeof args.petInterruptOnVoice === 'boolean') patch.petInterruptOnVoice = args.petInterruptOnVoice
       if (Object.keys(patch).length === 0) {
-        throw new Error('nothing to set: pass captureMode, windowCaptureBackend, windowTitle, processName, standalonePort, standaloneToken, intervalMs, changeThreshold, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, textWakeEnabled, textWakeMinScore, textWakeGapSec, textWakeMaxPer10Min, textWakeKinds, textWakeStaticSec, textWakeDedupeSec, textWakeShadow, wakeMergeWhileBusy, changeDrift, changeDriftSec, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, shadowMode, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, captureRect, autoVideoBox, videoBoxIntervalSec, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota, petInterruptOnAsk, petInterruptOnVoice or puzzleTotalWritesPer10Min')
+        throw new Error('nothing to set: pass captureMode, windowCaptureBackend, windowTitle, processName, standalonePort, standaloneToken, intervalMs, changeThreshold, minGapMs, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, textWakeEnabled, textWakeMinScore, textWakeGapSec, textWakeMaxPer10Min, textWakeKinds, textWakeStaticSec, textWakeDedupeSec, textWakeShadow, wakeMergeWhileBusy, changeDrift, changeDriftSec, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, shadowMode, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, captureRect, autoVideoBox, videoBoxIntervalSec, visionSalient, visionSalientMaxPer10Min, visionSalientGapSec, visionSalientHoldSec, visionAmbient, visionAmbientSec, visionAmbientAfterWakeSec, visionAmbientMaxPer10Min, goreFastChannel, videoBoxSource, captureRectModelMaxPer10Min, captureRectModelMinIoU, captureRectModelMinArea, captureRectModelMaxArea, captureRectModelAspectMin, captureRectModelAspectMax, captureRectModelHoldSec, captureRectModelAllowClear, captureRectModelHistory, captureRectModelVerifySec, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota, petInterruptOnAsk, petInterruptOnVoice or puzzleTotalWritesPer10Min')
       }
 
       const editor = ctx.get('configEditor')
@@ -10431,6 +11242,12 @@ export function apply(ctx, rawConfig) {
       const before = current()
       const changed = Object.keys(patch)
       await editor.edit(entry, existing => ({ ...(existing ?? {}), ...patch }))
+      // 换了裁剪来源就清掉旧框：heuristic 的框套在 model 模式下没有意义，反之亦然。
+      if (changed.includes('videoBoxSource') || changed.includes('autoVideoBox')) resetVideoBox()
+      // 巡场是按间隔跑的，配置改了要按新间隔重建，否则要等下一次开表才生效。
+      if (watcher.running && changed.some((key) => key === 'visionAmbient' || key === 'visionAmbientSec' || key === 'visionAmbientAfterWakeSec' || key === 'visionSalient')) {
+        startAmbientLoop()
+      }
       // One line per write: which keys moved and what they were. Without this
       // the only evidence of a changed capture mode is the behaviour it causes.
       // A re-apply may already have logged the same drift; skip in that case.
@@ -10458,11 +11275,48 @@ export function apply(ctx, rawConfig) {
     },
   })
 
+  const previewRoute = createWindowPreviewRoute({
+    generation: () => watcher.running ? watcher.generation : null,
+    admit: request => {
+      const connection = ctx.get('connection')
+      const peer = connection?.admit?.(request)?.peer
+      return Boolean(peer && peer === connection.browserPeer)
+    },
+    capture: (options, signal) => {
+      const source = captureScope.snapshot()
+      const target = watcher.settings
+      const bound = source.status === 'ok' && source.mode === 'window' && target &&
+        options.windowTitle === target.windowTitle.trim() && options.processName === target.processName.trim()
+        ? { hwnd: source.hwnd, pid: source.pid } : null
+      return captureWindowPreview(options, { signal, context: { bound, mask: maskWindows().map(proc => ({ proc })) },
+        cropContext: (draft, frame) => {
+          const current = captureScope.snapshot()
+          const sameSource = current.status === 'ok' && current.mode === 'window' && current.backend === draft.backend &&
+            current.hwnd === frame.hwnd && current.pid === frame.pid && current.title === frame.title
+          const size = { width: frame.w, height: frame.h }
+          return {
+            autoRect: sameSource && draft.autoVideoBox ? activeVideoRect(size) : null,
+            anchor: sameSource && draft.captureRect === String(readOption(config, 'captureRect', '')).trim() ? captureRectState.anchor : null,
+          }
+        },
+      }).then(result => {
+        if (bound && captureScope.token() !== source.revision) {
+          throw Object.assign(new Error('盯屏目标已变化，请重新预览。'), { status: 409 })
+        }
+        return result
+      })
+    },
+  })
+
   // The configuration page's dropdowns need the live window list, and the page
   // is a browser surface with no tool access. One exact route on the bare
   // webServer serves it; exact routes bypass the /api fence, so this handler
   // admits loopback peers only — the Desktop page always is one.
   ctx.inject(['webServer'], (webCtx) => {
+    webCtx.effect(() => {
+      const unregister = webCtx.webServer.register({ kind: 'exact', path: '/dsh-game-companion/window-preview', handler: previewRoute.handler })
+      return () => { previewRoute.cancel(); unregister?.() }
+    })
     webCtx.effect(() => webCtx.webServer.register({
       kind: 'exact',
       path: '/dsh-game-companion/targets',
@@ -11224,7 +12078,7 @@ export function apply(ctx, rawConfig) {
         if (watcher.lastMotion !== null && watcher.lastMotion.change !== 'overlay') markFlash()
         return
       }
-      if (Date.now() - watcher.lastEventAt < settings.minGapMs) return
+      if (Date.now() - watcher.lastEventAt < minGapMs()) return
       watcher.lastEventAt = Date.now()
       if (change.kind === 'overlay') {
         recordMotion(change, null)

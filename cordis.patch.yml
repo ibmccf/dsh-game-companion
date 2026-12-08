@@ -135,13 +135,11 @@
         # {"@key":"钥匙"}. Facts ride in front of a wake as [场景] ...; both empty = off.
         sceneRegions: ''
         sceneIconMap: ''
-        # Small VLM: off by default. Captions are on demand only (no-text frames,
-        # clue scans, a player question) and never delay a bubble. Needs
-        # vision/service.py running with VISION_MODEL pointing at local weights.
+        # Optional local Ollama captioning for watch wakes when OCR sees no text.
         visionVlm: false
-        visionVlmModel: ''
+        visionVlmModel: 'qwen3-vl:2b-instruct'
         visionVlmMaxPer10Min: 6
-        visionVlmPort: 8768
+        visionVlmPort: 11434
         # Story memory: one space per game or video. Empty memorySpace derives from
         # processName/windowTitle, or the real window title in video-title mode.
         memoryEnabled: true

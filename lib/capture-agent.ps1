@@ -577,6 +577,40 @@ public static class Grabber
         return found;
     }
 
+    // Preview copies screen pixels, so accept only a complete, unobscured client area.
+    // The watch keeps its own existing visibility and clipping policy.
+    public static WindowSample PreviewWindow(string title, string proc, long hwnd, uint pid) {
+        long[] match = hwnd == 0 ? FindWindow(title, proc) : null;
+        if (hwnd == 0 && match == null) return new WindowSample { Reason = "target_not_found" };
+        if (match != null) { hwnd = match[0]; pid = (uint)match[1]; }
+        IntPtr target = new IntPtr(hwnd);
+        uint actualPid;
+        uint thread = GetWindowThreadProcessId(target, out actualPid);
+        WindowSample s = ValidateWindow(title, proc, hwnd, pid, thread);
+        if (s.Reason.Length != 0) return s;
+        if (s.Foreground != hwnd) { s.Reason = "obscured_window_use_wgc"; return s; }
+        if (!IsWindowVisible(target) || IsIconic(target) || IsExcludedTitle(s.Title) || IsExcludedTitle(s.Proc)
+            || (!String.IsNullOrEmpty(title) && !Regex.IsMatch(s.Title, title, RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(100)))
+            || (!String.IsNullOrEmpty(proc) && !MatchesProcess(s.Proc, proc))) {
+            s.Reason = "target_mismatch"; return s;
+        }
+        RECT client; POINT end = new POINT(), start = new POINT();
+        if (!GetClientRect(target, out client)) { s.Reason = "incomplete_window"; return s; }
+        end.X = client.Right; end.Y = client.Bottom;
+        if (!ClientToScreen(target, ref start) || !ClientToScreen(target, ref end) || start.X != s.X || start.Y != s.Y
+            || end.X - s.X != s.W || end.Y - s.Y != s.H) { s.Reason = "incomplete_window"; return s; }
+        RECT bounds = new RECT { Left = s.X, Top = s.Y, Right = end.X, Bottom = end.Y };
+        bool reached = false;
+        EnumWindows((other, param) => {
+            if (other == target) { reached = true; return false; }
+            if (!IsWindowVisible(other) || IsIconic(other)) return true;
+            RECT r;
+            return GetWindowRect(other, out r) && Area(Intersect(bounds, r)) == 0;
+        }, IntPtr.Zero);
+        if (!reached) s.Reason = "obscured_window_use_wgc";
+        return s;
+    }
+
     // Mask lookups run once per frame, so a per-hwnd name cache keeps them from
     // paying a process snapshot every time. A hwnd is stable for its lifetime;
     // the cache is dropped when it grows past a few hundred entries.
@@ -812,6 +846,11 @@ function Invalidate-Sample($reason, $status = 'blocked') {
 function Resolve-Target() {
     if ($state.mode -eq 'window') {
         $locked = $state.lockedWindow
+        if ($state.preview) {
+            $hwnd = if ($null -ne $locked) { $locked.Hwnd } else { $state.previewHwnd }
+            $processId = if ($null -ne $locked) { $locked.Pid } else { $state.previewPid }
+            return [Grabber]::PreviewWindow($state.title, $state.proc, $hwnd, $processId)
+        }
         if ($null -eq $locked) {
             # Find the configured window even when another window is in front;
             # capture never waits for a particular foreground window.
@@ -840,18 +879,19 @@ function Resolve-Target() {
 # Masking is a visual preference for explicit desktop/region captures; window
 # mode leaves the pixels untouched because the window rect is already chosen.
 function Apply-Masks() {
-    if ($state.mode -eq 'window') { return }
+    if ($state.mode -eq 'window' -and -not $state.preview) { return }
     foreach ($mask in $state.masks) {
         try {
-            $rects = [Grabber]::FindRects([string]$mask.title, [string]$mask.proc, 8)
+            $limit = if ($state.preview) { [int]::MaxValue } else { 8 }
+            $rects = [Grabber]::FindRects([string]$mask.title, [string]$mask.proc, $limit)
             if ((@($rects).Count -eq 0) -and [string]$mask.title -eq '' -and [string]$mask.proc -ne '') {
-                $rects = [Grabber]::FindRects([string]$mask.proc, '', 8)
+                $rects = [Grabber]::FindRects([string]$mask.proc, '', $limit)
             }
             foreach ($r in $rects) {
                 if ($null -eq $r -or @($r).Count -lt 4) { continue }
                 [Grabber]::MaskRect([int]$r[0], [int]$r[1], [int]$r[2], [int]$r[3])
             }
-        } catch { }
+        } catch { if ($state.preview) { throw 'cannot apply preview mask' } }
     }
 }
 
@@ -955,6 +995,8 @@ while ($true) {
                     elseif ($state.title -or $state.proc) { $state.mode = 'window' }
                     else { throw 'explicit capture mode required without a window selector' }
                     $state.once = $command.once -eq $true
+                    $state.preview = $command.preview -eq $true -and $state.once -and $state.mode -eq 'window'
+                    $state.previewHwnd = [long]$command.hwnd; $state.previewPid = [uint32]$command.pid
                     $state.videoBoxIntervalMs = if ($state.mode -eq 'window' -and -not $state.once -and $command.videoBoxIntervalMs -gt 0) {
                         [math]::Max(5000, [math]::Min(120000, [int]$command.videoBoxIntervalMs))
                     } else { 0 }

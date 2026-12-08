@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'autoCrop', 'captureRect', 'autoVideoBox', 'videoBoxIntervalSec', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'textWakeEnabled', 'textWakeMinScore', 'textWakeGapSec', 'textWakeMaxPer10Min', 'textWakeStaticSec', 'changeDrift', 'changeDriftSec', 'wakeMergeWhileBusy', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'standalonePort', 'standaloneToken', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min', 'petSplitSegments', 'banterPace', 'memoryFactsPerCharacter', 'audioChannels', 'changeLocalCut', 'changeAreaCut', 'sceneRegions', 'sceneIconMap', 'visionVlm', 'visionVlmModel', 'visionVlmMaxPer10Min', 'visionVlmPort']
+    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'minGapMs', 'autoCrop', 'captureRect', 'autoVideoBox', 'videoBoxIntervalSec', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'textWakeEnabled', 'textWakeMinScore', 'textWakeGapSec', 'textWakeMaxPer10Min', 'textWakeStaticSec', 'changeDrift', 'changeDriftSec', 'wakeMergeWhileBusy', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'standalonePort', 'standaloneToken', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min', 'petSplitSegments', 'banterPace', 'memoryFactsPerCharacter', 'audioChannels', 'changeLocalCut', 'changeAreaCut', 'visionVlm', 'visionVlmModel', 'visionVlmMaxPer10Min', 'visionVlmPort']
 
     /**
      * Only the preset labels live here. The preview text is whatever the Host
@@ -30,6 +30,13 @@ window.__ModuleLoader__.load({
      */
     // The semantic group writes through the same save path as every other row.
     FIELDS.push('semanticEnabled', 'semanticShadow', 'semanticDedup', 'semanticDedupThreshold', 'semanticDedupWindowSec', 'semanticRecall', 'semanticRecallThreshold', 'semanticRecallTopN', 'semanticRecallBudget', 'semanticModelPath', 'semanticTimeoutMs', 'semanticServicePort')
+    // 主体被破坏的主动唤醒、定时巡场、血腥快通道
+    FIELDS.push('visionSalient', 'visionSalientMaxPer10Min', 'visionSalientGapSec', 'visionSalientHoldSec')
+    FIELDS.push('visionAmbient', 'visionAmbientSec', 'visionAmbientAfterWakeSec', 'visionAmbientMaxPer10Min', 'goreFastChannel')
+    // 裁剪框来源与模型写入的约束
+    FIELDS.push('videoBoxSource', 'captureRectModelMaxPer10Min', 'captureRectModelMinIoU', 'captureRectModelMinArea', 'captureRectModelMaxArea')
+    FIELDS.push('captureRectModelAspectMin', 'captureRectModelAspectMax', 'captureRectModelHoldSec', 'captureRectModelAllowClear')
+    FIELDS.push('captureRectModelHistory', 'captureRectModelVerifySec')
 
     const WAKE_PROMPT_PRESETS = {
       buddy: { label: '搭子' },
@@ -64,16 +71,15 @@ window.__ModuleLoader__.load({
     }
 
     const text = {
-      primary: 'var(--dsw-alias-text-primary, #1f2328)',
-      secondary: 'var(--dsw-alias-text-secondary, #6b7280)',
-      danger: 'var(--dsw-alias-text-danger, #d92d20)',
-      success: 'var(--dsw-alias-text-success, #067647)',
+      primary: 'var(--dsw-alias-label-primary, #1f2328)',
+      secondary: 'var(--dsw-alias-label-secondary, #6b7280)',
+      danger: 'var(--dsw-alias-state-error-primary, #d92d20)',
+      success: 'var(--dsw-alias-state-success-primary, #067647)',
     }
     const surface = {
       border: '1px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.12))',
       inputBg: 'var(--dsw-alias-bg-base, #ffffff)',
-      buttonBg: 'var(--dsw-alias-button-tool-bar-fill, rgba(0,0,0,0.04))',
-      accent: 'var(--dsw-alias-brand-primary, #2563eb)',
+      buttonBg: 'var(--dsw-alias-card-fill)',
       radius: '8px',
     }
 
@@ -132,6 +138,7 @@ window.__ModuleLoader__.load({
       const known = props.value === '' || props.options.some(option => option.value === props.value)
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', maxWidth: '460px' } },
         h('select', {
+          'aria-label': props.label,
           value: known ? props.value : '',
           disabled: props.disabled,
           onChange: (event) => props.onChange(event.target.value),
@@ -139,6 +146,7 @@ window.__ModuleLoader__.load({
         }, options.map(option => h('option', { key: option.value === '' ? '__none' : option.value, value: option.value }, option.label))),
         h('input', {
           type: 'text',
+          'aria-label': '手动填写' + props.label,
           value: props.value,
           placeholder: props.placeholder,
           disabled: props.disabled,
@@ -199,7 +207,7 @@ window.__ModuleLoader__.load({
               borderRadius: '6px',
               background: 'var(--dsw-alias-bg-layer-3, #ffffff)',
               border: '1px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.18))',
-              color: 'var(--dsw-alias-text-primary, #1f2328)',
+              color: 'var(--dsw-alias-label-primary, #1f2328)',
               fontSize: '12px',
               lineHeight: '1.6',
               fontWeight: 400,
@@ -373,72 +381,15 @@ window.__ModuleLoader__.load({
 
     /** One labelled row of the form; `hint` shows in the circled tooltip. */
     function Row(props) {
-      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '16px' } },
-        h('label', {
-          style: { display: 'inline-flex', alignItems: 'center', fontSize: '13px', fontWeight: 600, color: text.primary },
-        }, props.label, h(HintBadge, { hint: props.hint })),
+      const singleControl = ['input', 'select', 'textarea'].includes(vnodeTag(props.children))
+      return h(singleControl ? 'label' : 'div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+        h('span', { style: { display: 'inline-flex', alignItems: 'center', fontSize: '13px', fontWeight: 600, color: text.primary } },
+          props.label, h(HintBadge, { hint: props.hint })),
         props.children,
       )
     }
 
-    /** A bordered group: the switch on the row, its details inside the box. */
-    function Card(props) {
-      return h('div', {
-        style: {
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '2px',
-          padding: '14px 16px 2px',
-          marginBottom: '16px',
-          border: surface.border,
-          borderRadius: surface.radius,
-          background: surface.inputBg,
-        },
-      }, props.children)
-    }
-
-    /** Section boundary marker: carries only a title, removed by groupSections(). */
-    function SectionMark() {
-      return null
-    }
-
-    /** Everything after this marker stays outside the section boxes. */
-    function SectionBreak() {
-      return null
-    }
-
-    /** One titled box: the group's rows live inside a single border. */
-    function SectionBox(props) {
-      return h('section', {
-        style: {
-          padding: '14px 16px 2px',
-          border: surface.border,
-          borderRadius: surface.radius,
-          background: surface.inputBg,
-        },
-      },
-        h('div', {
-          style: {
-            display: 'flex', alignItems: 'baseline', gap: '8px',
-            margin: '0 0 14px', paddingBottom: '8px',
-            borderBottom: surface.border,
-          },
-        },
-          h('span', { style: { fontSize: '13px', fontWeight: 700, color: text.primary, letterSpacing: '0.02em' } }, props.title),
-          props.hint ? h('span', { style: { fontSize: '11px', color: text.secondary } }, props.hint) : null),
-        props.children)
-    }
-
-    /**
-     * Rebuild the flat field list into section boxes.
-     *
-     * The form grew one row at a time, so the layout is a single flat child list
-     * with header rows in it. Splitting on marker components keeps the field code
-     * untouched: moving a row between groups is moving it across a marker.
-     *
-     * Vnodes are read through the helpers below instead of `element.type` so the
-     * same code runs under React and under the test harness's mini renderer.
-     */
+    // React elements and the bundled headless test renderer use different element shapes.
     function vnodeTag(node) {
       if (node === null || typeof node !== 'object') return null
       if (node.type !== undefined) return node.type
@@ -458,59 +409,221 @@ window.__ModuleLoader__.load({
       return Array.isArray(node.args) ? node.args.slice(2) : []
     }
 
-    function groupSections(page) {
-      const flat = []
-      const walk = (node) => {
-        if (Array.isArray(node)) {
-          node.forEach(walk)
-          return
-        }
-        if (node === null || node === undefined || node === false) return
-        flat.push(node)
+    const fieldList = (...items) => items
+
+    // Layout and search share this directory. A row absent from the live form is
+    // still discoverable, with its prerequisite shown when the user searches.
+    function group(title, labels, options = {}) {
+      return { title, labels: labels.split('|'), ...options }
+    }
+
+    const pages = {
+      '常用设置': [
+        group('画面来源', '当前采集来源|文字识别（OCR）'),
+        group('提醒频率', '变化时主动提醒|最短提醒间隔（秒）', { more: '提醒与桌宠' }),
+      ],
+      '画面与字幕': [
+        group('采集目标', '采集范围|窗口目标'),
+        group('画面裁剪', '自动裁黑边|播放器裁剪'),
+        group('字幕识别', '文字识别（OCR）|识别引擎|OCR 语言'),
+        group('采样间隔与变化识别', '采样间隔（毫秒）|变化阈值（%）|局部突变也唤醒|面积变化也唤醒', { advanced: true }),
+        group('字幕精度与缓冲', '一次读几帧|对话带缓冲|重复静音阈值', { advanced: true, requires: '开启文字识别（OCR）。' }),
+        group('非文字画面', '小 VLM 描述|小 VLM 主动唤醒|小 VLM 巡场|血腥/闪光快通道', { advanced: true }),
+      ],
+      '声音与转写': [
+        group('声音来源', '音频输入|使用此音源作为素材'),
+        group('语音转写', '语音转写（ASR）|转写引擎|API 地址|密钥环境变量|语言|热词', { requires: '开启语音转写（ASR）。' }),
+        group('模型与转写精度', '运行设备|模型路径|按视频保存热词|转写置信度|静音判定|响度阈值（dB）|情绪打标|声音事件|编造过滤', { advanced: true, requires: '开启语音转写（ASR）。' }),
+        group('多通道音频', '多通道（实验）', { advanced: true }),
+      ],
+      '提醒与桌宠': [
+        group('提醒频率', '变化时主动提醒|最短提醒间隔（秒）|不限提醒条数（实时模式）|每 10 分钟提醒上限（条）|台词/线索也提醒', { requires: '开启「变化时主动提醒」。' }),
+        group('回复风格', '唤醒提示词|自定义唤醒指令', { requires: '开启「变化时主动提醒」。' }),
+        group('提示词预览与唤醒细节', '实际发送的提示词|文本唤醒的节奏|唤醒时附带画面|带上多少语音|复用专用盯屏对话|全局影子运行', { advanced: true, requires: '开启「变化时主动提醒」。' }),
+        group('桌宠与吐槽', '显示在哪|念出来|吐槽模式|吐槽间隔（秒）|事实吐槽间隔（秒）|节奏|什么时候开口', { requires: '选择一个桌宠后端。' }),
+        group('气泡与桌宠连接', '宠物名称|显示时长（毫秒）|气泡字数上限|长回复拆条|只发有料的|配合动作|附带画面|后端地址|独立桌宠端口|配对令牌|连接与测试', { advanced: true, requires: '选择一个桌宠后端。' }),
+        group('吐槽触发与指令', 'HUD 区域|影子验证|开腔门槛|取词窗口（秒）|自定义吐槽指令|吐槽指令', { advanced: true, requires: '选择一个桌宠后端。' }),
+      ],
+      '记忆与回看': [
+        group('剧情记忆', '记住剧情|记忆空间|按视频标题分区|自动记人物|记忆文件夹', { requires: '开启「记住剧情」。' }),
+        group('回看记录', '保留时长（往回查多久）|本档保留|预估磁盘占用'),
+        group('自定义回看容量', '磁盘保留帧数|拼图取帧上限|事件队列容量|文字事件条数', { advanced: true, requires: '将保留时长切换为「自定义」。' }),
+        group('剧情记忆写入', '人物事实条数|写入上限', { advanced: true, requires: '开启「记住剧情」。' }),
+        group('语义记忆（实验）', '总开关|影子模式|语义去重|语义召回|侧车', { advanced: true, requires: '启用语义去重与召回。' }),
+      ],
+      '恐怖解谜': [
+        group('解谜陪看', '恐怖解谜扩展|游戏 ID|周目 / 存档|默认提示等级|新线索提醒间隔（秒）', { requires: '开启恐怖解谜扩展。' }),
+        group('惊吓反应', '惊吓静音（秒）|惊吓反应|紧张时降频', { requires: '开启恐怖解谜扩展。' }),
+        group('线索扫描与回复', '静态巡检间隔（秒）|线索识别区域|暗图增强|回复字数上限|剧透拦截日志', { advanced: true, requires: '开启恐怖解谜扩展。' }),
+        group('叠加策略', '陪看唤醒|吐槽|OCR 优先级|提示词附录上限（字）|两路共用配额|剧透过滤|解谜写入总上限（条/10 分钟）', { advanced: true, requires: '开启恐怖解谜扩展。' }),
+      ],
+      '环境自检': [group('采集链路', '检查当前环境'), group('日志', '决策日志')],
+    }
+
+    const searchHints = {}
+    function requires(labels, message) {
+      for (const label of labels.split('|')) searchHints[label] = message
+    }
+    requires('窗口目标|播放器裁剪', '将采集范围切换到窗口区域或指定窗口。')
+    requires('识别引擎', '开启文字识别（OCR）。')
+    requires('OCR 语言', '选择 Windows OCR 引擎。')
+    requires('运行设备|模型路径', '选择本地 faster-whisper 引擎。')
+    requires('热词|按视频保存热词|转写置信度|编造过滤', '开启语音转写，并选择 faster-whisper 或远端 HTTP API 引擎。')
+    requires('小 VLM 主动唤醒|小 VLM 巡场|血腥/闪光快通道', '开启「启用小 VLM」，并填好 Ollama 视觉模型。')
+    requires('API 地址|密钥环境变量', '选择远端 HTTP API 引擎。')
+    requires('响度阈值（dB）', '开启语音转写，并将静音判定设为响度阈值。')
+    requires('文本唤醒的节奏', '开启主动提醒和「台词/线索也提醒」。')
+    requires('每 10 分钟提醒上限（条）', '开启主动提醒，并关闭「不限提醒条数」。')
+    requires('自定义唤醒指令', '开启主动提醒并选择「自定义」唤醒提示词。')
+    requires('吐槽间隔（秒）|节奏|什么时候开口|取词窗口（秒）|自定义吐槽指令', '选择桌宠后端，并将吐槽模式设为「按台词」。')
+    requires('HUD 区域|影子验证|事实吐槽间隔（秒）', '选择桌宠后端，并将吐槽模式设为「按玩法事实」。')
+    requires('开腔门槛', '选择按台词吐槽，并将「什么时候开口」设为「有戏才说」。')
+    requires('吐槽指令', '选择按台词吐槽，并开启「自定义吐槽指令」。')
+    requires('独立桌宠端口|配对令牌|连接与测试', '将桌宠显示位置设为「独立桌宠」。')
+    requires('后端地址', '选择 dsh-pet 或 Webhook 桌宠后端。')
+    requires('本档保留', '选择 15、30 或 60 分钟的保留档位。')
+    requires('预估磁盘占用', '将保留时长切换为「自定义」。')
+
+    const directory = Object.entries(pages).filter(([page]) => page !== '常用设置')
+      .flatMap(([page, groups]) => groups.flatMap(section => section.labels.map(label => ({ page, section, label }))))
+
+    // Collect the constructed rows without mounting controls or running effects from other categories.
+    function collectRows(node, rows) {
+      if (Array.isArray(node)) {
+        node.forEach(child => collectRows(child, rows))
+      } else if (vnodeTag(node) === Row) {
+        rows.set(vnodeProps(node).label, node)
+      } else if (vnodeTag(node)) {
+        collectRows(vnodeChildren(node), rows)
       }
-      walk(vnodeChildren(page))
-      const groups = []
-      const loose = []
-      let target = loose
-      for (const child of flat) {
-        const tag = vnodeTag(child)
-        if (tag === SectionMark) {
-          const props = vnodeProps(child)
-          const group = { title: props.title, hint: props.hint || '', rows: [] }
-          groups.push(group)
-          target = group.rows
-          continue
-        }
-        if (tag === SectionBreak) {
-          target = loose
-          continue
-        }
-        target.push(child)
+    }
+
+    const settingsCss = `
+      .fgc-settings { container-type: inline-size; width: 100%; max-width: 1080px; min-width: 0; color: var(--dsw-alias-label-primary); }
+      .fgc-settings * { box-sizing: border-box; }
+      .fgc-window-preview,.fgc-preview-figure { display: grid; gap: 8px; min-width: 0; }
+      .fgc-preview-figure { margin: 0; max-width: 640px; }
+      .fgc-preview-picture { position: relative; max-width: 100%; line-height: 0; }
+      .fgc-preview-picture img { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
+      .fgc-preview-crop { position: absolute; pointer-events: none; border: 2px solid var(--dsw-alias-link); box-shadow: inset 0 0 0 1px var(--dsw-alias-bg-base); }
+      .fgc-preview-figure figcaption { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; font-size: 12px; overflow-wrap: anywhere; color: var(--dsw-alias-label-secondary); }
+      .fgc-preview-figure strong { color: var(--dsw-alias-label-primary); }
+      .fgc-region,.fgc-region-editor { display: grid; min-width: 0; gap: 8px; }
+      .fgc-region-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+      .fgc-region-summary { color: var(--dsw-alias-label-primary); font-size: 13px; overflow-wrap: anywhere; }
+      dialog.fgc-region-editor { width: min(650px,calc(100vw - 24px)); min-width: 0; max-height: calc(100dvh - 32px); overflow: auto; overscroll-behavior: contain; margin: auto; padding: 16px; border: 1px solid var(--dsw-alias-border-l3); border-radius: 10px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-family: inherit; }
+      dialog.fgc-region-editor:not([open]) { display: none; }
+      dialog.fgc-region-editor::backdrop { background: var(--dsw-alias-bg-mask-1); }
+      .fgc-region-title { font-size: 16px; margin: 0; padding: 0 0 4px; }
+      .fgc-region-precise > summary { cursor: pointer; font-size: 13px; padding: 5px 0; }
+      .fgc-region-precise > label { margin: 4px 0 8px; font-size: 12px; }
+      .fgc-region-field input[type="file"]::file-selector-button { padding: 4px 8px; margin-inline-end: 8px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 5px; background: var(--dsw-alias-card-fill); color: var(--dsw-alias-label-primary); cursor: pointer; }
+      .fgc-region-board { width: 100%; max-width: 640px; border-radius: 5px; background-color: var(--dsw-alias-bg-module-platform); box-shadow: 0 0 0 1px var(--dsw-alias-border-l2); }
+      .fgc-region-board:not(:has(img)) { background-image: linear-gradient(to right,var(--dsw-alias-border-l2) 1px,transparent 1px),linear-gradient(to bottom,var(--dsw-alias-border-l2) 1px,transparent 1px); background-size: 25% 25%; }
+      .fgc-region-label { color: var(--dsw-alias-label-primary); font-size: 13px; }
+      .fgc-region-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(92px,100%),1fr)); gap: 8px; }
+      .fgc-region-field { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+      .fgc-region-field input { width: 100%; padding: 5px 7px; border: 1px solid var(--dsw-alias-border-l3); border-radius: 5px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; }
+      .fgc-region-note,.fgc-region-error { margin: 0; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }
+      .fgc-region-error { color: var(--dsw-alias-state-error-primary); }
+      .fgc-region-button,.fgc-region-apply { justify-self: start; padding: 5px 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; background: var(--dsw-alias-card-fill); font: inherit; font-size: 12px; color: var(--dsw-alias-label-primary); cursor: pointer; }
+      .fgc-region-apply,.fgc-region-button[aria-pressed="true"] { font-weight: 600; border-color: var(--dsw-alias-button-ghost-active-border); background: var(--dsw-alias-button-ghost-active-fill); }
+      .fgc-region button:disabled { cursor: default; opacity: .5; }
+      .fgc-layout { display: grid; grid-template-columns: 144px minmax(0,1fr); align-items: start; gap: 22px; }
+      .fgc-rail { position: sticky; top: 8px; padding: 4px 10px 4px 0; border-inline-end: 1px solid var(--dsw-alias-border-l2); }
+      .fgc-rail button,.fgc-link,.fgc-result { font: inherit; background: transparent; color: inherit; border: 0; cursor: pointer; text-align: start; }
+      .fgc-rail button { width: 100%; padding: 9px 12px; border-radius: 7px; font-size: 13px; }
+      .fgc-rail button[aria-current="page"] { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-button-ghost-active-fill); font-weight: 700; }
+      .fgc-rail button:not([aria-current="page"]):hover,.fgc-result:hover { background: var(--dsw-alias-interactive-bg-hover); }
+      .fgc-main { min-width: 0; }
+      .fgc-head { display: flex; flex-wrap: wrap; gap: 8px 14px; justify-content: space-between; align-items: center; margin: 0 0 14px; }
+      .fgc-head h3 { font-size: 19px; line-height: 1.4; margin: 0; }
+      .fgc-head input { width: min(100%,245px); border: 1px solid var(--dsw-alias-border-l2); border-radius: 7px; background: var(--dsw-alias-bg-base); color: inherit; font: inherit; font-size: 13px; padding: 7px 10px; }
+      .fgc-group { margin: 0 0 12px; padding: 0 16px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 9px; background: var(--dsw-alias-bg-base); min-width: 0; }
+      .fgc-group h4,.fgc-group summary { font-size: 14px; font-weight: 650; margin: 0; padding: 12px 0; }
+      .fgc-group summary { cursor: pointer; }
+      .fgc-item { padding: 12px 0; border-top: 1px solid var(--dsw-alias-border-l2); scroll-margin-block: 28px 90px; }
+      .fgc-item input,.fgc-item select,.fgc-item textarea { min-width: 0; }
+      .fgc-item:focus,.fgc-settings :focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+      .fgc-link { display: block; margin: 0 0 9px auto; font-size: 12px; color: var(--dsw-alias-brand-primary); padding: 4px 0; }
+      .fgc-results { display: grid; gap: 2px; }
+      .fgc-result { padding: 9px 10px; border-bottom: 1px solid var(--dsw-alias-border-l2); }
+      .fgc-result strong,.fgc-result small { display: block; }
+      .fgc-result small,.fgc-note { color: var(--dsw-alias-label-secondary); font-size: 12px; }
+      .fgc-note { margin: 0 0 12px; line-height: 1.6; }
+      .fgc-savebar { position: sticky; bottom: 0; z-index: 2; background: var(--dsw-alias-bg-base); display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 0; margin-top: 6px; border-top: 1px solid var(--dsw-alias-border-l2); }
+      @container (max-width: 690px) {
+        .fgc-layout { grid-template-columns: minmax(0,1fr); gap: 12px; }
+        .fgc-rail { position: static; display: flex; flex-wrap: wrap; gap: 4px; border: 0; border-bottom: 1px solid var(--dsw-alias-border-l2); padding: 0 0 8px; }
+        .fgc-rail button { width: auto; padding: 6px 8px; }
+        .fgc-group { padding: 0 12px; }
       }
-      const sectionOrder = [
-        '画面与采样',
-        '画面文字（OCR）',
-        '声音与语音（ASR）',
-        '恐怖解谜扩展',
-        '唤醒与提醒',
-        '剧情记忆',
-        '缓存与保留',
-        '桌宠与吐槽',
-        '环境自检',
-      ]
-      const rank = new Map(sectionOrder.map((title, index) => [title, index]))
-      const orderedGroups = groups
-        .map((group, index) => ({ group, index, rank: rank.has(group.title) ? rank.get(group.title) : sectionOrder.length }))
-        .sort((a, b) => a.rank - b.rank || a.index - b.index)
-        .map((entry) => entry.group)
-      return h('div', { style: vnodeProps(page).style },
-        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
-          orderedGroups.map((group, index) => h(SectionBox, {
-            key: group.title + '#' + index,
-            title: group.title,
-            hint: group.hint,
-          }, group.rows))),
-        loose)
+    `
+
+    function SettingsLayout({ fields, footer, location, navigate }) {
+      const { page, query, target } = location
+      const input = React.useRef(null)
+      const destination = React.useRef(null)
+      const rows = new Map()
+      collectRows(fields, rows)
+      const needle = query.trim().toLowerCase()
+      const targetAvailable = rows.has(target)
+      const selected = target && directory.find(entry => entry.page === page && entry.label === target)
+      const condition = entry => searchHints[entry.label] || entry.section.requires
+      const open = (nextPage, nextTarget = '') => navigate({ page: nextPage, target: nextTarget, query: '' })
+
+      React.useEffect(() => {
+        const element = destination.current
+        if (!element || !target || needle) return
+        const details = element.closest('details')
+        if (details) details.open = true
+        element.focus({ preventScroll: true })
+        element.scrollIntoView({ block: 'nearest' })
+      }, [location, targetAvailable])
+
+      const results = needle && directory.filter(entry => {
+        const hint = rows.has(entry.label) ? vnodeProps(rows.get(entry.label)).hint : ''
+        return [entry.label, entry.page, entry.section.title, hint].some(value => value && value.toLowerCase().includes(needle))
+      })
+
+      const renderGroup = section => {
+        const visible = section.labels.filter(label => rows.has(label))
+        if (!visible.length) return null
+        return h(section.advanced ? 'details' : 'section', { key: page + section.title, className: 'fgc-group' },
+          h(section.advanced ? 'summary' : 'h4', null, section.title),
+          visible.map(label => h('div', {
+            key: label, className: 'fgc-item', tabIndex: -1, ref: label === target ? destination : undefined,
+          }, rows.get(label))),
+          section.more ? h('button', { type: 'button', className: 'fgc-link', onClick: () => open(section.more) }, '全部' + section.more + '设置 →') : null)
+      }
+
+      return h('div', { className: 'fgc-settings', onKeyDown: event => {
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+          event.preventDefault()
+          input.current?.focus()
+        }
+      } },
+        h('style', null, settingsCss),
+        h('div', { className: 'fgc-layout' },
+          h('nav', { className: 'fgc-rail', 'aria-label': '肥鱼实况设置分类' },
+            Object.keys(pages).map(name => h('button', {
+              key: name, type: 'button', onClick: () => open(name), 'aria-current': !needle && page === name ? 'page' : undefined,
+            }, name))),
+          h('div', { className: 'fgc-main' },
+            h('div', { className: 'fgc-head' },
+              h('h3', null, needle ? '搜索结果' : page),
+              h('input', { type: 'search', ref: input, value: query, 'aria-label': '搜索设置', placeholder: '搜索设置，例如「热词」',
+                onChange: event => navigate({ page, target: '', query: event.target.value }),
+                onKeyDown: event => { if (event.key === 'Escape') open(page) },
+              })),
+            selected && !targetAvailable ? h('p', { ref: destination, tabIndex: -1, className: 'fgc-note' }, selected.label + ' · ' + condition(selected)) : null,
+            needle ? h('div', { className: 'fgc-results' },
+              h('p', { role: 'status', className: 'fgc-note' }, results.length ? `找到 ${results.length} 项设置` : '没有匹配的设置，试试「窗口」「热词」或「提醒」。'),
+              results.map(entry => h('button', {
+                type: 'button', key: entry.label, className: 'fgc-result', onClick: () => open(entry.page, entry.label),
+              }, h('strong', null, entry.label), h('small', null, entry.page + ' / ' + entry.section.title + (rows.has(entry.label) ? '' : ' · ' + condition(entry))))))
+              : pages[page].map(renderGroup))),
+        footer)
     }
 
     /**
@@ -699,6 +812,438 @@ window.__ModuleLoader__.load({
             : null))
     }
 
+    const regionPresets = [
+      ['顶部状态栏', '0,0,1,0.2'], ['底部字幕', '0,0.65,1,0.35'],
+      ['左上角', '0,0,0.35,0.35'], ['右上角', '0.65,0,0.35,0.35'],
+    ]
+    const regionAxes = ['左边距', '上边距', '宽度', '高度']
+    const regionPrecision = 1000000 // Matches normalizeRegions in lib/scene-parse.js.
+
+    function readRegionDraft(raw, kind) {
+      const value = raw.trim()
+      const parts = value.split(',').map(part => part.trim())
+      // An adaptive pixel spec must use the integer spelling, even when all
+      // four numbers would round to integers. Preserve their spelling on open.
+      const pixels = kind === 'pixels' || (kind === 'adaptive' && parts.every(part => /^\d+$/.test(part))
+        && parts.some(part => Number(part) > 1))
+      const named = kind === 'pixels' && ['full', 'band'].includes(value)
+      return {
+        unit: pixels ? 'pixels' : 'fraction',
+        choice: named ? value : value ? 'rect' : (kind === 'pixels' ? 'full' : ''),
+        fields: parts.length === 4 ? parts : ['0', '0', '', ''],
+      }
+    }
+
+    function checkRegion(draft, kind, image) {
+      if (draft.choice !== 'rect') return { value: draft.choice }
+      const parts = draft.fields
+      const numbers = parts.map(Number)
+      if (parts.some(part => part.trim() === '') || !numbers.every(Number.isFinite)) {
+        return { error: '请填写左边距、上边距、宽度和高度。' }
+      }
+      const [x, y, w, hgt] = numbers
+      if (w <= 0 || hgt <= 0) return { error: '宽度和高度都必须大于 0。' }
+      if (draft.unit === 'pixels') {
+        if (!parts.every(part => /^\d+$/.test(part))) return { error: '像素坐标须为非负整数。' }
+        if (x + w > 2147483647 || y + hgt > 2147483647) return { error: '像素坐标超过采集器的整数范围。' }
+        if (kind === 'adaptive' && (w <= 8 || hgt <= 8)) return { error: '像素裁剪的宽度和高度均须大于 8 像素。' }
+        if (image && (x + w > image.width || y + hgt > image.height)) return { error: '选区超出参考截图，请调整边距或宽高。' }
+        const value = numbers.join(',')
+        if (kind === 'pixels' && value.length > 40) return { error: '线索区域的四个像素值合计最多 40 个字符（含逗号）。' }
+        return { value, numbers }
+      }
+      const epsilon = 1e-9
+      const min = kind === 'fraction' ? -epsilon : 0
+      if (x < min || y < min || x + w > 1 + epsilon || y + hgt > 1 + epsilon) {
+        return { error: '比例超出画面，左边距加宽度、上边距加高度都不能超过 1。' }
+      }
+      if (kind === 'adaptive') {
+        if (numbers.some(part => part > 1) || !parts.every(part => /^(?:\d+(?:\.\d+)?|\.\d+)$/.test(part))) {
+          return { error: '请用 0 到 1 之间的十进制小数填写比例。' }
+        }
+        if (image) {
+          const width = Math.min(Math.round(w * image.width), image.width - Math.round(x * image.width))
+          const height = Math.min(Math.round(hgt * image.height), image.height - Math.round(y * image.height))
+          if (width < 8 || height < 8) return { error: '按这张截图换算，裁剪区域的宽度和高度均须至少 8 像素。' }
+        }
+        return { value: parts.join(','), numbers }
+      }
+      const left = Math.round(Math.max(0, x) * regionPrecision)
+      const top = Math.round(Math.max(0, y) * regionPrecision)
+      const width = Math.min(Math.round(w * regionPrecision), regionPrecision - left)
+      const height = Math.min(Math.round(hgt * regionPrecision), regionPrecision - top)
+      if (width <= 0 || height <= 0) return { error: '选区太小，保留六位小数后宽高仍须大于 0。' }
+      const rounded = [left, top, width, height].map(part => part / regionPrecision)
+      return { value: rounded.join(','), numbers: rounded }
+    }
+
+    function describeRegion(draft, checked, raw) {
+      if (checked.error) return '现有区域需修正 · ' + raw
+      if (draft.choice === 'full') return '整帧'
+      if (draft.choice === 'band') return '字幕带'
+      if (draft.choice === '') return '未设置'
+      const pixels = draft.unit === 'pixels'
+      const [x, y, w, hgt] = checked.numbers.map(part => pixels ? part + ' px' : Number((part * 100).toPrecision(6)) + '%')
+      const preset = !pixels && regionPresets.find(([, value]) => checked.numbers.join(',') === value)
+      const position = '左 ' + x + '、上 ' + y + ' · 宽 ' + w + ' × 高 ' + hgt
+      return preset ? preset[0] + ' · ' + position : position
+    }
+
+    // The board has no border, padding or letterboxing. Measure the displayed
+    // content and only convert to original pixels when a screenshot supplies them.
+    function regionPoint(event) {
+      const { left, top, width, height } = event.currentTarget.getBoundingClientRect()
+      if (!(width > 0 && height > 0) || ![event.clientX, event.clientY].every(Number.isFinite)) return null
+      return {
+        x: Math.min(1, Math.max(0, (event.clientX - left) / width)),
+        y: Math.min(1, Math.max(0, (event.clientY - top) / height)), width, height,
+      }
+    }
+
+    function draggedRegion(start, end, width, height) {
+      const left = Math.round(Math.min(start.x, end.x) * width)
+      const top = Math.round(Math.min(start.y, end.y) * height)
+      return [left, top, Math.round(Math.max(start.x, end.x) * width) - left, Math.round(Math.max(start.y, end.y) * height) - top]
+    }
+
+    function RegionPicker({ label, value, onChange, disabled, kind = 'adaptive', referenceHint, showLabel = false }) {
+      const raw = String(value ?? '')
+      const current = readRegionDraft(raw, kind)
+      const checked = checkRegion(current, kind, null)
+      const [openedValue, setOpenedValue] = React.useState(null)
+      const open = openedValue !== null
+      const [notice, setNotice] = React.useState(null)
+      const opener = React.useRef(null)
+      React.useEffect(() => {
+        if (!open && notice) opener.current?.focus({ preventScroll: true })
+      }, [open, notice])
+      const close = (next, message) => {
+        setOpenedValue(null)
+        setNotice({ value: next, message })
+      }
+      return h('div', { className: 'fgc-region', role: 'group', 'aria-label': label },
+        h('div', { className: 'fgc-region-bar' },
+          showLabel && h('strong', { className: 'fgc-region-label' }, label),
+          h('span', { className: 'fgc-region-summary' }, describeRegion(current, checked, raw)),
+          !open && h('button', { ref: opener, type: 'button', className: 'fgc-region-button', disabled, 'aria-haspopup': 'dialog',
+            onClick: () => {
+              if (disabled) return
+              setNotice(null)
+              setOpenedValue(raw)
+            },
+          }, '编辑区域')),
+        !open && notice?.value === raw && h('span', { role: 'status', className: 'fgc-region-note' }, notice.message),
+        open && h(RegionEditor, {
+          key: JSON.stringify([label, kind, raw]), label, raw, kind, referenceHint, disabled, refreshed: openedValue !== raw,
+          onCancel: () => close(raw, '已取消本次编辑。'),
+          onApply: next => {
+            if (disabled) return
+            if (next !== raw) onChange(next)
+            close(next, next === raw ? '区域与当前设置一致。' : '区域已应用到设置草稿。')
+          },
+        }))
+    }
+
+    function RegionEditor({ label, raw, kind, referenceHint, disabled, refreshed, initialReference = null, onApply, onCancel }) {
+      const [draft, setDraft] = React.useState(() => readRegionDraft(raw, kind))
+      const [edited, setEdited] = React.useState(false)
+      // A Host preview can be downscaled for transport. Its crop coordinates
+      // always refer to the original window dimensions carried with the frame.
+      const [reference, setReference] = React.useState(initialReference)
+      const [preview, setPreview] = React.useState(null)
+      const [feedback, setFeedback] = React.useState(refreshed ? '设置已在外部更改，当前显示最新区域。' : '')
+      const editor = React.useRef(null)
+      const gesture = React.useRef(null)
+      const activeUrl = React.useRef(null)
+      const image = reference?.width > 0 ? reference : null
+      const loading = Boolean(reference && !image)
+      const canDraw = !disabled && !loading && (kind !== 'pixels' || Boolean(image))
+      const checked = checkRegion(draft, kind, image)
+      const pixels = draft.unit === 'pixels'
+      const unit = pixels ? '像素' : '比例'
+      const ratio = image ? image.width / image.height : 16 / 9
+
+      function releaseImage() {
+        if (activeUrl.current) URL.revokeObjectURL(activeUrl.current)
+        activeUrl.current = null
+      }
+      React.useEffect(() => {
+        const dialog = editor.current
+        if (dialog && !dialog.open) dialog.showModal()
+        return () => {
+          if (dialog?.open) dialog.close()
+          releaseImage()
+        }
+      }, [])
+      React.useEffect(() => {
+        if (disabled) { gesture.current = null; setPreview(null) }
+      }, [disabled])
+
+      function update(next) {
+        if (disabled) return
+        gesture.current = null
+        setPreview(null)
+        setDraft(next)
+        setEdited(true)
+        setFeedback('')
+      }
+      function switchUnit(unit) {
+        if (disabled || draft.unit === unit) return
+        if (!image || !checked.numbers) {
+          update({ choice: 'rect', unit, fields: ['', '', '', ''] })
+          setFeedback(image ? '请按所选单位重新填写四个数值。' : '没有原图尺寸可用于换算，请按所选单位重新填写四个数值。')
+          return
+        }
+        const [x, y, w, hgt] = checked.numbers
+        // Round both edges in the target unit, then take their difference so
+        // a right/bottom edge on the image boundary stays on that boundary.
+        const toFraction = unit === 'fraction'
+        const start = toFraction ? { x: x / image.width, y: y / image.height } : { x, y }
+        const end = toFraction ? { x: (x + w) / image.width, y: (y + hgt) / image.height } : { x: x + w, y: y + hgt }
+        const rect = toFraction ? draggedRegion(start, end, regionPrecision, regionPrecision).map(n => n / regionPrecision)
+          : draggedRegion(start, end, image.width, image.height)
+        update({ choice: 'rect', unit, fields: rect.map(String) })
+        setFeedback('已按参考截图的原始尺寸换算。')
+      }
+      function selectImage(file) {
+        if (disabled || !file) return
+        if (!/^image\/(png|jpeg|webp|bmp|gif)$/i.test(file.type)
+          && !(file.type === '' && /\.(png|jpe?g|webp|bmp|gif)$/i.test(file.name))) {
+          setFeedback('请选择 PNG、JPEG、WebP、BMP 或 GIF 格式的截图。')
+          return
+        }
+        let url
+        try { url = URL.createObjectURL(file) } catch { setFeedback('无法读取这张本地截图，请重新选择。'); return }
+        gesture.current = null
+        setPreview(null)
+        releaseImage()
+        activeUrl.current = url
+        setReference({ url, name: file.name || '粘贴的截图', width: 0, height: 0 })
+        setFeedback('')
+      }
+      function paste(event) {
+        if (disabled) return
+        const file = Array.from(event.clipboardData?.items || [])
+          .find(item => item.kind === 'file' && item.type.startsWith('image/'))?.getAsFile()
+        if (file) { event.preventDefault(); selectImage(file) }
+      }
+      function removeImage() {
+        gesture.current = null
+        setPreview(null)
+        releaseImage()
+        setReference(null)
+      }
+      function startDrag(event) {
+        if (!canDraw || gesture.current || event.isPrimary === false || (event.button !== undefined && event.button !== 0)) return
+        const start = regionPoint(event)
+        if (!start) return
+        event.preventDefault()
+        event.currentTarget.setPointerCapture?.(event.pointerId)
+        gesture.current = { pointerId: event.pointerId, start }
+        setFeedback('')
+      }
+      function moveDrag(event, finish = false) {
+        const drag = gesture.current
+        if (!canDraw || !drag || drag.pointerId !== event.pointerId) return
+        const end = regionPoint(event)
+        if (finish) { gesture.current = null; setPreview(null) }
+        if (!end) return
+        const fraction = draggedRegion(drag.start, end, regionPrecision, regionPrecision).map(n => n / regionPrecision)
+        if (!finish) { setPreview(fraction); return }
+        if (fraction[2] * end.width < 4 || fraction[3] * end.height < 4) {
+          setFeedback('拖动的范围太小，请拉开选框，或用下方数值微调。')
+          return
+        }
+        const usePixels = kind === 'pixels'
+        const rect = usePixels ? draggedRegion(drag.start, end, image.width, image.height) : fraction
+        const next = { choice: 'rect', unit: usePixels ? 'pixels' : 'fraction', fields: rect.map(String) }
+        const invalid = checkRegion(next, kind, image).error
+        if (invalid) { setFeedback(invalid); return }
+        update(next)
+      }
+      function cancelDrag(event) {
+        if (!gesture.current || gesture.current.pointerId !== event.pointerId) return
+        gesture.current = null
+        setPreview(null)
+        setFeedback('拖动已取消，原选区已保留。')
+      }
+
+      let box = preview
+      if (!box && checked.numbers) {
+        if (!pixels) box = checked.numbers
+        else if (image) box = checked.numbers.map((part, i) => part / (i % 2 ? image.height : image.width))
+      }
+      if (!box && draft.choice === 'full') box = [0, 0, 1, 1]
+      const presets = kind === 'pixels' ? [['整帧', 'full'], ['字幕带', 'band']] : [...regionPresets, ['清除', '']]
+      return h('dialog', { className: 'fgc-region-editor', ref: editor, 'aria-label': label, onPaste: paste,
+        onCancel: event => { event.preventDefault(); onCancel() },
+      },
+        h('h3', { className: 'fgc-region-title' }, label),
+        h('div', { className: 'fgc-region-bar' }, presets.map(([name, value]) => h('button', {
+          key: name, type: 'button', className: 'fgc-region-button', disabled, 'aria-pressed': checked.value === value,
+          onClick: () => update(readRegionDraft(value, kind)),
+        }, name))),
+        h('label', { className: 'fgc-region-field' }, '参考截图',
+          h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/bmp,image/gif', disabled, 'aria-label': '选择本地截图',
+            onChange: event => { selectImage(event.target.files?.[0]); event.target.value = '' },
+          })),
+        h('span', { className: 'fgc-region-note' }, [referenceHint, '可选择或粘贴本地原尺寸截图，仅在本机预览。'].filter(Boolean).join(' ')),
+        reference && h('div', { className: 'fgc-region-bar' },
+          h('span', { className: 'fgc-region-note', role: 'status' }, image ? image.name + ' · ' + image.width + ' × ' + image.height + ' px' : '正在读取截图…'),
+          h('button', { type: 'button', disabled, className: 'fgc-region-button', onClick: () => { if (!disabled) { removeImage(); setFeedback('') } } }, '移除截图')),
+        h('div', { className: 'fgc-region-board', role: 'group', 'aria-label': '区域画板', 'aria-disabled': !canDraw,
+          style: { position: 'relative', overflow: 'hidden', boxSizing: 'content-box', border: 0, padding: 0,
+            width: 'min(100%, ' + Math.min(640, ratio * 320) + 'px)', aspectRatio: String(ratio),
+            touchAction: canDraw ? 'none' : 'auto', userSelect: 'none', cursor: canDraw ? 'crosshair' : 'default' },
+          onPointerDown: startDrag, onPointerMove: event => moveDrag(event), onPointerUp: event => moveDrag(event, true),
+          onPointerCancel: cancelDrag, onLostPointerCapture: cancelDrag,
+        },
+          reference ? h('img', { key: reference.url, src: reference.url, alt: reference === initialReference ? '窗口预览参考图' : '本地参考截图', draggable: false,
+            style: { position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none', visibility: image ? 'visible' : 'hidden' },
+            onLoad: event => {
+              if (activeUrl.current !== reference.url) return
+              const { naturalWidth: width, naturalHeight: height } = event.currentTarget
+              if (width > 0 && height > 0) setReference({ ...reference, width, height })
+              else { removeImage(); setFeedback('截图没有可用的原始尺寸，请选择其他图片。') }
+            },
+            onError: () => { if (reference === initialReference || activeUrl.current === reference.url) { removeImage(); setFeedback('截图解码失败，请选择其他图片。') } },
+          }) : h('span', { className: 'fgc-region-note', style: { position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', pointerEvents: 'none' } }, '画面示意图'),
+          box && h('div', { 'aria-hidden': true, style: { position: 'absolute', pointerEvents: 'none', boxSizing: 'border-box',
+            left: box[0] * 100 + '%', top: box[1] * 100 + '%', width: box[2] * 100 + '%', height: box[3] * 100 + '%',
+            border: '2px solid var(--dsw-alias-link, currentColor)', background: 'color-mix(in srgb, var(--dsw-alias-link, currentColor) 16%, transparent)',
+            boxShadow: 'inset 0 0 0 1px var(--dsw-alias-bg-base), 0 0 0 1px var(--dsw-alias-bg-base)' },
+          })),
+        h('span', { className: 'fgc-region-note' }, kind === 'pixels'
+          ? (image ? '在截图上拖框，坐标按原图像素计算。' : '自定义区域可在原尺寸截图上拖框，也可展开「精确调整」填写像素。')
+          : '从左上角按画面比例拖框，也可展开「精确调整」输入坐标。'),
+        h('details', { className: 'fgc-region-precise' },
+          h('summary', null, '精确调整（' + unit + '）'),
+          kind === 'adaptive' && h('label', { className: 'fgc-region-bar' }, '坐标单位',
+            h('select', { 'aria-label': '坐标单位', disabled: disabled || loading, value: draft.unit, onChange: event => switchUnit(event.target.value) },
+              h('option', { value: 'fraction' }, '画面比例（0–1）'), h('option', { value: 'pixels' }, '原图像素（px）')),
+            !image && h('span', { className: 'fgc-region-note' }, '无参考图时，切换单位会清空四格。')),
+          h('div', { className: 'fgc-region-fields' }, regionAxes.map((name, i) => h('label', { key: name, className: 'fgc-region-field' },
+            name + '（' + unit + '）', h('input', { type: 'number', 'aria-label': name + '（' + unit + '）', disabled,
+              min: pixels && i >= 2 ? (kind === 'adaptive' ? 9 : 1) : 0, max: pixels ? undefined : 1, step: pixels ? 1 : 0.000001,
+              value: draft.fields[i], onChange: event => {
+                const fields = draft.fields.slice()
+                fields[i] = event.target.value
+                update({ choice: 'rect', unit: draft.unit, fields })
+              },
+            }))))),
+        checked.error && h('span', { role: 'alert', className: 'fgc-region-error' }, checked.error),
+        feedback && h('span', { role: 'status', className: 'fgc-region-note' }, feedback),
+        h('div', { className: 'fgc-region-bar' },
+          h('button', { type: 'button', className: 'fgc-region-button', onClick: onCancel }, '取消'),
+          h('button', { type: 'button', className: 'fgc-region-button fgc-region-apply', disabled: disabled || Boolean(checked.error) || loading,
+            onClick: () => { if (!disabled && !checked.error && !loading) onApply(edited ? checked.value : raw) },
+          }, '应用区域')))
+    }
+
+    function previewEditorRect(frame, configured) {
+      if (!frame.crop || frame.cropSource !== 'auto') return configured
+      const [x, y, w, hgt] = frame.crop
+      const start = { x: x / frame.width, y: y / frame.height }
+      const end = { x: (x + w) / frame.width, y: (y + hgt) / frame.height }
+      return draggedRegion(start, end, regionPrecision, regionPrecision).map(n => n / regionPrecision).join(',')
+    }
+
+    // This component is keyed by the draft source. Changing the selection tears
+    // down its request, picture and editor together, including on an A → B → A switch.
+    function WindowPreview({ target, unsaved, disabled, refreshControls, onCrop }) {
+      const [state, setState] = React.useState({ phase: 'idle' })
+      const [editorReference, setEditorReference] = React.useState(null)
+      const pending = React.useRef(null)
+      const editButton = React.useRef(null)
+      const frame = state.frame
+      React.useEffect(() => () => pending.current?.abort(), [])
+
+      // Only a displayed preview needs to notice the player turning watch off.
+      // This status request never samples an image.
+      React.useEffect(() => {
+        if (!frame) return
+        const controller = new AbortController()
+        let timer
+        const check = async () => {
+          try {
+            const result = await fetch('/dsh-game-companion/watch-state', { credentials: 'same-origin', cache: 'no-store', signal: controller.signal })
+            if (!result.ok) throw new Error('无法确认盯屏状态，请重新预览。')
+            const status = await result.json()
+            if (status.running !== true) throw new Error('盯屏已关闭，请先在侧栏开启盯屏。')
+            if (!controller.signal.aborted) timer = setTimeout(check, 2000)
+          } catch (error) {
+            if (controller.signal.aborted) return
+            setEditorReference(null)
+            setState({ phase: 'error', message: error.message || '无法确认盯屏状态。' })
+          }
+        }
+        void check()
+        return () => { controller.abort(); clearTimeout(timer) }
+      }, [frame])
+
+      const preview = async () => {
+        if (pending.current) return
+        const request = new AbortController()
+        pending.current = request
+        setEditorReference(null)
+        setState({ phase: 'loading' })
+        try {
+          const response = await fetch('/dsh-game-companion/window-preview', {
+            method: 'POST', credentials: 'same-origin', cache: 'no-store', signal: request.signal,
+            headers: { 'Content-Type': 'application/json', 'X-FGC-Preview': '1' }, body: JSON.stringify(target),
+          })
+          const data = await response.json().catch(() => ({}))
+          if (!response.ok) throw new Error(data.error || (response.status === 404 ? '当前 DSH 宿主尚未加载预览接口，请重新启动 DSH。' : `取帧失败（HTTP ${response.status}）。`))
+          if (typeof data.image !== 'string' || !data.image.startsWith('data:image/png;base64,') || !(data.width > 0 && data.height > 0)
+            || data.backend !== target.windowCaptureBackend || !Number.isFinite(data.sampledAt)) throw new Error('预览帧的信息不完整，请重试。')
+          if (!request.signal.aborted) setState({ phase: 'ready', frame: data })
+        } catch (error) {
+          if (!request.signal.aborted) setState({ phase: 'error', message: error.message || '取帧失败，请重试。' })
+        } finally {
+          if (pending.current === request) pending.current = null
+        }
+      }
+
+      const closeEditor = () => {
+        setEditorReference(null)
+        editButton.current?.focus({ preventScroll: true })
+      }
+      const crop = frame?.crop
+      const backendName = frame?.backend === 'wgc' ? '指定窗口（WGC）' : '窗口区域（BitBlt）'
+      const missingTarget = !target.windowTitle.trim() && !target.processName.trim()
+      return h('div', { className: 'fgc-window-preview' },
+        h('div', { className: 'fgc-region-bar' }, ...refreshControls,
+          h('button', { type: 'button', className: 'fgc-region-button', onClick: preview, disabled: missingTarget || state.phase === 'loading',
+            title: missingTarget ? '先选择窗口标题或进程名' : undefined,
+          }, state.phase === 'loading' ? '正在取帧…' : '预览当前帧')),
+        state.phase === 'error' && h('p', { role: 'alert', className: 'fgc-region-error' }, state.message),
+        frame && h('figure', { className: 'fgc-preview-figure' },
+          h('div', { className: 'fgc-preview-picture', style: {
+            width: Math.min(640, frame.width, 320 * frame.width / frame.height) + 'px', aspectRatio: `${frame.width} / ${frame.height}`,
+          } },
+            h('img', { src: frame.image, alt: '当前窗口预览', onError: () => setState({ phase: 'error', message: '预览图片读取失败，请重新取帧。' }) }),
+            crop && h('span', { className: 'fgc-preview-crop', 'aria-hidden': true, style: {
+              left: `${100 * crop[0] / frame.width}%`, top: `${100 * crop[1] / frame.height}%`,
+              width: `${100 * crop[2] / frame.width}%`, height: `${100 * crop[3] / frame.height}%`,
+            } })),
+          h('figcaption', null,
+            h('strong', null, frame.title || frame.processName),
+            frame.title && frame.processName && h('span', null, frame.processName),
+            h('span', null, `${backendName} · ${frame.width} × ${frame.height} px · ${new Date(frame.sampledAt).toLocaleTimeString()} 采样`),
+            h('span', null, unsaved ? '未保存的选择' : '当前已保存的选择'),
+            crop && h('span', null, frame.cropSource === 'auto' ? '框线为自动定位区域' : '框线为手动裁剪区域')),
+          h('button', { type: 'button', className: 'fgc-region-button', ref: editButton, disabled, 'aria-haspopup': 'dialog',
+            onClick: () => setEditorReference({ url: frame.image, name: frame.title || frame.processName, width: frame.width, height: frame.height }),
+          }, '用此帧框选区域')),
+        editorReference && frame && h(RegionEditor, { label: '手动裁剪区域', kind: 'adaptive',
+          raw: previewEditorRect(frame, target.captureRect),
+          initialReference: editorReference, disabled, referenceHint: target.autoVideoBox
+            ? '在此帧上设置手动备用区域。自动跟踪定位到播放器时，优先使用自动框。'
+            : '在完整窗口上框住要保留的画面。',
+          onCancel: closeEditor, onApply: value => { closeEditor(); if (value !== target.captureRect) onCrop(value) },
+        }))
+    }
+
     /** A labelled on/off switch that drives one string field ('off'/'' = disabled). */
     function Toggle(props) {
       return h('label', {
@@ -791,9 +1336,10 @@ window.__ModuleLoader__.load({
             padding: '7px 16px',
             fontSize: '13px',
             cursor: disabled ? 'not-allowed' : 'pointer',
-            color: active ? '#ffffff' : text.primary,
-            background: active ? surface.accent : surface.buttonBg,
-            border: active ? '1px solid transparent' : surface.border,
+            color: text.primary,
+            fontWeight: active ? 600 : 400,
+            background: active ? 'var(--dsw-alias-button-ghost-active-fill)' : 'transparent',
+            border: active ? '1px solid var(--dsw-alias-button-ghost-active-border)' : surface.border,
             borderRadius: surface.radius,
             opacity: disabled ? 0.5 : 1,
           },
@@ -888,6 +1434,7 @@ window.__ModuleLoader__.load({
       // any need to sync a draft through an effect: a Host revision change simply
       // rebuilds the base, and a successful save clears the overlay.
       const [edits, setEdits] = React.useState({})
+      const [location, setLocation] = React.useState({ page: '常用设置', query: '', target: '' })
       const [state, setState] = React.useState({ phase: 'idle', message: '' })
       // `wgc` is the Host's capability probe for the third capture choice: the
       // page must never offer it on a guess. Absent/unavailable keeps today's
@@ -1038,12 +1585,18 @@ window.__ModuleLoader__.load({
       const disabled = !writable || state.phase === 'saving'
       const windowMode = current.captureMode === 'window'
       const capture = captureChoice(current)
+      const previewTarget = {
+        windowTitle: String(current.windowTitle || ''), processName: String(current.processName || ''),
+        windowCaptureBackend: current.windowCaptureBackend === 'wgc' ? 'wgc' : 'bitblt',
+        captureRect: String(current.captureRect || ''), autoVideoBox: current.autoVideoBox === true,
+      }
+      const previewUnsaved = base.captureMode !== current.captureMode || Object.keys(previewTarget).some(key => !sameField(key, current[key], base[key]))
       const wgc = targets.wgc && typeof targets.wgc === 'object' ? targets.wgc : null
       const wgcAvailable = wgc !== null && wgc.available === true
       const wgcReason = wgc === null
         ? '尚未读取到窗口采集组件状态，暂时不可选。'
         : (String(wgc.reason || '') || '窗口采集组件不可用')
-      const dirty = isDirty(current, values)
+      const dirty = isDirty(current, base)
       const draft = { values: current }
       const petKind = ['off', 'dsh-pet', 'webhook', 'standalone'].includes(draft.values.petBackend)
         ? draft.values.petBackend
@@ -1052,10 +1605,14 @@ window.__ModuleLoader__.load({
         ? draft.values.wakePromptPreset
         : (draft.values.useCustomWakePrompt === true ? 'custom' : 'buddy')
 
-      const update = (key, value) => setEdits((existing) => ({ ...existing, [key]: value }))
+      const stage = (patch) => {
+        setState({ phase: 'idle', message: '' })
+        setEdits(existing => ({ ...existing, ...patch }))
+      }
+      const update = (key, value) => stage({ [key]: value })
       // One radio click can move both captureMode and windowCaptureBackend; the
       // pair is staged together so the Host receives it as one save.
-      const selectCapture = (choice) => setEdits((existing) => ({ ...existing, ...captureChoiceFields(choice) }))
+      const selectCapture = (choice) => stage(captureChoiceFields(choice))
 
       // The page is a browser surface: it cannot open a folder itself. The Host
       // creates the space on demand and reveals it in Explorer, then reports the
@@ -1077,7 +1634,7 @@ window.__ModuleLoader__.load({
       }
 
       const save = async () => {
-        const ops = diffOps(draft.values, values)
+        const ops = diffOps(draft.values, base)
         if (ops.length === 0) {
           setState({ phase: 'idle', message: '没有需要保存的修改。' })
           return
@@ -1085,6 +1642,7 @@ window.__ModuleLoader__.load({
         if (windowMode
           && String(draft.values.processName || '').trim() === ''
           && String(draft.values.windowTitle || '').trim() === '') {
+          setLocation({ page: '画面与字幕', query: '', target: '窗口目标' })
           setState({ phase: 'error', message: '窗口模式至少需要填「窗口标题」或「进程名」其中之一。' })
           return
         }
@@ -1093,7 +1651,10 @@ window.__ModuleLoader__.load({
           const accepted = await props.mutate(ops)
           if (accepted) {
             setEdits({})
-            setState({ phase: 'saved', message: '已保存，立即生效。' })
+            const delayed = []
+            if (ops.some(op => op.path[0] === 'asrEngine')) delayed.push('转写引擎')
+            if (ops.some(op => ['eventCapacity', 'retentionPreset'].includes(op.path[0]))) delayed.push('事件队列容量')
+            setState({ phase: 'saved', message: delayed.length ? `已保存，${delayed.join('、')}在下次开启盯屏时生效。` : '已保存。' })
           } else {
             setState({ phase: 'error', message: 'Host 拒绝了这次修改（配置可能被更高层覆盖，或版本冲突），请重试。' })
           }
@@ -1109,9 +1670,19 @@ window.__ModuleLoader__.load({
 
       const statusColor = state.phase === 'error' ? text.danger : state.phase === 'saved' ? text.success : text.secondary
 
-      return groupSections(h('div', { style: { maxWidth: '620px', padding: '4px 0' } },
-        h(SectionMark, { title: '画面与采样', hint: '抓什么、抓多勤、重不重' }),
-
+      const sourceTitle = titles.find(option => option.value === previewTarget.windowTitle)?.title || previewTarget.windowTitle
+      const sourceName = [sourceTitle, previewTarget.processName].filter(Boolean).join(' · ') || '尚未选择窗口'
+      const sourceModeLabel = capture === 'wgc' ? '指定窗口（WGC）' : '窗口区域'
+      const sourceSummary = windowMode ? `${sourceModeLabel} · ${sourceName}` : '全屏'
+      const sourceChanged = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName'].some(key => !sameField(key, current[key], base[key]))
+      const fields = [
+        h(Row, { label: '当前采集来源' },
+          h('div', { className: 'fgc-region-bar' },
+            h('span', { style: { fontSize: '13px', overflowWrap: 'anywhere' } }, sourceSummary),
+            sourceChanged && h('small', { style: { color: text.secondary } }, '未保存'),
+            h('button', { type: 'button', className: 'fgc-region-button',
+              onClick: () => setLocation({ page: '画面与字幕', query: '', target: '采集范围' }),
+            }, '更改来源'))),
         h(Row, { label: '采集范围', hint: '全屏抓所有显示器拼成的桌面；窗口区域用 GDI BitBlt 抓一个窗口，被挡住就拍不到；指定窗口（WGC）按窗口句柄向系统合成器取帧，被挡住也能看到，依赖 PowerShell 宿主脚本与投影 DLL。' },
           h('div', null,
             h(ModeSwitch, { value: capture, wgcAvailable, disabled, onChange: selectCapture }),
@@ -1123,23 +1694,30 @@ window.__ModuleLoader__.load({
         windowMode
           ? h(Row, { label: '窗口目标', hint: '窗口区域和指定窗口（WGC）共用这里：标题和进程**任选其一**就够了；两个都填是「且」关系（更严格，但标题一变就锁不上）。标题支持正则，进程是 exe 名。' },
             h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+              h('span', { className: 'fgc-note', style: { margin: 0 } }, '按窗口标题或进程名选择目标，两项都填时须同时匹配。'),
               h(TargetPicker, {
+                label: '窗口标题',
                 value: String(draft.values.windowTitle || ''),
                 options: titles,
                 disabled,
                 placeholder: '窗口标题（可选，可填正则）',
                 onChange: (value) => update('windowTitle', value),
               }),
-              h(TargetPicker, {
-                value: String(draft.values.processName || ''),
-                options: processes,
-                disabled,
-                placeholder: '进程名（可选），例如 game.exe',
-                onChange: (value) => update('processName', value),
-              }),
-              h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
-                h('button', {
-                  type: 'button',
+              h('details', null,
+                h('summary', { style: { fontSize: '13px', cursor: 'pointer' } }, draft.values.processName ? '进程名 · ' + draft.values.processName : '按进程名匹配'),
+                h(TargetPicker, {
+                  label: '进程名',
+                  value: String(draft.values.processName || ''),
+                  options: processes,
+                  disabled,
+                  placeholder: '进程名（可选），例如 game.exe',
+                  onChange: (value) => update('processName', value),
+                })),
+              h(WindowPreview, {
+                key: JSON.stringify(previewTarget), target: previewTarget, unsaved: previewUnsaved, disabled,
+                onCrop: value => update('captureRect', value),
+                refreshControls: [h('button', {
+                  key: 'refresh', type: 'button',
                   onClick: () => setRefreshTick((tick) => tick + 1),
                   disabled: targets.status === 'loading',
                   style: {
@@ -1152,27 +1730,74 @@ window.__ModuleLoader__.load({
                     cursor: targets.status === 'loading' ? 'wait' : 'pointer',
                   },
                 }, targets.status === 'loading' ? '读取中…' : '刷新窗口'),
-                h('span', { style: { fontSize: '12px', color: targets.status === 'error' ? text.danger : text.secondary } },
-                  targets.status === 'error' ? '读取失败' : `${targets.windows.length} 个窗口`),
-              ),
+                h('span', { key: 'count', style: { fontSize: '12px', color: targets.status === 'error' ? text.danger : text.secondary } },
+                  targets.status === 'error' ? '读取失败' : `${targets.windows.length} 个窗口`)],
+              }),
             ))
           : null,
 
-        windowMode ? h(Row, { label: '播放器裁剪', hint: '自动定位适合浏览器播放页。连续两次识别到同一区域后生效。手动裁剪为回退，可填相对窗口的四个比例。' },
+        windowMode ? h(Row, { label: '播放器裁剪', hint: '可以在完整窗口截图上框选播放器。开启自动跟踪后，连续两次识别到同一播放器就采用它的位置；模型模式则由模型看唤醒图自己判断并写入，两种写入者互斥。' },
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-            h(Toggle, { label: '自动跟踪播放器', checked: draft.values.autoVideoBox === true, disabled, onChange: (on) => update('autoVideoBox', on) }),
-            draft.values.autoVideoBox === true ? h('input', {
+            h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+              ...[['off', '不裁剪'], ['heuristic', '自动跟踪播放器'], ['model', '模型判断']].map(([value, label]) =>
+                h('button', {
+                  key: value,
+                  type: 'button',
+                  disabled,
+                  onClick: () => { if (!disabled) { update('videoBoxSource', value); update('autoVideoBox', value === 'heuristic') } },
+                  style: {
+                    padding: '5px 12px', fontSize: '12px', cursor: disabled ? 'default' : 'pointer',
+                    borderRadius: surface.radius, border: surface.border,
+                    color: (draft.values.videoBoxSource || (draft.values.autoVideoBox ? 'heuristic' : 'off')) === value ? text.primary : text.secondary,
+                    background: (draft.values.videoBoxSource || (draft.values.autoVideoBox ? 'heuristic' : 'off')) === value ? surface.buttonBg : 'transparent',
+                  },
+                }, label))),
+            (draft.values.videoBoxSource || (draft.values.autoVideoBox ? 'heuristic' : 'off')) === 'heuristic' ? h('input', {
               type: 'number', min: 5, max: 120, step: 1, disabled,
               'aria-label': '播放器检测间隔（秒）',
               value: String(draft.values.videoBoxIntervalSec ?? 10),
               onChange: (event) => update('videoBoxIntervalSec', Number(event.target.value)),
               style: inputStyle(disabled),
             }) : null,
-            h('input', {
-              type: 'text', disabled, placeholder: '手动裁剪，例如 0.078,0.329,0.442,0.421',
-              'aria-label': '手动裁剪区域', value: String(draft.values.captureRect ?? ''),
-              onChange: (event) => update('captureRect', event.target.value),
-              style: inputStyle(disabled),
+            (draft.values.videoBoxSource || (draft.values.autoVideoBox ? 'heuristic' : 'off')) === 'model'
+              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                h('p', { className: 'fgc-region-note' }, '模型在带图唤醒时用 game_capture_rect 写入 0–1 比例；写入受预算、面积、宽高比和抖动约束，写完会被下一张采样帧复核，不一致自动回滚。'),
+                h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+                  h('input', {
+                    type: 'number', min: 1, max: 10, step: 1, 'aria-label': '每 10 分钟最多写入几次', disabled,
+                    value: String(draft.values.captureRectModelMaxPer10Min ?? 3),
+                    onChange: (event) => update('captureRectModelMaxPer10Min', Number(event.target.value)),
+                    style: inputStyle(disabled),
+                  }),
+                  h('input', {
+                    type: 'number', min: 0.5, max: 0.99, step: 0.01, 'aria-label': '抖动阈值 IoU', disabled,
+                    value: String(draft.values.captureRectModelMinIoU ?? 0.85),
+                    onChange: (event) => update('captureRectModelMinIoU', Number(event.target.value)),
+                    style: inputStyle(disabled),
+                  }),
+                  h('input', {
+                    type: 'number', min: 0, max: 600, step: 10, 'aria-label': '写完后 heuristic 暂停秒数', disabled,
+                    value: String(draft.values.captureRectModelHoldSec ?? 300),
+                    onChange: (event) => update('captureRectModelHoldSec', Number(event.target.value)),
+                    style: inputStyle(disabled),
+                  }),
+                  h('input', {
+                    type: 'number', min: 0, max: 60, step: 5, 'aria-label': '写入后复核等待秒数', disabled,
+                    value: String(draft.values.captureRectModelVerifySec ?? 15),
+                    onChange: (event) => update('captureRectModelVerifySec', Number(event.target.value)),
+                    style: inputStyle(disabled),
+                  })),
+                h(Toggle, {
+                  label: '允许模型清空裁剪',
+                  checked: draft.values.captureRectModelAllowClear !== false,
+                  disabled,
+                  onChange: (on) => update('captureRectModelAllowClear', on),
+                }))
+              : null,
+            h(RegionPicker, {
+              label: '手动裁剪区域', showLabel: true, value: draft.values.captureRect || '', disabled,
+              referenceHint: '请使用完整窗口内容的截图，包含播放器周围的区域。框住要保留的画面。',
+              onChange: value => update('captureRect', value),
             }))) : null,
 
         h(Row, { label: '采样间隔（毫秒）', hint: '多久采样一次，最小 500。实际间隔还要叠加每次截图约 0.1 秒的耗时。' },
@@ -1184,6 +1809,18 @@ window.__ModuleLoader__.load({
             value: String(draft.values.intervalMs ?? ''),
             disabled,
             onChange: (event) => update('intervalMs', Number(event.target.value)),
+            style: inputStyle(disabled),
+          })),
+
+        h(Row, { label: '存帧最小间隔（毫秒）', hint: '两次存帧/变化事件之间至少隔多久，默认 3000。它把存帧率限在约每分钟 20 张：实测存帧间隔中位 3.3 秒就是它。想更密就调低（0 = 不限），代价是存图更多、CPU 更高；它只限制“处理”的频率，不影响抓帧速度。' },
+          h('input', {
+            type: 'number',
+            min: 0,
+            max: 600000,
+            step: 100,
+            value: String(draft.values.minGapMs ?? 3000),
+            disabled,
+            onChange: (event) => update('minGapMs', Number(event.target.value)),
             style: inputStyle(disabled),
           })),
 
@@ -1205,53 +1842,107 @@ window.__ModuleLoader__.load({
         h(Row, { label: '面积变化也唤醒', hint: '分散但覆盖面够大的变化（约 4% 格子）也算事件；动画多的游戏会更吵，介意就关。' },
           h(Toggle, { label: '面积判据', checked: draft.values.changeAreaCut !== false, disabled, onChange: (on) => update('changeAreaCut', on) })),
 
-        h(SectionMark, { title: '非文字画面（可选）', hint: '没有台词时靠什么看懂' }),
-
-        h(Row, { label: '场景区域', hint: 'JSON，分率坐标，例如 {"inventory":"0.02,0.55,0.30,0.40","map":"0.60,0.60,0.38,0.38"}。只对线索扫描帧生效；留空关闭。' },
-          h('input', {
-            type: 'text',
-            placeholder: '{"inventory":"0.02,0.55,0.30,0.40"}',
-            value: String(draft.values.sceneRegions || ''),
-            disabled,
-            onChange: (event) => update('sceneRegions', event.target.value),
-            style: inputStyle(disabled),
-          })),
-
-        h(Row, { label: '图标替换', hint: 'JSON，把难认的图标换成文字，例如 {"@key":"钥匙","*":"宝石"}。' },
-          h('input', {
-            type: 'text',
-            placeholder: '{"@key":"钥匙"}',
-            value: String(draft.values.sceneIconMap || ''),
-            disabled,
-            onChange: (event) => update('sceneIconMap', event.target.value),
-            style: inputStyle(disabled),
-          })),
-
-        h(Row, { label: '小 VLM 描述', hint: '只对「画面变了但没有文字」的帧按需调用本地小模型，补一句画面描述；默认关闭。需要 vision/service.py 运行且 VISION_MODEL 指向本地权重，缺失时静默跳过。' },
+        h(Row, { label: '小 VLM 描述', hint: '设计用途是在画面有变化、OCR 没读到文字时，用本地视觉模型生成一句画面描述。' },
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: '460px' } },
+            h('p', { className: 'fgc-region-note' }, '通过本机 Ollama 为缺少文字的画面补一句描述，需要 Ollama 正在运行且已下载所选模型。'),
             h(Toggle, { label: '启用小 VLM', checked: draft.values.visionVlm === true, disabled, onChange: (on) => update('visionVlm', on) }),
-            h('input', {
-              type: 'text',
-              placeholder: '模型名或路径（仅备注，实际路径由 VISION_MODEL 决定）',
-              value: String(draft.values.visionVlmModel || ''),
-              disabled,
-              onChange: (event) => update('visionVlmModel', event.target.value),
-              style: inputStyle(disabled),
-            }),
-            h('div', { style: { display: 'flex', gap: '8px' } },
-              h('input', {
-                type: 'number', min: 1, max: 60, step: 1, 'aria-label': '每 10 分钟调用上限', disabled,
-                value: String(draft.values.visionVlmMaxPer10Min ?? 6),
-                onChange: (event) => update('visionVlmMaxPer10Min', Number(event.target.value)),
-                style: inputStyle(disabled),
-              }),
-              h('input', {
-                type: 'number', min: 1024, max: 65535, step: 1, 'aria-label': '侧车端口', disabled,
-                value: String(draft.values.visionVlmPort ?? 8768),
-                onChange: (event) => update('visionVlmPort', Number(event.target.value)),
-                style: inputStyle(disabled),
-              })))),
+            draft.values.visionVlm === true
+              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+                h('label', { className: 'fgc-region-field' }, 'Ollama 视觉模型',
+                  h('input', {
+                    type: 'text', placeholder: 'qwen3.5:0.8b', list: 'fgc-vision-models',
+                    value: String(draft.values.visionVlmModel || ''), disabled,
+                    onChange: (event) => update('visionVlmModel', event.target.value),
+                    style: inputStyle(disabled),
+                  }),
+                  h('datalist', { id: 'fgc-vision-models' },
+                    h('option', { value: 'qwen3.5:0.8b' }),
+                    h('option', { value: 'qwen3-vl:2b-instruct' }))),
+                h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+                  h('label', { className: 'fgc-region-field', style: { flex: '1 1 150px' } }, '每 10 分钟最多描述几次',
+                    h('input', {
+                      type: 'number', min: 1, max: 60, step: 1, disabled,
+                      value: String(draft.values.visionVlmMaxPer10Min ?? 6),
+                      onChange: (event) => update('visionVlmMaxPer10Min', Number(event.target.value)),
+                      style: inputStyle(disabled),
+                    })),
+                  h('label', { className: 'fgc-region-field', style: { flex: '1 1 150px' } }, 'Ollama 端口',
+                    h('input', {
+                      type: 'number', min: 1024, max: 65535, step: 1, disabled,
+                      value: String(draft.values.visionVlmPort === 8768 ? 11434 : draft.values.visionVlmPort ?? 11434),
+                      onChange: (event) => update('visionVlmPort', Number(event.target.value)),
+                      style: inputStyle(disabled),
+                    }))))
+              : h('p', { className: 'fgc-region-note' }, '开启「启用小 VLM」后，这里才需要填模型、端口和调用上限；主动唤醒与巡场两项也会随之出现。'))),
 
+        // 小 VLM 关着时这一行整行不渲染：控件留着只会让人以为它在工作。
+        draft.values.visionVlm === true ? h(Row, { label: '小 VLM 主动唤醒', hint: '只在一个时刻叫醒模型：画面主体被破坏（断头、爆裂、撕裂）。唤醒会带上那一下的帧，之后几秒里压掉普通画面唤醒，同一件事只说一遍。' },
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: '460px' } },
+            h(Toggle, {
+              label: '主体被破坏时主动唤醒',
+              checked: draft.values.visionSalient === true,
+              disabled,
+              onChange: (on) => update('visionSalient', on),
+            }),
+            h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+              h('label', { className: 'fgc-region-field', style: { flex: '1 1 130px' } }, '每 10 分钟最多叫几次',
+                h('input', {
+                  type: 'number', min: 1, max: 60, step: 1, disabled,
+                  value: String(draft.values.visionSalientMaxPer10Min ?? 12),
+                  onChange: (event) => update('visionSalientMaxPer10Min', Number(event.target.value)),
+                  style: inputStyle(disabled),
+                })),
+              h('label', { className: 'fgc-region-field', style: { flex: '1 1 130px' } }, '两次之间至少间隔（秒）',
+                h('input', {
+                  type: 'number', min: 2, max: 120, step: 1, disabled,
+                  value: String(draft.values.visionSalientGapSec ?? 8),
+                  onChange: (event) => update('visionSalientGapSec', Number(event.target.value)),
+                  style: inputStyle(disabled),
+                })),
+              h('label', { className: 'fgc-region-field', style: { flex: '1 1 130px' } }, '叫过之后压住普通唤醒（秒）',
+                h('input', {
+                  type: 'number', min: 0, max: 60, step: 1, disabled,
+                  value: String(draft.values.visionSalientHoldSec ?? 6),
+                  onChange: (event) => update('visionSalientHoldSec', Number(event.target.value)),
+                  style: inputStyle(disabled),
+                }))))) : null,
+        draft.values.visionVlm === true ? h(Row, { label: '小 VLM 巡场', hint: '按间隔看一眼最新画面，读到的描述只作补充，绝不自己叫醒模型：不进线索、不进记忆。带图唤醒后先静默几秒，免得重看同一帧。' },
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: '460px' } },
+            h(Toggle, {
+              label: '定时分析最新采样画面',
+              checked: draft.values.visionAmbient === true,
+              disabled,
+              onChange: (on) => update('visionAmbient', on),
+            }),
+            h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+              h('label', { className: 'fgc-region-field', style: { flex: '1 1 130px' } }, '每隔多久看一次（秒）',
+                h('input', {
+                  type: 'number', min: 10, max: 300, step: 5, disabled,
+                  value: String(draft.values.visionAmbientSec ?? 30),
+                  onChange: (event) => update('visionAmbientSec', Number(event.target.value)),
+                  style: inputStyle(disabled),
+                })),
+              h('label', { className: 'fgc-region-field', style: { flex: '1 1 130px' } }, '刚唤醒过后安静（秒）',
+                h('input', {
+                  type: 'number', min: 0, max: 120, step: 1, disabled,
+                  value: String(draft.values.visionAmbientAfterWakeSec ?? 6),
+                  onChange: (event) => update('visionAmbientAfterWakeSec', Number(event.target.value)),
+                  style: inputStyle(disabled),
+                })),
+              h('label', { className: 'fgc-region-field', style: { flex: '1 1 130px' } }, '每 10 分钟最多看几次',
+                h('input', {
+                  type: 'number', min: 1, max: 120, step: 1, disabled,
+                  value: String(draft.values.visionAmbientMaxPer10Min ?? 20),
+                  onChange: (event) => update('visionAmbientMaxPer10Min', Number(event.target.value)),
+                  style: inputStyle(disabled),
+                }))))) : null,
+        h(Row, { label: '血腥/闪光快通道', hint: '常规阈值是「整屏 3% 才存帧」，断头这种局部镜头经常够不上。开启后一块地方突然变深红、或整块白光闪过就先存帧——只留证据，不叫醒。' },
+          h(Toggle, {
+            label: '低门槛保留血腥/闪光帧',
+            checked: draft.values.goreFastChannel === true,
+            disabled,
+            onChange: (on) => update('goreFastChannel', on),
+          })),
         h(Row, { label: '自动裁黑边', hint: '游戏是 4:3、窗口更长时会上下留黑边；开启后保存的截图会裁掉纯黑边条，省一半 image token。' },
           h('label', {
             style: {
@@ -1268,8 +1959,6 @@ window.__ModuleLoader__.load({
             '裁掉纯黑边条',
           )),
 
-        h(SectionMark, { title: '恐怖解谜扩展', hint: '陪看是固定基础款；开启扩展后才显示线索、谜题和惊吓反应选项' }),
-
         h(Row, { label: '恐怖解谜扩展', hint: '陪看始终可用。开启后额外记录线索、维护谜题表，并按策略让部分陪看提醒让位；关闭后恢复纯陪看。' },
           h(Toggle, {
             label: '开启恐怖解谜扩展',
@@ -1279,7 +1968,7 @@ window.__ModuleLoader__.load({
           })),
 
         (draft.values.gameMode || 'watch') === 'horror-puzzle'
-          ? h(Card, null,
+          ? fieldList(
             h(Row, { label: '游戏 ID', hint: '记忆与线索按它分开存；同一部片二周目换一个新 ID 就不会串档。留空则跟自动推导的记忆空间走。' },
               h('input', {
                 type: 'text',
@@ -1312,14 +2001,11 @@ window.__ModuleLoader__.load({
                 style: inputStyle(disabled),
               })),
 
-            h(Row, { label: '线索识别区域', hint: 'full = 整帧；band = 和字幕同一条带；也可以填 x,y,w,h 指定矩形。默认整帧，避免墙上的字看不到。' },
-              h('input', {
-                type: 'text',
-                value: String(draft.values.puzzleClueRegion || 'full'),
-                placeholder: 'full / band / x,y,w,h',
-                disabled,
-                onChange: (event) => update('puzzleClueRegion', event.target.value),
-                style: inputStyle(disabled),
+            h(Row, { label: '线索识别区域', hint: '线索扫描可以读整帧、沿用字幕带，或只读选定的一块画面。' },
+              h(RegionPicker, {
+                label: '线索识别区域', kind: 'pixels', value: draft.values.puzzleClueRegion || 'full', disabled,
+                referenceHint: '自定义线索位置按原始采集像素保存。请使用与采集目标尺寸相同、未经裁剪或缩放的截图。',
+                onChange: value => update('puzzleClueRegion', value),
               })),
 
             h(Row, { label: '暗图增强', hint: '恐怖游戏画面偏暗，开启后对线索区做 gamma + 局部对比度增强，代价是单次 OCR 稍慢。' },
@@ -1402,8 +2088,6 @@ window.__ModuleLoader__.load({
                 onChange: (on) => update('puzzleSpoilerLog', on),
               })),
 
-            h(SectionMark, { title: '叠加策略', hint: '陪看永远在；这里只决定解谜什么时候让路、什么时候压住陪看' }),
-
             h(Row, { label: '陪看唤醒', hint: 'coexist：陪看照常提醒，解谜只在有新线索时轻提醒。quiet：陪看只在换镜/局部变化时提醒，且间隔翻倍。passive：只有你提问才回答（老行为）。每次压住都会写日志。' },
               h('select', {
                 value: draft.values.puzzleWakePolicy || 'coexist',
@@ -1481,8 +2165,6 @@ window.__ModuleLoader__.load({
           )
           : null,
 
-        h(SectionMark, { title: '画面文字（OCR）', hint: '屏幕上的字进不进时间线' }),
-
         h(Row, { label: '文字识别（OCR）', hint: '打开后才会读屏幕上的字（字幕、对话、告示）。RapidOCR 准确率高；Windows OCR 零安装、更快，但只有系统已装的语言包。' },
           h(Toggle, {
             label: '读取画面文字',
@@ -1492,7 +2174,7 @@ window.__ModuleLoader__.load({
           })),
 
         (draft.values.ocrEngine || 'rapidocr') !== 'off'
-          ? h(Card, null,
+          ? fieldList(
             h(Row, { label: '识别引擎', hint: 'RapidOCR 走插件自带的 Python 服务，首次使用要几秒加载；Windows OCR 调系统接口，零安装。' },
               h('select', {
                 value: (draft.values.ocrEngine || 'rapidocr') === 'windows' ? 'windows' : 'rapidocr',
@@ -1552,8 +2234,6 @@ window.__ModuleLoader__.load({
                 style: inputStyle(disabled),
               })))
           : null,
-
-        h(SectionMark, { title: '唤醒与提醒', hint: '什么时候叫醒我、带上多少上下文' }),
 
         h(Row, {
           label: '变化时主动提醒',
@@ -1700,7 +2380,7 @@ window.__ModuleLoader__.load({
               h(WakePromptPresetSwitch, {
                 value: wakePreset,
                 disabled,
-                onChange: (value) => update('wakePromptPreset', value),
+                onChange: (value) => stage({ wakePromptPreset: value, useCustomWakePrompt: value === 'custom' }),
               })),
 
             wakePreset === 'custom'
@@ -1809,8 +2489,6 @@ window.__ModuleLoader__.load({
             }))
           : null,
 
-        h(SectionMark, { title: '声音与语音（ASR）', hint: '听不听得见，听不听得懂' }),
-
         h(Row, { label: '音频输入', hint: '系统声音用 WASAPI loopback 采游戏音频；选麦克风则采你说话。换设备后点刷新。' },
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: '460px' } },
             h('select', {
@@ -1891,7 +2569,7 @@ window.__ModuleLoader__.load({
           })),
 
         (draft.values.asrEngine || '') !== ''
-          ? h(Card, null,
+          ? fieldList(
             h(Row, {
               label: '转写引擎',
               hint: '换引擎后要重新开关一次「盯屏」。'
@@ -1984,7 +2662,7 @@ window.__ModuleLoader__.load({
           : null,
 
         ['faster-whisper', 'http-api', 'dsh-speech'].includes(draft.values.asrEngine)
-          ? h(Card, null,
+          ? fieldList(
             (draft.values.asrEngine === 'faster-whisper' || draft.values.asrEngine === 'http-api')
               ? h(Row, { label: '热词', hint: '角色名和专有名词，逗号分隔。填了会被当成转写的初始提示，人名最不容易听错；也是自动记人物的线索。最多 20 个，每个至少 2 个字。（dsh-speech 不支持热词）' },
                 h('input', {
@@ -2074,8 +2752,6 @@ window.__ModuleLoader__.load({
               : null)
 
           : null,
-
-        h(SectionMark, { title: '剧情记忆', hint: '一个游戏一个空间' }),
 
         h(Row, { label: '记住剧情', hint: '一个游戏一个空间：谁是谁、发生了什么、还有什么没解开。每条唤醒前都会带上这段摘要，所以它不用每次从一张截图重新认人。记住的内容会写成本地文件。' },
           h(Toggle, {
@@ -2188,8 +2864,6 @@ window.__ModuleLoader__.load({
             onChange: (on) => update('decisionLog', on),
           })),
 
-        h(SectionMark, { title: '语义记忆（实验）', hint: '去重与召回：默认关闭，关掉时与旧版一致' }),
-
         h(Row, { label: '总开关', hint: '打开后才会启动 embed 侧车。缺模型或侧车失败时自动禁用，不影响其它功能。' },
           h(Toggle, {
             label: '启用语义去重与召回',
@@ -2279,8 +2953,6 @@ window.__ModuleLoader__.load({
           ]
           : null,
 
-        h(SectionMark, { title: '缓存与保留', hint: '用途：决定「能往回查多久」——截图、台词、时间线；不影响采样频率，也不等于剧情记忆' }),
-
         h(Row, { label: '保留时长（往回查多久）', hint: '这不是记性，是回看窗口：卡关后回头找线索、玩家说「刚才那个」，以及线索簿里的证据帧，都靠它还在不在。档位按实测节奏换算（约 4 秒一张截图、6 秒一句台词、2 秒一条事件），选中即生效；切到自定义才显示四个环形缓冲的具体数值。' },
           h('div', { role: 'radiogroup', 'aria-label': '保留时长', style: { display: 'inline-flex', gap: '6px', flexWrap: 'wrap' } },
             renderModeButtons(RETENTION_OPTIONS, {
@@ -2349,7 +3021,21 @@ window.__ModuleLoader__.load({
                 estimateRetentionDisk(draft.values, retention.data, frameBytesForEstimate(retention.data))),
             )),
 
-        h(SectionMark, { title: '桌宠与吐槽', hint: '谁来说、说到什么程度' }),
+        h(Row, { label: '复用专用盯屏对话', hint: '开启时，主动提醒始终发到同一个陪看对话，找不到时在首次发送前创建。关闭时优先使用已绑定对话。' },
+          h(Toggle, {
+            label: '复用专用盯屏对话',
+            checked: draft.values.dedicatedWatchDialogue === true,
+            disabled,
+            onChange: (on) => update('dedicatedWatchDialogue', on),
+          })),
+
+        h(Row, { label: '全局影子运行', hint: '开启后，唤醒与吐槽都会照常组装并写入 wake-shadow / banter-shadow 决策日志，但不发送给模型、不播报；用于第一批调参后的无副作用对照。' },
+          h(Toggle, {
+            label: '只记录，不发送',
+            checked: draft.values.shadowMode === true,
+            disabled,
+            onChange: (on) => update('shadowMode', on),
+          })),
 
         h(Row, { label: '显示在哪', hint: '把陪看的一句话交给外部窗口显示：dsh-pet 是现成的桌面宠物；独立桌宠是 standalone-pet 应用；Webhook 留给自建 Live2D，按 JSON 收。' },
           h('select', {
@@ -2365,7 +3051,7 @@ window.__ModuleLoader__.load({
           ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
 
         petKind !== 'off'
-          ? h(Card, null,
+          ? fieldList(
             h(Row, { label: '宠物名称', hint: 'dsh-pet 里的宠物 id，默认 main；webhook / 独立桌宠忽略此项。' },
               h('input', {
                 type: 'text',
@@ -2428,22 +3114,6 @@ window.__ModuleLoader__.load({
                 onChange: (on) => update('petSpeak', on),
               })),
 
-            h(Row, { label: '复用专用盯屏对话', hint: '开启时，主动提醒始终发到同一个陪看对话，找不到时在首次发送前创建。关闭时优先使用已绑定对话。' },
-              h(Toggle, {
-                label: '复用专用盯屏对话',
-                checked: draft.values.dedicatedWatchDialogue === true,
-                disabled,
-                onChange: (on) => update('dedicatedWatchDialogue', on),
-              })),
-
-            h(Row, { label: '全局影子运行', hint: '开启后，唤醒与吐槽都会照常组装并写入 wake-shadow / banter-shadow 决策日志，但不发送给模型、不播报；用于第一批调参后的无副作用对照。' },
-              h(Toggle, {
-                label: '只记录，不发送',
-                checked: draft.values.shadowMode === true,
-                disabled,
-                onChange: (on) => update('shadowMode', on),
-              })),
-
             h(Row, { label: '吐槽模式', hint: '按台词：有对白才吐槽；按玩法事实：只对 HUD 中确认的事件开口，替代普通画面唤醒；关闭只停独立吐槽。' },
               h('select', {
                 value: ['lines', 'facts'].includes(draft.values.banterMode) ? draft.values.banterMode : 'off',
@@ -2456,10 +3126,13 @@ window.__ModuleLoader__.load({
                 { value: 'facts', label: '按玩法事实（试验）' },
               ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
 
-            draft.values.banterMode === 'facts' ? h(Card, null,
-              h(Row, { label: 'HUD 区域', hint: '填 x,y,w,h，相对于目标窗口客户区；框住波次、目标或结算文字。须用窗口模式、启用 OCR 和主动唤醒；事实模式替代普通画面唤醒。' },
-                h('input', { value: String(draft.values.hudRect || ''), placeholder: '0,0,800,180', disabled,
-                  onChange: (event) => update('hudRect', event.target.value), style: inputStyle(disabled) })),
+            draft.values.banterMode === 'facts' ? fieldList(
+              h(Row, { label: 'HUD 区域', hint: '框住波次、目标或结算文字。玩法事实识别需要窗口采集、文字识别和主动提醒。' },
+                h(RegionPicker, {
+                  label: 'HUD 区域', value: draft.values.hudRect || '', disabled,
+                  referenceHint: '请使用完整游戏窗口内容的截图，框住显示波次、目标或结算文字的位置。',
+                  onChange: value => update('hudRect', value),
+                })),
               h(Row, { label: '影子验证', hint: '只在决策日志的 fact-candidate / banter-shadow 记录识别结果与拟发送内容，不唤醒模型、不播报。' },
                 h(Toggle, { label: '影子验证', checked: draft.values.banterShadow === true, disabled, onChange: (on) => update('banterShadow', on) })),
               h(Row, { label: '事实吐槽间隔（秒）' }, h('input', { type: 'number', min: 30, max: 600, step: 10,
@@ -2467,7 +3140,7 @@ window.__ModuleLoader__.load({
                 onChange: (event) => update('banterEverySec', Number(event.target.value)), style: inputStyle(disabled) }))) : null,
 
             draft.values.banterMode === 'lines'
-              ? h(Card, null,
+              ? fieldList(
                 h(Row, { label: '吐槽间隔（秒）', hint: '两次吐槽之间至少隔多久，默认 90 秒；太小会刷屏也很费 token。' },
                   h('input', {
                     type: 'number',
@@ -2534,7 +3207,7 @@ window.__ModuleLoader__.load({
                     label: '使用自定义指令',
                     checked: draft.values.useCustomBanterPrompt === true,
                     disabled,
-                    onChange: (event) => update('useCustomBanterPrompt', event.target.checked),
+                    onChange: (on) => update('useCustomBanterPrompt', on),
                   })),
 
                 draft.values.useCustomBanterPrompt === true
@@ -2593,7 +3266,7 @@ window.__ModuleLoader__.load({
                     onChange: (event) => update('standaloneToken', event.target.value),
                     style: inputStyle(disabled),
                   })),
-                h(StandalonePanel, null))
+                h(Row, { label: '连接与测试' }, h(StandalonePanel, null)))
               : h(Row, { label: '后端地址', hint: '留空自动用本机 http://127.0.0.1:<当前端口>（dsh-pet 就挂在这里）；webhook 后端必须填。' },
                 h('input', {
                   type: 'text',
@@ -2605,17 +3278,17 @@ window.__ModuleLoader__.load({
                 })))
           : null,
 
-        h(SectionMark, { title: '环境自检', hint: '盯屏开着时，逐段确认链路通不通' }),
-
         h(Row, {
           label: '检查当前环境',
           hint: '一次性检查：盯屏在不在采样、有没有存下帧、OCR 读没读到字、系统声音在不在采、ASR 有没有转出句子。只读，不改配置，也不替你开盯屏。',
         },
           h(SelfCheck, null)),
 
-        h(SectionBreak, null),
+      ]
 
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+      const footer = h('footer', { className: 'fgc-savebar' },
+          h('span', { role: 'status', style: { flex: '1 1 160px', fontSize: '13px', color: statusColor } },
+            !writable ? '当前配置只读' : state.message || (dirty ? '有未保存的修改' : '所有修改已保存')),
           h('button', {
             type: 'button',
             onClick: save,
@@ -2624,9 +3297,9 @@ window.__ModuleLoader__.load({
               padding: '7px 18px',
               fontSize: '13px',
               fontWeight: 600,
-              color: '#ffffff',
-              background: surface.accent,
-              border: '1px solid transparent',
+              color: text.primary,
+              background: 'var(--dsw-alias-button-ghost-active-fill)',
+              border: '1px solid var(--dsw-alias-button-ghost-active-border)',
               borderRadius: surface.radius,
               cursor: disabled || !dirty ? 'not-allowed' : 'pointer',
               opacity: disabled || !dirty ? 0.5 : 1,
@@ -2646,15 +3319,10 @@ window.__ModuleLoader__.load({
               cursor: disabled || !dirty ? 'not-allowed' : 'pointer',
               opacity: disabled || !dirty ? 0.5 : 1,
             },
-          }, '还原'),
-          state.message ? h('span', { role: 'status', style: { fontSize: '12px', color: statusColor } }, state.message) : null,
-        ),
+          }, '撤销修改'),
+      )
 
-        !writable
-          ? h('p', { style: { fontSize: '12px', color: text.secondary, marginTop: '10px' } },
-            '当前 profile 只读，配置无法在这里保存。')
-          : null,
-      ))
+      return h(SettingsLayout, { fields, footer, location, navigate: setLocation })
     }
 
     /** Subscribe to a Host form without requiring a particular React version. */
@@ -2686,8 +3354,6 @@ window.__ModuleLoader__.load({
       const snapshot = useFormSnapshot(form)
       return h('div', { style: { padding: '16px 20px' } },
         h('h2', { style: { margin: '0 0 6px', fontSize: '16px', fontWeight: 700, color: text.primary } }, '肥鱼实况'),
-        h('p', { style: { margin: '0 0 18px', fontSize: '12px', lineHeight: '1.6', color: text.secondary } },
-          '控制模型“看什么、多敏感”。改动保存后立即生效；工具调用时会读取当前值。'),
         h(ConfigFields, {
           snapshot,
           mutate: (ops) => form.mutate(ops),
@@ -2750,11 +3416,31 @@ window.__ModuleLoader__.load({
       if (next.audioChannels === undefined) next.audioChannels = ''
       if (next.changeLocalCut === undefined) next.changeLocalCut = true
       if (next.changeAreaCut === undefined) next.changeAreaCut = true
-      if (next.sceneRegions === undefined) next.sceneRegions = ''
-      if (next.sceneIconMap === undefined) next.sceneIconMap = ''
       if (next.visionVlm === undefined) next.visionVlm = false
       if (next.visionVlmModel === undefined) next.visionVlmModel = ''
       if (!Number.isFinite(next.visionVlmMaxPer10Min)) next.visionVlmMaxPer10Min = 6
+      // 主动唤醒 / 巡场 / 快通道：默认关，数值与 Host schema 一致。
+      if (next.visionSalient === undefined) next.visionSalient = false
+      if (!Number.isFinite(next.visionSalientMaxPer10Min)) next.visionSalientMaxPer10Min = 12
+      if (!Number.isFinite(next.visionSalientGapSec)) next.visionSalientGapSec = 8
+      if (!Number.isFinite(next.visionSalientHoldSec)) next.visionSalientHoldSec = 6
+      if (next.visionAmbient === undefined) next.visionAmbient = false
+      if (!Number.isFinite(next.visionAmbientSec)) next.visionAmbientSec = 30
+      if (!Number.isFinite(next.visionAmbientAfterWakeSec)) next.visionAmbientAfterWakeSec = 6
+      if (!Number.isFinite(next.visionAmbientMaxPer10Min)) next.visionAmbientMaxPer10Min = 20
+      if (next.goreFastChannel === undefined) next.goreFastChannel = false
+      // 裁剪来源与模型写入：默认跟随旧开关，数值与 Host schema 一致。
+      if (next.videoBoxSource === undefined) next.videoBoxSource = ''
+      if (!Number.isFinite(next.captureRectModelMaxPer10Min)) next.captureRectModelMaxPer10Min = 3
+      if (!Number.isFinite(next.captureRectModelMinIoU)) next.captureRectModelMinIoU = 0.85
+      if (!Number.isFinite(next.captureRectModelMinArea)) next.captureRectModelMinArea = 0.15
+      if (!Number.isFinite(next.captureRectModelMaxArea)) next.captureRectModelMaxArea = 0.95
+      if (!Number.isFinite(next.captureRectModelAspectMin)) next.captureRectModelAspectMin = 0.5
+      if (!Number.isFinite(next.captureRectModelAspectMax)) next.captureRectModelAspectMax = 2.6
+      if (!Number.isFinite(next.captureRectModelHoldSec)) next.captureRectModelHoldSec = 300
+      if (next.captureRectModelAllowClear === undefined) next.captureRectModelAllowClear = true
+      if (!Number.isFinite(next.captureRectModelHistory)) next.captureRectModelHistory = 3
+      if (!Number.isFinite(next.captureRectModelVerifySec)) next.captureRectModelVerifySec = 15
       // Semantic memory (experiment): same defaults as the Host schema, so an
       // untouched page saves exactly what the Host would have used.
       if (next.semanticEnabled === undefined) next.semanticEnabled = false
@@ -2769,7 +3455,7 @@ window.__ModuleLoader__.load({
       if (next.semanticModelPath === undefined) next.semanticModelPath = ''
       if (!Number.isFinite(next.semanticTimeoutMs)) next.semanticTimeoutMs = 300
       if (!Number.isFinite(next.semanticServicePort)) next.semanticServicePort = 8769
-      if (!Number.isFinite(next.visionVlmPort)) next.visionVlmPort = 8768
+      if (!Number.isFinite(next.visionVlmPort)) next.visionVlmPort = 11434
       if (!Number.isFinite(next.frameHistory)) next.frameHistory = 60
       if (!Number.isFinite(next.eventCapacity)) next.eventCapacity = 500
       if (!Number.isFinite(next.keepTextEvents)) next.keepTextEvents = 200
@@ -2876,10 +3562,28 @@ window.__ModuleLoader__.load({
         if (key === 'petSplitSegments') value = clamp(Number(value), 0, 3, 3)
         if (key === 'banterPace') value = value === 'fixed' ? 'fixed' : 'adaptive'
         if (key === 'memoryFactsPerCharacter') value = clamp(Number(value), 0, 2, 2)
-        if (key === 'audioChannels' || key === 'sceneRegions' || key === 'sceneIconMap' || key === 'visionVlmModel') value = String(value ?? '')
+        if (key === 'audioChannels' || key === 'visionVlmModel') value = String(value ?? '')
         if (key === 'changeLocalCut' || key === 'changeAreaCut' || key === 'visionVlm') value = value !== false
         if (key === 'visionVlmMaxPer10Min') value = clamp(Number(value), 1, 60, 6)
         if (key === 'visionVlmPort') value = clamp(Number(value), 1024, 65535, 8768)
+        if (key === 'visionSalient' || key === 'visionAmbient' || key === 'goreFastChannel') value = value !== false
+        if (key === 'visionSalientMaxPer10Min') value = clamp(Number(value), 1, 60, 12)
+        if (key === 'visionSalientGapSec') value = clamp(Number(value), 2, 120, 8)
+        if (key === 'visionSalientHoldSec') value = clamp(Number(value), 0, 60, 6)
+        if (key === 'visionAmbientSec') value = clamp(Number(value), 10, 300, 30)
+        if (key === 'visionAmbientAfterWakeSec') value = clamp(Number(value), 0, 120, 6)
+        if (key === 'visionAmbientMaxPer10Min') value = clamp(Number(value), 1, 120, 20)
+        if (key === 'videoBoxSource') value = ['off', 'heuristic', 'model'].includes(value) ? value : ''
+        if (key === 'captureRectModelMaxPer10Min') value = clamp(Number(value), 1, 10, 3)
+        if (key === 'captureRectModelMinIoU') value = clamp(Number(value), 0.5, 0.99, 0.85)
+        if (key === 'captureRectModelMinArea') value = clamp(Number(value), 0.05, 0.5, 0.15)
+        if (key === 'captureRectModelMaxArea') value = clamp(Number(value), 0.5, 1, 0.95)
+        if (key === 'captureRectModelAspectMin') value = clamp(Number(value), 0.2, 2, 0.5)
+        if (key === 'captureRectModelAspectMax') value = clamp(Number(value), 1, 5, 2.6)
+        if (key === 'captureRectModelHoldSec') value = clamp(Number(value), 0, 600, 300)
+        if (key === 'captureRectModelAllowClear') value = value !== false
+        if (key === 'captureRectModelHistory') value = clamp(Number(value), 1, 10, 3)
+        if (key === 'captureRectModelVerifySec') value = clamp(Number(value), 0, 60, 15)
         if (key === 'semanticDedupThreshold') value = clamp(Number(value), 0.6, 0.99, 0.92)
         if (key === 'semanticDedupWindowSec') value = clamp(Number(value), 0, 3600, 600)
         if (key === 'semanticRecallThreshold') value = clamp(Number(value), 0.3, 0.95, 0.6)
@@ -2888,7 +3592,8 @@ window.__ModuleLoader__.load({
         if (key === 'semanticTimeoutMs') value = clamp(Number(value), 50, 2000, 300)
         if (key === 'semanticServicePort') value = clamp(Number(value), 1024, 65535, 8769)
         if (key === 'intervalMs') value = clamp(Number(value), 500, 60000, 1500)
-        if (key === 'changeThreshold') value = clamp(fromPercent(Number(value)), 0.001, 1, 0.03)
+        if (key === 'changeThreshold') value = clamp(Number(value), 0.001, 1, 0.03)
+        if (key === 'minGapMs') value = clamp(Number(value), 0, 600000, 3000)
         if (key === 'captureMode') value = value === 'window' ? 'window' : 'screen'
         if (key === 'windowCaptureBackend') value = value === 'wgc' ? 'wgc' : 'bitblt'
         if (key === 'windowTitle' || key === 'processName') value = String(value ?? '')
@@ -2899,7 +3604,7 @@ window.__ModuleLoader__.load({
         if (key === 'ocrEngine') value = ['windows', 'off'].includes(value) ? value : 'rapidocr'
         if (key === 'ocrLanguage') value = String(value ?? '')
         if (key === 'audioSource') value = String(value ?? '')
-        if (key === 'asrEngine') value = value === 'faster-whisper' || value === 'http-api' ? value : ''
+        if (key === 'asrEngine') value = ASR_ENGINE_OPTIONS.some(option => option.value === value) ? value : ''
         if (key === 'asrModel' || key === 'asrLanguage' || key === 'asrApiUrl') value = String(value ?? '')
         if (key === 'asrDevice') value = value === 'cpu' ? 'cpu' : 'cuda'
         if (key === 'asrComputeType') value = String(value ?? 'int8_float16')

@@ -239,3 +239,27 @@ test('illegal petBackend / standalonePort / standaloneToken are rejected with re
     host.cleanup()
   }
 })
+
+test('minGapMs is configurable, clamped, and reported as the frame throttle', async (t) => {
+  const host = harness(t, { captureMode: 'window', processName: 'msedge' })
+  try {
+    const statusBefore = await host.config.execute({ action: 'status' })
+    assert.equal(statusBefore.values.minGapMs, 3000, 'default cadence cap is 3 s')
+
+    const written = await host.config.execute({ action: 'set', minGapMs: 800 })
+    assert.equal(written.applied, true)
+    assert.equal(written.values.minGapMs, 800)
+    assert.equal(host.store.minGapMs, 800, 'the live config row carries the new value')
+    assert.deepEqual(host.writes.at(-1), ['minGapMs'])
+
+    const clampedLow = await host.config.execute({ action: 'set', minGapMs: -5 })
+    assert.equal(clampedLow.values.minGapMs, 0, '0 means no minimum gap')
+    const clampedHigh = await host.config.execute({ action: 'set', minGapMs: 999999 })
+    assert.equal(clampedHigh.values.minGapMs, 600000)
+
+    const echoed = await host.config.execute({ action: 'status' })
+    assert.equal(echoed.values.minGapMs, 600000)
+  } finally {
+    host.cleanup()
+  }
+})

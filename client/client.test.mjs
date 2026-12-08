@@ -3,12 +3,13 @@
  * enough to mount the page, assert the rendered controls, and click 保存 to see
  * the exact Host write operations. Run with ELECTRON_RUN_AS_NODE=1.
  */
+import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInThisContext } from 'node:vm'
 
 // ---------- minimal React ----------
-let hooksByDepth = []
-const depthStack = []
+const mounted = new Map()
+let visited
 let pendingEffects = []
 let scheduled = false
 let activeHooks = null
@@ -20,6 +21,12 @@ function currentHooks() {
 
 const React = {
   createElement: (...args) => ({ args }),
+  useRef(init) {
+    const hooks = currentHooks()
+    const index = hooks.index++
+    if (!(index in hooks.slots)) hooks.slots[index] = { current: init }
+    return hooks.slots[index]
+  },
   useState(init) {
     const hooks = currentHooks()
     const index = hooks.index++
@@ -39,8 +46,12 @@ const React = {
     const prev = hooks.slots[index]
     const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length
       || deps.some((dep, i) => !Object.is(dep, prev.deps[i]))
-    hooks.slots[index] = { deps }
-    if (changed) pendingEffects.push(fn)
+    if (changed) {
+      if (prev?.cleanup) prev.cleanup()
+      const slot = { deps }
+      hooks.slots[index] = slot
+      pendingEffects.push(() => { slot.cleanup = fn() })
+    }
   },
   useMemo(fn, deps) {
     const hooks = currentHooks()
@@ -53,21 +64,22 @@ const React = {
   },
 }
 
-/** Hook container for one nesting depth, created on first use and kept across passes. */
-function containerAt(depth) {
-  if (!hooksByDepth[depth]) hooksByDepth[depth] = { index: 0, slots: {} }
-  return hooksByDepth[depth]
+function unmount(path) {
+  const hooks = mounted.get(path)
+  for (const slot of Object.values(hooks.slots)) slot.cleanup?.()
+  mounted.delete(path)
 }
 
-function walk(node) {
+function walk(node, path) {
+  if (Array.isArray(node)) return node.flatMap((child, index) => walk(child, `${path}/${index}`))
   if (node === null || node === undefined || typeof node !== 'object' || !node.args) return node
   const [tag, props, ...children] = node.args
   if (typeof tag === 'function') {
-    // A component's depth stays pushed while its returned tree is walked, so
-    // children get their own depth and siblings keep separate containers.
-    const depth = depthStack.length
-    depthStack.push(depth)
-    const hooks = containerAt(depth)
+    // Categories replace component trees. Siblings must not reuse one another's state.
+    const componentPath = `${path}/${tag.name}:${props?.key ?? ''}`
+    visited.add(componentPath)
+    if (!mounted.has(componentPath)) mounted.set(componentPath, { index: 0, slots: {} })
+    const hooks = mounted.get(componentPath)
     hooks.index = 0
     const previous = activeHooks
     activeHooks = hooks
@@ -77,29 +89,22 @@ function walk(node) {
     } finally {
       activeHooks = previous
     }
-    const rendered = walk(output)
-    depthStack.pop()
-    return rendered
+    return walk(output, componentPath)
   }
-  const renderedChildren = []
-  for (const child of children) {
-    if (Array.isArray(child)) for (const item of child) renderedChildren.push(walk(item))
-    else renderedChildren.push(walk(child))
-  }
-  return { tag, props: props || {}, children: renderedChildren }
+  return { tag, props: props || {}, children: walk(children, `${path}/${tag}:${props?.key ?? ''}`) }
 }
 
 function render(factory, reset = true) {
-  // Each render() call is a fresh mount: state persists across the passes that
-  // belong to it, then the containers start clean for the next page.
+  // Reset starts a new page. Keeping the mount exercises navigation on one draft.
   if (reset) {
-    hooksByDepth = []
-    depthStack.length = 0
+    for (const path of mounted.keys()) unmount(path)
   }
   for (let pass = 0; pass < 20; pass += 1) {
     pendingEffects = []
     scheduled = false
-    const tree = walk(factory())
+    visited = new Set()
+    const tree = walk(factory(), 'root')
+    for (const path of mounted.keys()) if (!visited.has(path)) unmount(path)
     for (const effect of pendingEffects) effect()
     if (!scheduled) return tree
   }
@@ -126,6 +131,7 @@ function findAll(tree, tag, out = []) {
 }
 
 function collectText(tree, out = []) {
+  if (tree?.tag === 'style') return out
   if (typeof tree === 'string') out.push(tree)
   for (const child of (tree && tree.children) || []) collectText(child, out)
   return out
@@ -188,8 +194,9 @@ console.log('module id:', loaded.id, '| inject:', JSON.stringify(mod.inject))
 let accepted = { captureMode: 'screen', windowTitle: '', processName: '', intervalMs: 1500, changeThreshold: 0.03 }
 const writes = []
 let listeners = []
+let writable = true
 const form = {
-  getSnapshot: () => ({ status: 'ready', value: accepted, base: {}, user: {}, revision: 7, writable: true }),
+  getSnapshot: () => ({ status: 'ready', value: accepted, base: {}, user: {}, revision: 7, writable }),
   subscribe: (listener) => { listeners.push(listener); return () => { listeners = listeners.filter(l => l !== listener) } },
   mutate: async (ops) => {
     writes.push(ops)
@@ -212,28 +219,104 @@ console.log('registrations:', registrations.map(r => r.options.name + '#' + (r.o
 
 // ---------- mount the Plugins tab page ----------
 const tab = registrations.find(r => r.options.name === 'plugins.tab')
-const tree = render(() => tab.component())
+const categories = ['常用设置', '画面与字幕', '声音与转写', '提醒与桌宠', '记忆与回看', '恐怖解谜', '环境自检']
+const tabTree = () => render(() => tab.component(), false)
 
-console.log('title present:', collectText(tree).includes('肥鱼实况'))
-console.log('mode buttons:', ['全屏', '窗口区域', '指定窗口（WGC）'].map(l => !!find(tree, 'button', l)).join(','))
-console.log('field inputs:', findAll(tree, 'input').length)
+function button(page, label) {
+  const node = findAll(page, 'button').find((item) => collectText(item).includes(label))
+  assert.ok(node, `missing button ${label}`)
+  return node
+}
+
+function openCategory(label, page = tabTree()) {
+  button(page, label).props.onClick()
+  const next = tabTree()
+  assert.equal(button(next, label).props['aria-current'], 'page', `active category ${label}`)
+  return next
+}
+
+function namedElement(tree, tag, label) {
+  const node = findAll(tree, tag).find((item) => item.props['aria-label'] === label)
+  assert.ok(node, `missing ${tag} with accessible name ${label}`)
+  return node
+}
+
+function regionGroup(page, label) {
+  const group = namedElement(page, 'div', label)
+  assert.equal(group.props.role, 'group')
+  return group
+}
+
+function openRegion(page, label) {
+  const open = button(regionGroup(page, label), '编辑区域')
+  assert.ok(!open.props.disabled, `${label} should open for editing`)
+  open.props.onClick()
+  return regionGroup(tabTree(), label)
+}
+
+function regionCoordinates(group, unit) {
+  return ['左边距', '上边距', '宽度', '高度'].map((name) => {
+    const field = namedElement(group, 'input', `${name}（${unit}）`)
+    assert.equal(field.props.type, 'number')
+    assert.notEqual(String(field.props.value), '', `${name} should have a value`)
+    return Number(field.props.value)
+  })
+}
+
+function dragRegion(group, start, end) {
+  const board = regionGroup(group, '区域画板')
+  const currentTarget = {
+    getBoundingClientRect: () => ({ left: 40, top: 30, width: 400, height: 200 }),
+    setPointerCapture() {},
+    releasePointerCapture() {},
+  }
+  const pointer = ([clientX, clientY]) => ({ currentTarget, clientX, clientY, pointerId: 1, button: 0, preventDefault() {} })
+  board.props.onPointerDown(pointer(start))
+  board.props.onPointerMove(pointer(end))
+  board.props.onPointerUp(pointer(end))
+}
+
+function checkbox(page, label) {
+  const control = findAll(page, 'label').filter((item) => collectText(item).includes(label))
+    .flatMap((item) => findAll(item, 'input')).find((item) => item.props.type === 'checkbox')
+  assert.ok(control, `missing checkbox ${label}`)
+  return control
+}
+
+const tree = render(() => tab.component())
+assert.ok(collectText(tree).includes('肥鱼实况'))
+assert.ok(collectText(tree).includes('全屏'))
+button(tree, '更改来源')
+assert.equal(find(tree, 'button', '窗口区域'), null)
 
 // Row-config entry point renders the same fields from the host-supplied form.
 const rowReg = registrations.find(r => r.options.name === 'plugins.row.config')
 const rowTree = render(() => rowReg.component({ view: 'page', form: { state: form.getSnapshot(), mutate: (ops) => form.mutate(ops) } }))
-console.log('row page inputs:', findAll(rowTree, 'input').length)
-console.log('row page save button:', !!find(rowTree, 'button', '保存'))
+button(rowTree, '保存')
 
 // Settings section entry point renders too.
 const settingsReg = registrations.find(r => r.options.name === 'settings.section')
 const settingsTree = render(() => settingsReg.component({}))
-console.log('settings page title:', collectText(settingsTree).includes('肥鱼实况'))
+assert.ok(collectText(settingsTree).includes('肥鱼实况'))
+for (const page of [tree, rowTree, settingsTree]) {
+  for (const name of categories) button(page, name)
+  assert.equal(button(page, '常用设置').props['aria-current'], 'page')
+  assert.ok(findAll(page, 'input').some((item) => item.props.type === 'search'))
+  button(page, '撤销修改')
+  checkbox(page, '读取画面文字')
+  checkbox(page, '画面变化时唤醒我')
+}
 
+// Continue on a single mounted Plugins tab after inspecting the other entry points.
+render(() => tab.component())
 // The target list arrives asynchronously; pump once more after it resolves and
 // assert the dropdowns actually offer the open windows. Window pickers only
 // render in window mode now, so switch modes first.
 await new Promise((resolve) => setTimeout(resolve, 10))
-const loadedTree = render(() => tab.component(), false)
+button(tabTree(), '更改来源').props.onClick()
+const loadedTree = tabTree()
+assert.equal(button(loadedTree, '画面与字幕').props['aria-current'], 'page')
+for (const label of ['全屏', '窗口区域', '指定窗口（WGC）']) button(loadedTree, label)
 const screenModeSelects = findAll(loadedTree, 'select').length
 const modeButton = find(loadedTree, 'button', '窗口区域')
 if (!modeButton) throw new Error('mode switch button not found')
@@ -241,13 +324,13 @@ modeButton.props.onClick()
 const windowTree = render(() => tab.component(), false)
 const selects = findAll(windowTree, 'select')
 const optionLabels = selects.flatMap(select => (select.children || []).filter(child => child && child.tag === 'option').map(option => (option.children || [])[0]))
-console.log('selects in screen mode:', screenModeSelects, '| in window mode:', selects.length)
-console.log('title option present:', optionLabels.some(label => label === 'Rusty Lake: Roots'))
-console.log('escaped exact-match value:', selects[0] && selects[0].children.some(option => option.props && option.props.value === 'The Room \\(2020\\)'))
+assert.ok(selects.length >= screenModeSelects + 2, 'window mode adds title and process pickers')
+assert.ok(optionLabels.includes('Rusty Lake: Roots'))
+assert.ok(selects.some((select) => select.children.some((option) => option?.props?.value === 'The Room \\(2020\\)')))
 const processPresent = optionLabels.some(label => typeof label === 'string' && label.startsWith('RustyLake.exe'))
 console.log('process option present:', processPresent)
 if (!processPresent) throw new Error('process option missing or not prefixed with its exe name')
-console.log('refresh control:', collectText(windowTree).some(text => typeof text === 'string' && text.includes('刷新窗口')))
+button(windowTree, '刷新窗口')
 const badges = findAll(windowTree, 'span').filter(node => (node.children || []).some(child => child === '?'))
 console.log('hint badges:', badges.length)
 console.log('hint text length (should be small):', collectText(windowTree).filter(t => typeof t === 'string').join('').length)
@@ -263,7 +346,7 @@ if (!gatedWindow || gatedWindow.props.disabled === true) throw new Error('window
 if (!textIncludes(loadedTree, '未安装窗口采集组件')) throw new Error('disabled WGC option must explain why')
 
 // 保留档位：默认「自定义」暴露四个数值；选中档位后换成 Host 换算的摘要。
-const retentionCustomTree = render(() => tab.component(), false)
+const retentionCustomTree = openCategory('记忆与回看')
 const customShowsNumbers = collectText(retentionCustomTree).includes('磁盘保留帧数')
 accepted = { ...accepted, retentionPreset: '60m' }
 for (const listener of listeners) listener()
@@ -274,13 +357,19 @@ const tierShowsSummary = tierText.includes('保留时长') && tierText.includes(
 accepted = { ...accepted, retentionPreset: 'custom' }
 for (const listener of listeners) listener()
 const backToCustom = collectText(render(() => tab.component(), false)).includes('磁盘保留帧数')
-const sectionTitles = ['画面与采样', '非文字画面（可选）', '恐怖解谜扩展', '画面文字（OCR）', '声音与语音（ASR）', '唤醒与提醒', '剧情记忆', '语义记忆（实验）', '缓存与保留', '桌宠与吐槽', '环境自检']
-const sections = sectionTitles.map(label => collectText(tierTree).includes(label))
-const boxes = findAll(tierTree, 'section').length
-console.log('custom numbers:', customShowsNumbers, '| tier hides them:', tierHidesNumbers, '| summary:', tierShowsSummary, '| back to custom:', backToCustom, '| sections:', sections.join(','), '| boxes:', boxes)
 if (!customShowsNumbers || !tierHidesNumbers || !tierShowsSummary || !backToCustom) throw new Error('retention tier gating failed')
-if (sections.some(present => !present)) throw new Error('section headers missing')
-if (boxes !== sectionTitles.length) throw new Error(`expected ${sectionTitles.length} section boxes, got ${boxes}`)
+
+// Use a field from each panel to distinguish mounted controls from persistent navigation.
+const panelFields = {
+  '画面与字幕': '采样间隔（毫秒）', '声音与转写': '把语音转成文字', '提醒与桌宠': '显示在哪',
+  '记忆与回看': '启用语义去重与召回', '恐怖解谜': '开启恐怖解谜扩展', '环境自检': '开始检测',
+}
+for (const category of categories) {
+  const panel = openCategory(category)
+  for (const [owner, label] of Object.entries(panelFields)) {
+    assert.equal(collectText(panel).includes(label), owner === category, `${category} mounting ${label}`)
+  }
+}
 
 // 唤醒提示词预设：预览框显示 Host 现算的指令，自定义才出现可编辑框。
 accepted = {
@@ -290,8 +379,9 @@ accepted = {
   useCustomWakePrompt: false,
 }
 for (const listener of listeners) listener()
+openCategory('提醒与桌宠')
 await new Promise((resolve) => setTimeout(resolve, 10))
-const wakeTree = render(() => tab.component(), false)
+const wakeTree = tabTree()
 const buddyButton = find(wakeTree, 'button', '搭子')
 const narratorButton = find(wakeTree, 'button', '解说员')
 const customButton = find(wakeTree, 'button', '自定义')
@@ -313,7 +403,7 @@ const customPreview = findAll(render(() => tab.component(), false), 'textarea')
 if (!customPreview || customPreview.props.value !== hostWakePrompt({ preset: 'custom', custom: '只说这类改动。' })) {
   throw new Error('custom preview is not the Host answer: ' + JSON.stringify(customPreview && customPreview.props.value))
 }
-narratorButton.props.onClick()
+button(tabTree(), '解说员').props.onClick()
 render(() => tab.component(), false)
 await new Promise((resolve) => setTimeout(resolve, 10))
 const narratorPreview = findAll(render(() => tab.component(), false), 'textarea')
@@ -329,14 +419,14 @@ accepted = { ...accepted, wakePromptPreset: undefined, useCustomWakePrompt: true
 for (const listener of listeners) listener()
 // Mount a fresh legacy profile: pending unsaved narrator edits from the
 // preceding check intentionally survive host revisions on the same mount.
-const legacyWakeTree = render(() => tab.component())
+const legacyWakeTree = openCategory('提醒与桌宠', render(() => tab.component()))
 const legacyEditor = findAll(legacyWakeTree, 'textarea').find(node => node.props && node.props.readOnly !== true)
 if (!legacyEditor) throw new Error('legacy custom wake prompt migration failed')
 
 // 最短提醒间隔：清空后不能被自动填回 45，空 = 0。
 accepted = { ...accepted, autoNotify: true, notifyMinGapMs: 45000, useCustomWakePrompt: false }
 for (const listener of listeners) listener()
-const gapTree = render(() => tab.component(), false)
+const gapTree = openCategory('常用设置')
 const gapInput = findAll(gapTree, 'input').find(node => node.props && node.props.type === 'number' && node.props.max === 3600)
 if (!gapInput) throw new Error('notify gap input not found')
 const gapBefore = gapInput.props.value
@@ -352,19 +442,16 @@ if (!saveButton || saveButton.props.disabled) throw new Error('clearing the gap 
 // OCR / ASR 是两个开关，关掉后细节卡片收起。
 accepted = { ...accepted, ocrEngine: 'rapidocr', asrEngine: '' }
 for (const listener of listeners) listener()
-const cardsTree = render(() => tab.component(), false)
-const ocrLabel = findAll(cardsTree, 'label').find(node => collectText(node).includes('读取画面文字'))
-const asrLabel = findAll(cardsTree, 'label').find(node => collectText(node).includes('把语音转成文字'))
-if (!ocrLabel || !asrLabel) throw new Error('OCR/ASR toggles missing')
-const ocrBox = findAll(ocrLabel, 'input')[0]
-const asrBox = findAll(asrLabel, 'input')[0]
-console.log('ocr on:', ocrBox.props.checked, '| ocr card:', collectText(cardsTree).includes('识别引擎'), '| asr card:', collectText(cardsTree).includes('转写引擎'))
+const pictureTree = openCategory('画面与字幕')
+const ocrBox = checkbox(pictureTree, '读取画面文字')
 if (ocrBox.props.checked !== true) throw new Error('OCR should start enabled')
-if (!collectText(cardsTree).includes('识别引擎')) throw new Error('OCR card should show while on')
-if (collectText(cardsTree).includes('转写引擎')) throw new Error('ASR card should hide while off')
-
+if (!collectText(pictureTree).includes('识别引擎')) throw new Error('OCR card should show while on')
 ocrBox.props.onChange({ target: { checked: false } })
-const ocrOffTree = render(() => tab.component(), false)
+const ocrOffTree = tabTree()
+const audioTree = openCategory('声音与转写')
+const asrBox = checkbox(audioTree, '把语音转成文字')
+assert.equal(asrBox.props.checked, false)
+if (collectText(audioTree).includes('转写引擎')) throw new Error('ASR card should hide while off')
 asrBox.props.onChange({ target: { checked: true } })
 const asrOnTree = render(() => tab.component(), false)
 console.log('ocr off -> card gone:', !collectText(ocrOffTree).includes('识别引擎'), '| asr on -> card:', collectText(asrOnTree).includes('转写引擎'))
@@ -376,7 +463,7 @@ if (!asrQualityText.includes('当前视频独立热词') || !asrQualityText.incl
 // 吐槽指令：宠物后端起用后才有这一组；开吐槽模式、再开自定义，指令框才出现。
 accepted = { ...accepted, petBackend: 'dsh-pet', banterMode: 'lines', useCustomBanterPrompt: false }
 for (const listener of listeners) listener()
-const banterTree = render(() => tab.component(), false)
+const banterTree = openCategory('提醒与桌宠')
 const hasBanterToggle = collectText(banterTree).includes('使用自定义指令')
 const isBanterEditor = (node) => node.props.readOnly !== true
 const banterBoxHidden = findAll(banterTree, 'textarea').filter(isBanterEditor).length === 0
@@ -404,7 +491,7 @@ if (!noScoreInput || !scoreInput) throw new Error('banter threshold gating faile
 // 记忆分组：打开文件夹的按钮只在记忆开着时出现。
 accepted = { ...accepted, memoryEnabled: true }
 for (const listener of listeners) listener()
-const memoryCardTree = render(() => tab.component(), false)
+const memoryCardTree = openCategory('记忆与回看')
 const openButton = find(memoryCardTree, 'button', '打开当前空间')
 const openRootButton = find(memoryCardTree, 'button', '打开记忆库')
 if (!openRootButton) throw new Error('memory root button missing')
@@ -416,22 +503,34 @@ console.log('open memory button:', !!openButton, '| hidden when off:', !openButt
 if (!openButton) throw new Error('open-memory button missing')
 if (openButtonOff) throw new Error('open-memory button should hide with memory off')
 
-accepted = { ...accepted, petBackend: 'dsh-pet', banterMode: 'facts', hudRect: '0,0,800,180', banterShadow: true, trustAudioSource: false }
-const factsTree = render(() => tab.component())
+accepted = { ...accepted, petBackend: 'dsh-pet', banterMode: 'facts', hudRect: '17,29,811,183', banterShadow: true, trustAudioSource: false }
+const factsTree = openCategory('提醒与桌宠', render(() => tab.component()))
 const factsLabels = collectText(factsTree)
-if (!factsLabels.includes('HUD 区域') || !factsLabels.includes('影子验证') || !factsLabels.includes('使用此音源作为素材')) {
-  throw new Error('fact-mode settings missing')
-}
-if (!findAll(factsTree, 'input').some((node) => node.props.value === '0,0,800,180')) throw new Error('HUD crop was not read back')
+assert.ok(factsLabels.includes('影子验证'))
+const hudSummary = collectText(regionGroup(factsTree, 'HUD 区域')).join(' ')
+assert.match(hudSummary, /811\s*px.*183\s*px/, 'stored pixel size is visible before opening the picker')
+const hudEditor = openRegion(factsTree, 'HUD 区域')
+assert.deepEqual(regionCoordinates(hudEditor, '像素'), [17, 29, 811, 183], 'open a legacy pixel crop')
+namedElement(hudEditor, 'input', '宽度（像素）').props.onChange({ target: { value: '512' } })
+button(regionGroup(tabTree(), 'HUD 区域'), '取消').props.onClick()
+assert.match(collectText(regionGroup(tabTree(), 'HUD 区域')).join(' '), /811\s*px/)
+assert.equal(button(tabTree(), '保存').props.disabled, true, 'cancelling a local crop edit keeps the draft clean')
+assert.ok(collectText(openCategory('声音与转写')).includes('使用此音源作为素材'))
 // 2026-12-07 新增的可调项必须真的出现在页面上，并且保存时写回 Host。
 // 「节奏」只在按台词吐槽时出现，先切回该模式再断言。
 accepted = { ...accepted, banterMode: 'lines', memoryEnabled: true }
 for (const listener of listeners) listener()
-const tuningTree = render(() => tab.component())
-for (const label of ['长回复拆条', '节奏', '人物事实条数', '多通道（实验）', '局部突变也唤醒', '面积变化也唤醒', '场景区域', '图标替换', '小 VLM 描述']) {
-  if (!textIncludes(tuningTree, label)) throw new Error('config page is missing: ' + label)
+render(() => tab.component())
+for (const [category, labels] of Object.entries({
+  '提醒与桌宠': ['长回复拆条', '节奏'],
+  '记忆与回看': ['人物事实条数'],
+  '声音与转写': ['多通道（实验）'],
+  '画面与字幕': ['局部突变也唤醒', '面积变化也唤醒', '小 VLM 描述'],
+})) {
+  const tuningTree = openCategory(category)
+  for (const label of labels) assert.ok(textIncludes(tuningTree, label), `missing ${label} in ${category}`)
 }
-const visionToggle = findAll(tuningTree, 'label').find((node) => collectText(node).includes('启用小 VLM'))
+const visionToggle = findAll(tabTree(), 'label').find((node) => collectText(node).includes('启用小 VLM'))
 if (!visionToggle) throw new Error('vision toggle missing')
 findAll(visionToggle, 'input')[0].props.onChange({ target: { checked: true } })
 const visionTree = render(() => tab.component(), false)
@@ -455,7 +554,7 @@ wgcFixture = { backend: 'wgc', available: false, code: 'helper_missing', reason:
 accepted = { captureMode: 'screen', windowTitle: '', processName: 'msedge', intervalMs: 1500, changeThreshold: 0.03 }
 for (const listener of listeners) listener()
 render(() => tab.component())
-const legacyTree = render(() => tab.component(), false)
+const legacyTree = openCategory('画面与字幕')
 const legacyWindowButton = find(legacyTree, 'button', '窗口区域')
 if (!legacyWindowButton || legacyWindowButton.props.disabled) throw new Error('window capture must be selectable from a legacy config')
 legacyWindowButton.props.onClick()
@@ -480,7 +579,7 @@ accepted = { captureMode: 'screen', windowTitle: '', processName: 'msedge', inte
 for (const listener of listeners) listener()
 render(() => tab.component())
 await new Promise((resolve) => setTimeout(resolve, 10))
-const availableTree = render(() => tab.component(), false)
+const availableTree = openCategory('画面与字幕')
 const readyWgc = find(availableTree, 'button', '指定窗口（WGC）')
 const readyWindow = find(availableTree, 'button', '窗口区域')
 console.log('wgc available:', readyWgc && readyWgc.props.disabled !== true,
@@ -523,7 +622,10 @@ if (!afterSaveButton || afterSaveButton.props.disabled !== true) throw new Error
 // 重新加载：两字段都要回显成第三项，且页面不应因此变脏。
 accepted = { ...accepted, captureMode: 'window', windowCaptureBackend: 'wgc' }
 for (const listener of listeners) listener()
-const echoedTree = render(() => tab.component())
+const commonSource = render(() => tab.component())
+assert.ok(textIncludes(commonSource, '指定窗口（WGC） · msedge'))
+for (const label of ['指定窗口（WGC）', '刷新窗口', '预览当前帧']) assert.equal(find(commonSource, 'button', label), null)
+const echoedTree = openCategory('画面与字幕', commonSource)
 const echoedWgc = find(echoedTree, 'button', '指定窗口（WGC）')
 const echoedSave = find(echoedTree, 'button', '保存')
 console.log('echoed wgc selected:', echoedWgc && echoedWgc.props['aria-checked'] === true,
@@ -552,7 +654,7 @@ wgcFixture = { backend: 'wgc', available: false, code: 'helper_missing', reason:
 accepted = { captureMode: 'screen', windowTitle: '', processName: 'msedge', petBackend: 'off' }
 for (const listener of listeners) listener()
 render(() => tab.component())
-const petTree = render(() => tab.component(), false)
+const petTree = openCategory('提醒与桌宠')
 const petSelect = findAll(petTree, 'select').find((node) => collectText(node).includes('独立桌宠（standalone-pet）'))
 if (!petSelect) throw new Error('standalone pet backend option missing')
 const petOptionValues = (petSelect.children || [])
@@ -599,3 +701,381 @@ if (petOps.some((op) => op.path[0] === 'standalonePort' || op.path[0] === 'stand
   throw new Error('default standalone fields must not be written by switching the backend')
 }
 console.log('CLIENT STANDALONE RENDER OK')
+
+// Search includes field-level matches while their parent switches are off.
+accepted = { ocrEngine: 'rapidocr', asrEngine: '', petBackend: 'off', autoNotify: true, notifyMinGapMs: 45000 }
+render(() => tab.component())
+function searchFor(query) {
+  const search = findAll(tabTree(), 'input').find((node) => node.props.type === 'search')
+  assert.ok(search, 'settings search input')
+  search.props.onChange({ target: { value: query } })
+  return tabTree()
+}
+assert.equal(button(tabTree(), '保存').props.disabled, true, 'legacy profile starts with a clean draft')
+const writesBeforeSearch = writes.length
+const hotwordResults = searchFor('热词')
+assert.notEqual(button(hotwordResults, '热词'), button(hotwordResults, '按视频保存热词'))
+const tokenResults = searchFor('配对令牌')
+const tokenResult = button(tokenResults, '配对令牌')
+assert.ok(textIncludes(tokenResult, '提醒与桌宠') && textIncludes(tokenResult, '独立桌宠'))
+tokenResult.props.onClick()
+const tokenDestination = tabTree()
+assert.equal(button(tokenDestination, '提醒与桌宠').props['aria-current'], 'page')
+assert.ok(textIncludes(tokenDestination, '配对令牌'))
+assert.ok(textIncludes(tokenDestination, '独立桌宠'))
+assert.ok(findAll(tokenDestination, 'input').every((item) => item.props.type !== 'password'))
+const samplingResults = searchFor('采样间隔')
+button(samplingResults, '采样间隔（毫秒）').props.onClick()
+assert.equal(button(tabTree(), '画面与字幕').props['aria-current'], 'page')
+assert.ok(collectText(tabTree()).includes('采样间隔（毫秒）'))
+assert.equal(writes.length, writesBeforeSearch)
+
+// Edit through the common page, read the same fields in their full panels,
+// and select a separate ASR engine. A third panel owns neither set of edits.
+function gapSeconds(page) {
+  const input = findAll(page, 'input').find((node) => node.props.type === 'number' && node.props.max === 3600)
+  assert.ok(input, 'minimum notification interval')
+  return input
+}
+function asrEngineSelect(page) {
+  const select = findAll(page, 'select').find((node) => findAll(node, 'option').some((option) => option.props.value === 'dsh-speech'))
+  assert.ok(select, 'ASR engine selection')
+  return select
+}
+function editAcrossCategories() {
+  const common = openCategory('常用设置')
+  checkbox(common, '读取画面文字').props.onChange({ target: { checked: false } })
+  gapSeconds(tabTree()).props.onChange({ target: { value: '12' } })
+  assert.equal(checkbox(openCategory('画面与字幕'), '读取画面文字').props.checked, false)
+  assert.equal(gapSeconds(openCategory('提醒与桌宠')).props.value, '12')
+  checkbox(openCategory('声音与转写'), '把语音转成文字').props.onChange({ target: { checked: true } })
+  asrEngineSelect(tabTree()).props.onChange({ target: { value: 'dsh-speech' } })
+  const other = openCategory('记忆与回看')
+  assert.equal(button(other, '保存').props.disabled, false)
+  assert.equal(button(other, '撤销修改').props.disabled, false)
+  return other
+}
+const beforeDraft = writes.length
+button(editAcrossCategories(), '撤销修改').props.onClick()
+assert.equal(button(tabTree(), '保存').props.disabled, true)
+assert.equal(checkbox(openCategory('画面与字幕'), '读取画面文字').props.checked, true)
+assert.equal(gapSeconds(openCategory('常用设置')).props.value, '45')
+assert.equal(checkbox(openCategory('声音与转写'), '把语音转成文字').props.checked, false)
+assert.equal(writes.length, beforeDraft, 'navigation and undo must not submit edits')
+
+await button(editAcrossCategories(), '保存').props.onClick()
+assert.equal(writes.length, beforeDraft + 1, 'one Host mutation for all three edited fields')
+assert.deepEqual([...writes[beforeDraft]].sort((a, b) => a.path[0].localeCompare(b.path[0])), [
+  { op: 'set', path: ['asrEngine'], value: 'dsh-speech' },
+  { op: 'set', path: ['notifyMinGapMs'], value: 12000 },
+  { op: 'set', path: ['ocrEngine'], value: 'off' },
+])
+assert.equal(button(tabTree(), '撤销修改').props.disabled, true)
+const reloaded = render(() => tab.component())
+assert.equal(checkbox(reloaded, '读取画面文字').props.checked, false)
+assert.equal(gapSeconds(reloaded).props.value, '12')
+assert.equal(asrEngineSelect(openCategory('声音与转写')).props.value, 'dsh-speech')
+assert.equal(button(tabTree(), '保存').props.disabled, true)
+console.log('CLIENT FIELD SEARCH AND SHARED DRAFT OK')
+
+accepted = { captureMode: 'screen', changeThreshold: 0.03, petBackend: 'dsh-pet', banterMode: 'lines' }
+render(() => tab.component())
+const sensitivity = findAll(openCategory('画面与字幕'), 'input').find(node => node.props.min === 0.1 && node.props.max === 100)
+assert.equal(sensitivity.props.value, '3')
+sensitivity.props.onChange({ target: { value: '4.5' } })
+checkbox(openCategory('提醒与桌宠'), '使用自定义指令').props.onChange({ target: { checked: true } })
+assert.ok(collectText(tabTree()).includes('吐槽指令'))
+await button(tabTree(), '保存').props.onClick()
+assert.deepEqual(writes.at(-1), [
+  { op: 'set', path: ['changeThreshold'], value: 0.045 },
+  { op: 'set', path: ['useCustomBanterPrompt'], value: true },
+])
+
+// Existing scene rectangles stay on the Host after their editor is hidden.
+const legacyRegions = JSON.stringify({
+  hud: [0.05, 0, 0.5, 0.15],
+  inventory: '0.1,0.5,0.25,0.4',
+  map: { x: 0.7, y: 0.6, w: 0.2, h: 0.3 },
+  extra: { name: '二周目' },
+})
+const legacyIconMap = '{"@key":"钥匙"}'
+accepted = { gameMode: 'horror-puzzle', puzzleClueRegion: 'full', sceneRegions: legacyRegions, sceneIconMap: legacyIconMap, visionVlm: true, visionVlmModel: 'qwen3-vl:2b-instruct' }
+render(() => tab.component())
+const scenePage = openCategory('画面与字幕')
+const hiddenLabels = ['场景区域', '状态栏', '物品栏', '地图', '图标替换']
+for (const label of hiddenLabels) {
+  assert.equal(collectText(scenePage).includes(label), false, `hidden scene editor label: ${label}`)
+  const results = searchFor(label)
+  assert.equal(findAll(results, 'button').some(item => collectText(item).includes(label)), false, `hidden search result: ${label}`)
+}
+button(searchFor('小 VLM 描述'), '小 VLM 描述')
+assert.ok(textIncludes(scenePage, '本机 Ollama'))
+assert.deepEqual(findAll(scenePage, 'datalist')[0].children.map(option => option.props.value), ['qwen3.5:0.8b', 'qwen3-vl:2b-instruct'])
+assert.equal(button(tabTree(), '保存').props.disabled, true)
+
+const clueLabel = '线索识别区域'
+for (const [from, to, spec] of [['整帧', '字幕带', 'band'], ['字幕带', '整帧', 'full']]) {
+  const before = writes.length
+  const clue = openRegion(openCategory('恐怖解谜'), clueLabel)
+  assert.equal(button(clue, from).props['aria-pressed'], true)
+  button(clue, to).props.onClick()
+  const chosen = regionGroup(tabTree(), clueLabel)
+  assert.equal(button(chosen, to).props['aria-pressed'], true)
+  assert.equal(button(tabTree(), '保存').props.disabled, true)
+  button(chosen, '应用区域').props.onClick()
+  assert.equal(writes.length, before)
+  await button(openCategory('常用设置'), '保存').props.onClick()
+  assert.deepEqual(writes.slice(before), [[{ op: 'set', path: ['puzzleClueRegion'], value: spec }]])
+}
+
+const clue = openRegion(openCategory('恐怖解谜'), clueLabel)
+assert.equal(regionGroup(clue, '区域画板').props['aria-disabled'], true)
+dragRegion(clue, [340, 180], [140, 80])
+assert.equal(button(regionGroup(tabTree(), clueLabel), '整帧').props['aria-pressed'], true, 'pixel drag needs an image size')
+const reference = namedElement(clue, 'input', '选择本地截图')
+assert.equal(reference.props.type, 'file')
+reference.props.onChange({ target: { files: [new Blob([], { type: 'image/png' })] } })
+const image = find(regionGroup(tabTree(), clueLabel), 'img')
+assert.ok(image, 'local reference image preview')
+image.props.onLoad({ currentTarget: { naturalWidth: 1600, naturalHeight: 800 } })
+const withReference = regionGroup(tabTree(), clueLabel)
+assert.equal(regionGroup(withReference, '区域画板').props['aria-disabled'], false)
+// The displayed 400×200 board is offset by (40,30) and scaled down fourfold.
+dragRegion(withReference, [340, 180], [140, 80])
+const drawnClue = regionGroup(tabTree(), clueLabel)
+assert.deepEqual(regionCoordinates(drawnClue, '像素'), [400, 200, 800, 400])
+const widthField = namedElement(drawnClue, 'input', '宽度（像素）')
+widthField.props.onChange({ target: { value: '1201' } })
+const overflow = regionGroup(tabTree(), clueLabel)
+assert.equal(button(overflow, '应用区域').props.disabled, true, 'reject a rectangle one pixel beyond the source image')
+assert.equal(button(tabTree(), '保存').props.disabled, true)
+namedElement(overflow, 'input', '宽度（像素）').props.onChange({ target: { value: '1200' } })
+const rightEdge = regionGroup(tabTree(), clueLabel)
+assert.equal(button(rightEdge, '应用区域').props.disabled, false, 'allow a rectangle ending at the last column')
+button(rightEdge, '应用区域').props.onClick()
+const beforeClueSave = writes.length
+await button(openCategory('画面与字幕'), '保存').props.onClick()
+assert.deepEqual(writes.slice(beforeClueSave), [[{ op: 'set', path: ['puzzleClueRegion'], value: '400,200,1200,400' }]])
+assert.equal(accepted.sceneRegions, legacyRegions, 'saving other settings preserves the legacy scene configuration')
+assert.equal(accepted.sceneIconMap, legacyIconMap, 'saving other settings preserves the legacy icon map')
+
+// A read-only Host snapshot must gate the region controls through the normal settings entry point.
+accepted = { ...accepted, captureMode: 'window', processName: 'test.exe', petBackend: 'dsh-pet', banterMode: 'facts' }
+writable = false
+render(() => tab.component())
+for (const [category, labels] of [
+  ['画面与字幕', ['手动裁剪区域']],
+  ['提醒与桌宠', ['HUD 区域']], ['恐怖解谜', [clueLabel]],
+]) {
+  const readOnly = openCategory(category)
+  for (const label of labels) {
+    assert.equal(button(regionGroup(readOnly, label), '编辑区域').props.disabled, true, `read-only ${label}`)
+  }
+}
+writable = true
+
+// A pasted image must use the same native-size conversion as a chosen file.
+accepted = { captureMode: 'window', processName: 'game', captureRect: '80,40,320,160' }
+render(() => tab.component())
+const cropLabel = '手动裁剪区域'
+const cropEditor = openRegion(openCategory('画面与字幕'), cropLabel)
+const clipImage = new Blob([], { type: 'image/png' })
+let pasteHandled = false
+namedElement(cropEditor, 'dialog', cropLabel).props.onPaste({
+  clipboardData: { items: [{ kind: 'file', type: clipImage.type, getAsFile: () => clipImage }] },
+  preventDefault() { pasteHandled = true },
+})
+assert.equal(pasteHandled, true)
+find(regionGroup(tabTree(), cropLabel), 'img').props.onLoad({ currentTarget: { naturalWidth: 800, naturalHeight: 400 } })
+namedElement(regionGroup(tabTree(), cropLabel), 'select', '坐标单位').props.onChange({ target: { value: 'fraction' } })
+assert.deepEqual(regionCoordinates(regionGroup(tabTree(), cropLabel), '比例'), [0.1, 0.1, 0.4, 0.4])
+namedElement(regionGroup(tabTree(), cropLabel), 'dialog', cropLabel).props.onCancel({ preventDefault() {} })
+assert.equal(button(tabTree(), '保存').props.disabled, true, 'cancel a converted crop without writing it')
+
+// A manual preview must go through the settings page's real picker and save controls.
+async function testWindowPreview() {
+  const saved = {
+    windowTitle: 'Rusty Lake: Roots', processName: 'RustyLake.exe', windowCaptureBackend: 'bitblt',
+    captureRect: '160,80,480,240', autoVideoBox: false,
+  }
+  const draft = {
+    ...saved, windowTitle: 'The Room \\(2020\\)', processName: 'TheRoom.exe', windowCaptureBackend: 'wgc',
+    captureRect: '240,80,480,240', autoVideoBox: true,
+  }
+  const frame = {
+    image: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==',
+    width: 1600, height: 800, title: 'Rusty Lake: Roots', processName: saved.processName, backend: 'bitblt',
+    sampledAt: Date.UTC(2026, 11, 7, 12), crop: [160, 80, 480, 240], cropSource: 'manual',
+  }
+  const draftFrame = {
+    ...frame, image: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==',
+    title: 'The Room (2020)', processName: draft.processName, backend: 'wgc',
+    crop: [80, 160, 800, 400], cropSource: 'auto',
+  }
+  const response = (data, status = 200) => ({ ok: status === 200, status, json: async () => data })
+  const requests = []
+  const previewReplies = []
+  let watchReply = response({ running: true })
+  const mockFetch = globalThis.fetch
+  const path = '/dsh-game-companion/window-preview'
+  const watchPath = '/dsh-game-companion/watch-state'
+  globalThis.fetch = async (url, options = {}) => {
+    const pathname = new URL(url, 'http://test.invalid').pathname
+    requests.push({ pathname, options })
+    if (pathname === path) return new Promise(resolve => previewReplies.push(resolve))
+    if (pathname === watchPath) return watchReply
+    return mockFetch(url, options)
+  }
+  const nextTurn = () => new Promise(resolve => setImmediate(resolve))
+  const previewImage = page => findAll(page, 'img').find(img => img.props.alt === '当前窗口预览')
+  function assertNoFrame(page) {
+    assert.equal(previewImage(page), undefined, 'a stale frame must disappear')
+    assert.equal(find(page, 'button', '用此帧框选区域'), null, 'a stale frame must not be offered for cropping')
+  }
+  let clicks = 0
+  function requestPreview(expected) {
+    const action = button(tabTree(), '预览当前帧')
+    assert.ok(!action.props.disabled)
+    action.props.onClick()
+    ++clicks
+    const previewRequests = requests.filter(item => item.pathname === path)
+    assert.equal(previewRequests.length, clicks, 'exactly one request per intentional preview click')
+    const { options } = previewRequests.at(-1)
+    assert.equal(options.method, 'POST')
+    const headers = new Headers(options.headers)
+    assert.equal(headers.get('X-FGC-Preview'), '1')
+    assert.match(headers.get('Content-Type') || '', /^application\/json\b/i)
+    assert.deepEqual(JSON.parse(options.body), expected)
+    assert.equal(button(tabTree(), '正在取帧…').props.disabled, true)
+    assertNoFrame(tabTree())
+    return previewReplies.shift()
+  }
+  async function showPreview(expected, result) {
+    requestPreview(expected)(response(result))
+    await nextTurn()
+    const page = tabTree()
+    assert.equal(previewImage(page)?.props.src, result.image)
+    const figure = find(page, 'figure')
+    const caption = collectText(find(figure, 'figcaption')).join(' ')
+    for (const field of [result.title, result.processName, result.backend.toUpperCase(),
+      `${result.width} × ${result.height} px`, new Date(result.sampledAt).toLocaleTimeString()]) {
+      assert.ok(caption.toUpperCase().includes(field.toUpperCase()), `missing preview metadata ${field}`)
+    }
+    const overlay = findAll(figure, 'span').find(item => item.props.className === 'fgc-preview-crop')
+    if (result.crop) {
+      const expectedPercent = result.crop.map((value, i) => `${100 * value / (i % 2 ? result.height : result.width)}%`)
+      assert.deepEqual(['left', 'top', 'width', 'height'].map(key => overlay?.props.style[key]), expectedPercent)
+      assert.ok(caption.includes(result.cropSource === 'auto' ? '自动定位区域' : '手动裁剪区域'))
+    } else {
+      assert.equal(overlay, undefined, 'a full window has no crop overlay')
+    }
+    return page
+  }
+  function changePicker(label, value) {
+    namedElement(tabTree(), 'select', label).props.onChange({ target: { value } })
+    return tabTree()
+  }
+  function openFrameEditor() {
+    button(tabTree(), '用此帧框选区域').props.onClick()
+    const editor = namedElement(tabTree(), 'dialog', cropLabel)
+    const reference = find(regionGroup(editor, '区域画板'), 'img')
+    assert.equal(reference?.props.src, frame.image)
+    // The PNG can be resized for transport. Decoding it must not replace the original window dimensions.
+    reference.props.onLoad?.({ currentTarget: { naturalWidth: 1, naturalHeight: 1 } })
+    return namedElement(tabTree(), 'dialog', cropLabel)
+  }
+  const writesBefore = writes.length
+  try {
+    accepted = { captureMode: 'window', ...saved }
+    wgcFixture = { backend: 'wgc', available: true, code: 'available', reason: '' }
+    render(() => tab.component())
+    await nextTurn()
+    const picture = openCategory('画面与字幕')
+    const previewButton = button(picture, '预览当前帧')
+    const refreshButton = button(picture, '刷新窗口')
+    assert.ok(findAll(picture, 'div').some(node => node.children.includes(previewButton) && node.children.includes(refreshButton)),
+      'the manual preview belongs next to the window refresh action')
+    refreshButton.props.onClick()
+    tabTree()
+    await nextTurn()
+    assert.equal(previewReplies.length, 0, 'opening settings and refreshing the target list must not capture')
+    const actionStart = requests.length
+
+    const shown = await showPreview(saved, frame)
+    assert.ok(textIncludes(shown, '当前已保存的选择'))
+    assert.equal(button(shown, '保存').props.disabled, true)
+    assertNoFrame(changePicker('窗口标题', draft.windowTitle))
+
+    assertNoFrame(changePicker('窗口标题', saved.windowTitle)) // Returning to a prior target still needs a fresh click.
+
+    // Even a Host that ignores an aborted fetch can finish after a new target was chosen.
+    const lateSavedFrame = requestPreview(saved)
+    changePicker('窗口标题', draft.windowTitle)
+    changePicker('进程名', draft.processName)
+    button(tabTree(), '指定窗口（WGC）').props.onClick()
+    button(tabTree(), '自动跟踪播放器').props.onClick()
+    const draftCrop = openRegion(tabTree(), cropLabel)
+    namedElement(draftCrop, 'input', '左边距（像素）').props.onChange({ target: { value: '240' } })
+    button(regionGroup(tabTree(), cropLabel), '应用区域').props.onClick()
+    const ready = await showPreview(draft, draftFrame)
+    assert.ok(textIncludes(ready, '未保存的选择'))
+    button(ready, '用此帧框选区域').props.onClick()
+    const autoEditor = namedElement(tabTree(), 'dialog', cropLabel)
+    assert.deepEqual(regionCoordinates(autoEditor, '比例'), [0.05, 0.2, 0.5, 0.5], 'the editor opens with the automatic box shown on the frame')
+    button(autoEditor, '取消').props.onClick()
+    lateSavedFrame(response(frame))
+    await nextTurn()
+    assert.equal(previewImage(tabTree())?.props.src, draftFrame.image, 'late result must not replace the new target')
+
+    requestPreview(draft)(response({ error: '目标窗口已关闭' }, 404))
+    await nextTurn()
+    assertNoFrame(tabTree())
+    assert.ok(textIncludes(tabTree(), '目标窗口已关闭'))
+    button(tabTree(), '撤销修改').props.onClick()
+    await showPreview(saved, frame)
+
+    const editor = openFrameEditor()
+    const chooseUnit = group => namedElement(group, 'select', '坐标单位')
+    chooseUnit(editor).props.onChange({ target: { value: 'fraction' } })
+    assert.deepEqual(regionCoordinates(namedElement(tabTree(), 'dialog', cropLabel), '比例'), [0.1, 0.1, 0.3, 0.3])
+    button(namedElement(tabTree(), 'dialog', cropLabel), '取消').props.onClick()
+    assert.equal(find(tabTree(), 'dialog'), null)
+    assert.equal(button(tabTree(), '保存').props.disabled, true, 'cancelling leaves the saved configuration intact')
+    const reopened = openFrameEditor()
+    dragRegion(reopened, [140, 80], [340, 180])
+    chooseUnit(namedElement(tabTree(), 'dialog', cropLabel)).props.onChange({ target: { value: 'pixels' } })
+    const selection = namedElement(tabTree(), 'dialog', cropLabel)
+    assert.deepEqual(regionCoordinates(selection, '像素'), [400, 200, 800, 400])
+    button(selection, '应用区域').props.onClick()
+    assert.equal(find(tabTree(), 'dialog'), null)
+    assert.equal(button(tabTree(), '保存').props.disabled, false)
+    assert.equal(writes.length, writesBefore, 'previewing, cancelling and applying only touch local state')
+    assert.equal(accepted.captureRect, saved.captureRect)
+    await button(tabTree(), '保存').props.onClick()
+    const crop = '400,200,800,400'
+    assert.deepEqual(writes.slice(writesBefore), [[{ op: 'set', path: ['captureRect'], value: crop }]])
+
+    // Hold the read-only status response until the player has opened the preview's editor.
+    let replyWatchStatus
+    watchReply = new Promise(resolve => { replyWatchStatus = resolve })
+    const clear = openRegion(tabTree(), cropLabel)
+    button(clear, '清除').props.onClick()
+    button(regionGroup(tabTree(), cropLabel), '应用区域').props.onClick()
+    await showPreview({ ...saved, captureRect: '' }, { ...frame, crop: null })
+    openFrameEditor()
+    replyWatchStatus(response({ running: false }))
+    await nextTurn()
+    assertNoFrame(tabTree())
+    assert.equal(find(tabTree(), 'dialog'), null, 'the editor must also release the stopped frame')
+    assert.equal(writes.length, writesBefore + 1)
+    assert.equal(requests.filter(item => item.pathname === path).length, clicks, 'watch-state checks must not take another frame')
+    assert.deepEqual(requests.slice(actionStart).filter(({ pathname }) => pathname !== watchPath && pathname !== path), [],
+      'manual preview and editing must not toggle watch, send wakes, or invoke other Host actions')
+    assert.ok(requests.filter(({ pathname }) => pathname === watchPath).every(({ options }) => (options.method || 'GET') === 'GET'))
+  } finally {
+    render(() => null)
+    globalThis.fetch = mockFetch
+  }
+}
+await testWindowPreview()
+console.log('CLIENT MANUAL WINDOW PREVIEW OK')

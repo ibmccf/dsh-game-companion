@@ -7,7 +7,8 @@ param(
   [double]$Duration = 0,
   [int]$Buffer = 2,
   [int]$StallMs = 1000,
-  [string]$Log = ''
+  [string]$Log = '',
+  [string]$PreviewWindow = ''
 )
 $ErrorActionPreference = 'Stop'
 # JSONL is UTF-8 on the wire even when stdout is a pipe or a file. Windows
@@ -58,6 +59,34 @@ function EmitCaptureStatus([string]$status, [string]$reason) {
   OutLine ('{"ev":"captureStatus","captureStatus":"' + $status + '","captureReason":"' + (Esc $reason) + '","backend":"wgc","sourceMode":"window","hwnd":' + $script:hwndValue + ',"pid":' + $livePid + ',"title":"' + (Esc $liveTitle) + '"}')
 }
 
+# Same literal process substring against ProcessName as Win32.FindWindowsRegex/Any.
+# Unlike BitBlt, WGC treats '*' and '.exe' literally. The picker supplies ProcessName.
+function Test-PreviewProcess([string]$name, [string]$selector) {
+  return $name.IndexOf($selector, [StringComparison]::OrdinalIgnoreCase) -ge 0
+}
+
+# WGC composites only the selected window. If that window is itself masked,
+# withhold it; overlay windows from other processes never enter the surface.
+function Test-PreviewTarget([IntPtr]$candidate) {
+  if (-not [WgcPs.Win32]::IsVisible($candidate) -or [WgcPs.Win32]::IsIconic($candidate)) { return $false }
+  $processId = [WgcPs.Win32]::GetPid($candidate)
+  if ($processId -le 0 -or ($preview.pid -gt 0 -and $preview.pid -ne $processId)) { return $false }
+  $name = [System.Diagnostics.Process]::GetProcessById($processId).ProcessName
+  $caption = [WgcPs.Win32]::Title($candidate)
+  if ($name -match 'deepseek|^dsh-pet|(^|[^a-z0-9_-])dsh([^a-z0-9_-]|$)' -or $caption -match 'deepseek|^dsh-pet|(^|[^a-z0-9_-])dsh([^a-z0-9_-]|$)') { return $false }
+  if ($titlePattern -and -not $titlePattern.IsMatch($caption)) { return $false }
+  if (-not (Test-PreviewProcess $name $preview.proc)) { return $false }
+  foreach ($mask in $preview.mask) {
+    $token = [string]$mask.proc
+    if (-not $token) { continue }
+    $maskPattern = '^' + [regex]::Escape($token).Replace('\*', '.*') + '$'
+    if ($name -match $maskPattern -or ($name + '.exe') -match $maskPattern -or [regex]::IsMatch($caption, $token, [Text.RegularExpressions.RegexOptions]::IgnoreCase, [TimeSpan]::FromMilliseconds(100))) {
+      throw 'selected window is masked'
+    }
+  }
+  return $true
+}
+
 function HandleCommand([string]$line) {
   $cmd = $null
   try { $cmd = $line | ConvertFrom-Json } catch {
@@ -87,6 +116,11 @@ function HandleCommand([string]$line) {
     if ($null -ne $cmd.crop) { $crop = [bool]$cmd.crop }
     $sampleId = 0
     if ($null -ne $cmd.sampleId) { $sampleId = [int]$cmd.sampleId }
+    if ($preview -and ($null -eq $sample -or $sampleId -ne $sample.Seq -or $sample.Pid -ne $info.Pid -or $sample.Pid -ne $script:session.CurrentPid() -or
+        -not (Test-PreviewTarget ([IntPtr]$script:hwndValue)) -or $sample.Title -cne $script:session.CurrentTitle())) {
+      OutLine ('{"id":' + $id + ',"ev":"error","msg":"preview window or sample changed"}')
+      return
+    }
     $res = $script:session.SavePng([string]$cmd.path, $maxW, $crop, $rectArr, $sampleId)
     if ($res.Ok) {
       OutLine ('{"id":' + $id + ',"ev":"ok","cmd":"save","ok":true,"bytes":' + $res.Bytes + ',"w":' + $res.W + ',"h":' + $res.H + ',"sampleId":' + $res.SampleId + ',"path":"' + (Esc $res.Path) + '"}')
@@ -105,14 +139,32 @@ if ($script:logPath) {
 }
 
 if (-not $Dll) { $Dll = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'build\WgcPs.dll' }
-$tmpDir = Join-Path $env:TEMP ('wgcps-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-Copy-Item $Dll (Join-Path $tmpDir 'WgcPs.dll')
-Add-Type -Path (Join-Path $tmpDir 'WgcPs.dll')
+# An isolated preview uses the staged DLL in memory; killing it during startup
+# cannot leave a copied/locked DLL directory behind.
+$preview = $null
+if ($PreviewWindow) {
+  $preview = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($PreviewWindow)) | ConvertFrom-Json
+  [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes($Dll))
+} else {
+  $tmpDir = Join-Path $env:TEMP ('wgcps-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+  Copy-Item $Dll (Join-Path $tmpDir 'WgcPs.dll')
+  Add-Type -Path (Join-Path $tmpDir 'WgcPs.dll')
+}
 
 try {
   $hwndValue = $Hwnd
-  if ($hwndValue -le 0) {
+  if ($preview) {
+    if (-not $preview.title -and -not $preview.proc) { throw 'window selector required' }
+    $regexOptions = [Text.RegularExpressions.RegexOptions]::IgnoreCase
+    $regexTimeout = [TimeSpan]::FromMilliseconds(100)
+    $titlePattern = if ($preview.title) { [regex]::new($preview.title, $regexOptions, $regexTimeout) }
+    $candidates = if ($preview.hwnd -gt 0) { [IntPtr][long]$preview.hwnd } else { [WgcPs.Win32]::FindWindowsAny('', '') }
+    foreach ($candidate in $candidates) {
+      if (Test-PreviewTarget $candidate) { $hwndValue = $candidate.ToInt64(); break }
+    }
+    if ($hwndValue -le 0) { throw 'window-not-found' }
+  } elseif ($hwndValue -le 0) {
     if (-not $Title -and -not $Proc) { throw 'need -Hwnd or -Title or -Proc' }
     if ($Title) {
       try { $found = [WgcPs.Win32]::FindWindowsRegex($Title, $Proc) }
@@ -180,6 +232,7 @@ try {
       Start-Sleep -Milliseconds 100
       continue
     }
+    if ($preview -and $script:frames -gt 0) { Start-Sleep -Milliseconds 15; continue }
     $t0 = [DateTime]::UtcNow
     $sample = $script:session.Sample()
     if ($null -ne $sample) {

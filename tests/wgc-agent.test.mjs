@@ -388,6 +388,28 @@ test('the factory builds the PowerShell command line for production', () => {
   assert.equal(agent.dllPath, 'C:\\plugin\\lib\\native\\wgc\\WgcPs.dll')
 })
 
+test('a preview keeps selectors in one argument and force-dispose aborts pending native calls', async () => {
+  const draft = { preview: true, proc: 'Game', title: '-特殊窗口', hwnd: 42, pid: 7, mask: [{ proc: 'pet' }] }
+  const { agent, calls, child } = makeAgent()
+  const start = agent.start(draft)
+  await new Promise(resolve => setImmediate(resolve))
+  const args = calls.spawns[0].args
+  const position = args.indexOf('-PreviewWindow')
+  assert.ok(position >= 0)
+  assert.deepEqual(JSON.parse(Buffer.from(args[position + 1], 'base64').toString()), {
+    title: draft.title, proc: draft.proc, hwnd: 42, pid: 7, mask: draft.mask,
+  })
+  await agent.dispose({ force: true })
+  await assert.rejects(start, /stopped/)
+  assert.equal(child.killed, true)
+  const saving = await startFake({}, draft)
+  const save = saving.agent.save('synthetic.png', 400, false, { sampleId: 1 })
+  await new Promise(resolve => setImmediate(resolve))
+  await saving.agent.dispose({ force: true })
+  await assert.rejects(save, /stopped/)
+  assert.equal(saving.child.killed, true)
+})
+
 test('the real spawn path speaks the JSONL protocol to a fake host', async () => {
   const helper = fileURLToPath(new URL('./helpers/wgc-fake-helper.mjs', import.meta.url))
   const agent = new WgcAgent({
