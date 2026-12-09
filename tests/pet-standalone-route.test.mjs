@@ -17,6 +17,17 @@ function reply(handler, method, body) {
   })
 }
 
+/** Poll `check()` until it returns something truthy or the deadline passes. */
+async function waitFor(check, timeoutMs = 6000, stepMs = 100) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const value = await check()
+    if (value) return value
+    await new Promise((resolve) => setTimeout(resolve, stepMs))
+  }
+  return null
+}
+
 /** Host-shaped harness; only the web routes are needed for these probes. */
 function harness(t, initial) {
   t.mock.method(CaptureAgent.prototype, 'ensure', async function () { return this })
@@ -38,6 +49,7 @@ function harness(t, initial) {
   return {
     store,
     routes,
+    tools,
     cleanup() { for (const off of unload) if (typeof off === 'function') off() },
   }
 }
@@ -141,5 +153,77 @@ test('host reports token errors and a missing app without throwing', async (t) =
     assert.equal(status.value.state, 'not-running')
   } finally {
     offline.cleanup()
+  }
+})
+
+test('one status probe primes the cached availability that game_watch reports', async (t) => {
+  // The settings page and the delivery path used to form independent opinions
+  // of "is the pet there". Now the page's probe is an observation the status
+  // tool reads back from the same cache, with no second request.
+  const server = createServer(() => {})
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  await new Promise((resolve) => server.close(resolve))
+  const host = harness(t, { petBackend: 'standalone', standalonePort: port, standaloneToken: 'x' })
+  try {
+    const status = await reply(host.routes.get('/dsh-game-companion/pet-standalone/status'), 'GET')
+    assert.equal(status.value.state, 'not-running')
+    const tool = host.tools.get('game_watch')
+    assert.ok(tool, 'game_watch is registered')
+    const state = await tool.execute({ action: 'status' }, {})
+    assert.equal(state.pet.health.state, 'not-running')
+    assert.equal(state.pet.health.online, false)
+    assert.equal(state.pet.health.stale, false, 'the page probe is a fresh observation')
+    assert.ok(state.pet.delivery, 'the delivery ledger still rides along')
+  } finally {
+    host.cleanup()
+  }
+})
+
+test('a watch notices the app leaving and coming back, and resumes the lease', async (t) => {
+  // Reserve a port and give it back: the watch starts against a closed app, then
+  // the same port is taken by the stub — that is exactly the "pet closed for a
+  // while, then reopened" case, without a real desktop pet.
+  const probe = createServer(() => {})
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve))
+  const port = probe.address().port
+  await new Promise((resolve) => probe.close(resolve))
+  const token = 'a'.repeat(48)
+
+  t.mock.method(CaptureAgent.prototype, 'start', async () => ({
+    ok: true, captureStatus: 'ok', sourceMode: 'screen', w: 640, h: 360, sampledAt: Date.now(), captureReason: '',
+  }))
+  t.mock.method(CaptureAgent.prototype, 'stop', async () => ({}))
+  t.mock.method(CaptureAgent.prototype, 'dispose', async () => {})
+  const host = harness(t, { petBackend: 'standalone', standalonePort: port, standaloneToken: token })
+  try {
+    const toggle = host.routes.get('/dsh-game-companion/watch-toggle')
+    await reply(toggle, 'POST', { enabled: true })
+    const tool = host.tools.get('game_watch')
+
+    const offline = await waitFor(async () => {
+      const state = await tool.execute({ action: 'status' }, {})
+      return state.pet?.health?.online === false && state.pet.health.stale === false ? state : null
+    })
+    assert.ok(offline, 'the closed app must be reported as not running')
+    assert.equal(offline.pet.health.state, 'not-running')
+    assert.equal(offline.pet.delivery.held, undefined, 'nothing is held before a line was composed')
+
+    // The app comes back on the same port: the 2 s probe is what notices it,
+    // not a delivery attempt.
+    const stub = await startPetStub(t, { port, token })
+    const online = await waitFor(async () => {
+      const state = await tool.execute({ action: 'status' }, {})
+      return state.pet?.health?.online === true ? state : null
+    })
+    assert.ok(online, 'recovery must come from the health probe')
+
+    const renewed = await waitFor(async () => stub.captured.streams.length > 0, 3000)
+    assert.ok(renewed, 'recovery renews the stream lease immediately')
+
+    const off = await reply(toggle, 'POST', { enabled: false })
+    assert.equal(off.value.running, false)
+  } finally {
+    host.cleanup()
   }
 })

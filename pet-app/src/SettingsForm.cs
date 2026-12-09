@@ -35,7 +35,8 @@ namespace DshPet
         private Label _localVoiceLabel, _rateLabel, _volumeLabel;
         private Label _previewHintLabel, _previewLabel;
         private Control _previewHintControl, _previewButton;
-        private Label _cloudModeLabel, _endpointLabel, _keyLabel, _regionLabel, _cloudVoiceLabel, _timeoutLabel, _stubLabel, _fallbackLabel;
+        private Label _cloudModeLabel, _endpointLabel, _keyLabel, _regionLabel, _cloudVoiceLabel, _cloudModelLabel, _timeoutLabel, _stubLabel, _fallbackLabel;
+        private TextBox _cloudModelBox;
         private CheckBox _fallbackBox;
         private TextBox _testTextBox;
         private Label _speechTestStatus;
@@ -47,6 +48,16 @@ namespace DshPet
         private TextBox _cloudVoiceBox;
         private NumericUpDown _cloudTimeoutBox;
         private NumericUpDown _cloudStubBox;
+        private Label _cloudHintLabel;
+        /// <summary>
+        /// The dialog's working copy of every cloud mode's settings. Switching the
+        /// mode combo commits the visible fields here and loads the target mode's
+        /// block, so Qwen and Azure keep separate keys, voices and endpoints.
+        /// </summary>
+        private readonly Dictionary<string, CloudProfile> _profiles = new Dictionary<string, CloudProfile>(StringComparer.Ordinal);
+        /// <summary>Which mode's profile the fields currently show; "" for stub.</summary>
+        private string _showingMode = "";
+        private bool _switchingMode;
 
         private NumericUpDown _portBox;
         private TextBox _tokenBox;
@@ -268,6 +279,7 @@ namespace DshPet
             _cloudModeBox.Items.Add(new EngineItem("自测桩（不联网）", "stub"));
             _cloudModeBox.Items.Add(new EngineItem("HTTP 适配器", "http"));
             _cloudModeBox.Items.Add(new EngineItem("Azure（SSML）", "azure"));
+            _cloudModeBox.Items.Add(new EngineItem("Qwen（百炼）", "qwen"));
             _cloudModeLabel = AddRow(panel, "云模式", _cloudModeBox);
 
             _endpointBox = new TextBox();
@@ -282,6 +294,10 @@ namespace DshPet
             _regionBox = new TextBox();
             _regionBox.Width = 220;
             _regionLabel = AddRow(panel, "Azure 区域", _regionBox);
+
+            _cloudModelBox = new TextBox();
+            _cloudModelBox.Width = 300;
+            _cloudModelLabel = AddRow(panel, "Qwen 模型", _cloudModelBox);
 
             _cloudVoiceBox = new TextBox();
             _cloudVoiceBox.Width = 220;
@@ -310,14 +326,15 @@ namespace DshPet
             _speechTestStatus.MaximumSize = new Size(400, 0);
             AddRow(panel, "测试结果", _speechTestStatus);
             _engineBox.SelectedIndexChanged += delegate { UpdateSpeechVisibility(); };
-            _cloudModeBox.SelectedIndexChanged += delegate { UpdateSpeechVisibility(); };
+            _cloudModeBox.SelectedIndexChanged += delegate { OnCloudModeChanged(); };
 
             Label cloudHint = new Label();
             cloudHint.AutoSize = false;
             cloudHint.Width = 480;
-            cloudHint.Height = 48;
-            cloudHint.Text = "本轮不真实调用外部服务：云模式默认使用自测桩模拟延迟。\r\n超过超时时间会记录 speechFailed 并降级为纯文本气泡。";
+            cloudHint.Height = 64;
+            cloudHint.Text = CloudHintFor("stub");
             cloudHint.ForeColor = Color.FromArgb(110, 110, 118);
+            _cloudHintLabel = cloudHint;
             AddRow(panel, "说明", cloudHint);
 
             page.Controls.Add(panel);
@@ -436,19 +453,116 @@ namespace DshPet
             _rateBox.Value = Clamp(_config.Speech.Rate, -10, 10);
             _volumeBox.Value = Clamp(_config.Speech.Volume, 0, 100);
             SelectCloudMode(_config.Speech.CloudMode);
+            // Each mode keeps its own block: seed the working copy from the saved
+            // config, then load the selected mode into the fields.
+            _profiles.Clear();
+            _profiles["azure"] = _config.Speech.Azure.Clone();
+            _profiles["qwen"] = _config.Speech.Qwen.Clone();
+            _profiles["http"] = _config.Speech.Http.Clone();
+            _showingMode = ProfileModeOf(_config.Speech.CloudMode);
+            LoadProfileIntoFields(_showingMode);
             UpdateSpeechVisibility();
-            _endpointBox.Text = _config.Speech.CloudEndpoint == null ? "" : _config.Speech.CloudEndpoint;
-            _keyBox.Text = _config.Speech.CloudKey == null ? "" : _config.Speech.CloudKey;
-            _regionBox.Text = _config.Speech.CloudRegion == null ? "" : _config.Speech.CloudRegion;
             _fallbackBox.Checked = _config.Speech.CloudFallbackLocal;
-            _cloudVoiceBox.Text = _config.Speech.CloudVoice == null ? "" : _config.Speech.CloudVoice;
-            _cloudTimeoutBox.Value = Clamp(_config.Speech.CloudTimeoutMs, 100, 15000);
             _cloudStubBox.Value = Clamp(_config.Speech.CloudStubDelayMs, 0, 30000);
 
             _portBox.Value = Clamp(_config.Port, 1024, 65535);
             _tokenBox.Text = _config.Token;
         }
 
+        /// <summary>The mode a combo value maps to; stub has no profile.</summary>
+        private static string ProfileModeOf(string mode)
+        {
+            if (mode == "azure" || mode == "qwen" || mode == "http") return mode;
+            return "";
+        }
+
+        /// <summary>
+        /// Combo changed: store what the fields currently show under the old mode,
+        /// then display the newly selected mode's own block. Without the commit a
+        /// switch would silently discard an edit, which is the bug this fixes.
+        /// </summary>
+        private void OnCloudModeChanged()
+        {
+            if (_switchingMode) return;
+            _switchingMode = true;
+            try
+            {
+                EngineItem mode = _cloudModeBox.SelectedItem as EngineItem;
+                string next = mode == null ? "" : ProfileModeOf(mode.Value);
+                CommitFieldsToProfile(_showingMode);
+                _showingMode = next;
+                LoadProfileIntoFields(next);
+            }
+            finally
+            {
+                _switchingMode = false;
+            }
+            if (_cloudHintLabel != null)
+            {
+                EngineItem mode = _cloudModeBox.SelectedItem as EngineItem;
+                _cloudHintLabel.Text = CloudHintFor(mode == null ? "stub" : mode.Value);
+            }
+            UpdateSpeechVisibility();
+        }
+
+        /// <summary>Copy the visible cloud fields into one mode's working block.</summary>
+        private void CommitFieldsToProfile(string mode)
+        {
+            if (string.IsNullOrEmpty(mode)) return;
+            CloudProfile p;
+            if (!_profiles.TryGetValue(mode, out p) || p == null)
+            {
+                p = new CloudProfile();
+                _profiles[mode] = p;
+            }
+            p.Endpoint = _endpointBox.Text == null ? "" : _endpointBox.Text.Trim();
+            p.Key = _keyBox.Text == null ? "" : _keyBox.Text.Trim();
+            p.Region = _regionBox.Text == null ? "" : _regionBox.Text.Trim();
+            p.Model = _cloudModelBox.Text == null ? "" : _cloudModelBox.Text.Trim();
+            p.Voice = _cloudVoiceBox.Text == null ? "" : _cloudVoiceBox.Text.Trim();
+            p.TimeoutMs = (int)_cloudTimeoutBox.Value;
+            p.FallbackLocal = _fallbackBox.Checked;
+        }
+
+        /// <summary>Show one mode's block, with that mode's own defaults when empty.</summary>
+        private void LoadProfileIntoFields(string mode)
+        {
+            if (string.IsNullOrEmpty(mode))
+            {
+                _endpointBox.Text = "";
+                _keyBox.Text = "";
+                _regionBox.Text = "eastasia";
+                _cloudModelBox.Text = "";
+                _cloudVoiceBox.Text = "";
+                _cloudTimeoutBox.Value = Clamp(3000, 100, 15000);
+                return;
+            }
+            CloudProfile p;
+            if (!_profiles.TryGetValue(mode, out p) || p == null)
+            {
+                p = mode == "qwen" ? CloudProfile.ForQwen() : mode == "azure" ? CloudProfile.ForAzure() : CloudProfile.ForHttp();
+                _profiles[mode] = p;
+            }
+            _endpointBox.Text = p.Endpoint == null ? "" : p.Endpoint;
+            _keyBox.Text = p.Key == null ? "" : p.Key;
+            _regionBox.Text = string.IsNullOrEmpty(p.Region) ? "eastasia" : p.Region;
+            // Qwen's model box shows its default instead of an empty box: the
+            // field is only a override, and an empty box reads as "broken".
+            _cloudModelBox.Text = mode == "qwen" && string.IsNullOrEmpty(p.Model) ? QwenTts.DefaultModel : (p.Model == null ? "" : p.Model);
+            _cloudVoiceBox.Text = p.Voice == null ? "" : p.Voice;
+            _cloudTimeoutBox.Value = Clamp(p.TimeoutMs, 100, 15000);
+        }
+
+        private static string CloudHintFor(string mode)
+        {
+            if (mode == "azure")
+                return "Azure：这里的区域、订阅密钥、音色只属于 Azure，切回去不会动 Qwen 的配置。\r\n音色如 zh-CN-XiaoyiNeural、zh-CN-XiaoxiaoNeural；Endpoint 留空走区域默认地址。";
+            if (mode == "qwen")
+                return "Qwen（百炼）：这里的 API Key、模型、音色只属于 Qwen，切回去不会动 Azure 的配置。\r\n音色如 yezhiqing_v3.1（叶知晴）；Endpoint 留空用北京默认地址，超时最少 6 秒。";
+            if (mode == "http")
+                return "HTTP 适配器：Endpoint 必填，Key 可空（非空则作为 Bearer 发送）。\r\n这一份配置独立保存，不影响 Azure / Qwen。";
+            return "自测桩不联网，只用于确认气泡与排队逻辑；切换到这个模式不会改动其它云模式的配置。";
+        }
         /// <summary>
         /// Show only the rows the chosen engine actually uses: the SAPI voice and
         /// volume are meaningless in cloud mode, and the Azure key is noise in
@@ -462,13 +576,16 @@ namespace DshPet
             EngineItem mode = _cloudModeBox.SelectedItem as EngineItem;
             bool http = cloud && mode != null && mode.Value == "http";
             bool stub = cloud && mode != null && mode.Value == "stub";
+            bool azure = cloud && mode != null && mode.Value == "azure";
+            bool qwen = cloud && mode != null && mode.Value == "qwen";
 
             SetRowVisible(cloud, _cloudModeLabel, _cloudModeBox);
             SetRowVisible(cloud, _cloudVoiceLabel, _cloudVoiceBox);
-            SetRowVisible(cloud, _regionLabel, _regionBox);
+            SetRowVisible(azure, _regionLabel, _regionBox);
+            SetRowVisible(qwen, _cloudModelLabel, _cloudModelBox);
             SetRowVisible(cloud, _keyLabel, _keyBox);
             SetRowVisible(cloud, _timeoutLabel, _cloudTimeoutBox);
-            SetRowVisible(http, _endpointLabel, _endpointBox);
+            SetRowVisible(http || qwen, _endpointLabel, _endpointBox);
             SetRowVisible(stub, _stubLabel, _cloudStubBox);
             SetRowVisible(cloud, _fallbackLabel, _fallbackBox);
 
@@ -496,14 +613,26 @@ namespace DshPet
             draft.Volume = (int)_volumeBox.Value;
             EngineItem mode = _cloudModeBox.SelectedItem as EngineItem;
             if (mode != null) draft.CloudMode = mode.Value;
-            draft.CloudEndpoint = _endpointBox.Text == null ? "" : _endpointBox.Text.Trim();
-            draft.CloudKey = _keyBox.Text == null ? "" : _keyBox.Text.Trim();
-            draft.CloudRegion = _regionBox.Text == null ? "" : _regionBox.Text.Trim();
-            draft.CloudVoice = _cloudVoiceBox.Text == null ? "" : _cloudVoiceBox.Text.Trim();
-            draft.CloudTimeoutMs = (int)_cloudTimeoutBox.Value;
+            // Take the blocks as the dialog has them, including the visible one
+            // (which may not have been committed yet if the user never switched).
+            CommitFieldsToProfile(_showingMode);
+            ApplyProfiles(draft);
             draft.CloudStubDelayMs = (int)_cloudStubBox.Value;
-            draft.CloudFallbackLocal = _fallbackBox.Checked;
             return draft;
+        }
+
+        /// <summary>Copy the dialog's per-mode blocks onto a config's speech block.</summary>
+        private void ApplyProfiles(SpeechConfig target)
+        {
+            CommitFieldsToProfile(_showingMode);
+            CloudProfile p;
+            if (_profiles.TryGetValue("azure", out p) && p != null) target.Azure = p.Clone();
+            if (_profiles.TryGetValue("qwen", out p) && p != null) target.Qwen = p.Clone();
+            if (_profiles.TryGetValue("http", out p) && p != null) target.Http = p.Clone();
+            target.CloudProfilesVersion = 2;
+            // Mirror the selected mode into the legacy flat fields so the engines
+            // and any older reader see the values the dialog just showed.
+            target.SyncActiveToLegacy();
         }
 
         /// <summary>
@@ -663,12 +792,8 @@ namespace DshPet
             updated.Speech.Volume = (int)_volumeBox.Value;
             EngineItem cloudMode = _cloudModeBox.SelectedItem as EngineItem;
             if (cloudMode != null) updated.Speech.CloudMode = cloudMode.Value;
-            updated.Speech.CloudEndpoint = _endpointBox.Text == null ? "" : _endpointBox.Text.Trim();
-            updated.Speech.CloudKey = _keyBox.Text == null ? "" : _keyBox.Text.Trim();
-            updated.Speech.CloudRegion = _regionBox.Text == null ? "" : _regionBox.Text.Trim();
-            updated.Speech.CloudFallbackLocal = _fallbackBox.Checked;
-            updated.Speech.CloudVoice = _cloudVoiceBox.Text == null ? "" : _cloudVoiceBox.Text.Trim();
-            updated.Speech.CloudTimeoutMs = (int)_cloudTimeoutBox.Value;
+            // Every mode's block is written; the visible one is committed first.
+            ApplyProfiles(updated.Speech);
             updated.Speech.CloudStubDelayMs = (int)_cloudStubBox.Value;
 
             updated.Port = (int)_portBox.Value;

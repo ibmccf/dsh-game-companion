@@ -21,9 +21,16 @@ test('twelve semantic settings exist on the Host schema', () => {
   }
 })
 
-test('the sidecar is started lazily, degraded on a missing model, and stopped with the watch', () => {
+test('the sidecar is pre-warmed with the watch, degraded on a missing model, retried after a slow start, and stopped with the plugin', () => {
   assert.match(host, /async function ensureSemanticService\(\)/)
   assert.match(host, /semanticService\.disabledReason = 'no-model'/)
+  // Pre-warm sits next to warmVisionModel(): the first dedup call must not be
+  // the one that discovers a cold interpreter.
+  assert.match(host, /if \(semanticEnabled\(\) && semanticService\.disabledReason === ''\) void ensureSemanticService\(\)/)
+  // A start that misses its deadline is retried with backoff, never cached as
+  // unavailable for the rest of the session.
+  assert.match(host, /semanticService\.retryAt = Date\.now\(\) \+ backoff/)
+  assert.doesNotMatch(host, /semanticService\.disabledReason = 'unavailable'/)
   assert.match(host, /stopSemanticService\(\)\n\s+\}\)/)
 })
 

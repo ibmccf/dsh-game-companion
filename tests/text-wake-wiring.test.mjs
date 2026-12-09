@@ -31,7 +31,7 @@ test('all three already-captured text sources feed the channel', () => {
 test('the channel stays additive: picture wake is untouched', () => {
   // The historical wake still sends through the same call, and the new channel
   // has its own function; there is no rewrite of maybeNotify's body.
-  assert.match(source, /await sendNotice\(text, \{ withImage: true, textWithImage, token, beatId, sourceAt: info\.sampledAt, framePath: info\.frame \}\)/)
+  assert.match(source, /await sendNotice\(text, \{ withImage: true, withSilentReview: true, textWithImage, token, beatId, sourceAt: info\.sampledAt, framePath: info\.frame \}\)/)
   assert.match(source, /kind: 'text-wake'/)
   assert.match(source, /requestNotice\(\{\n        kind: 'text-wake'/)
 })

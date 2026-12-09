@@ -75,7 +75,7 @@ WGC 是**第三种并列选项**，不改变前两种：旧配置（没有 `wind
 
 | 工具 | 作用 |
 |---|---|
-| `game_look` | 立刻截一帧存 PNG，返回路径给 `read_image`。默认 **640 宽**（省一半图像 token），`hd:true` 用配置宽度；`frames:2–9` 返回最近几帧**带编号的拼图**，并逐格列 `cell NN | 时刻 | 变化 | 类型`；`cell:"03"` 把那一格按台词区放大重发（`full:true` 整帧），读的是已存帧，不重新截屏。返回值顺带最近 10 秒的文字与语音。 |
+| `game_look` | 立刻截一帧存 PNG，返回路径给 `read_image`。默认 **640 宽**（省一半图像 token），`hd:true` 用配置宽度；`frames:2–9` 返回最近几帧**带编号的拼图**，并逐格列 `cell NN | 时刻 | +Xs（相对第一格） | 变化 | 类型`，清单头给出**整段跨度**；`cell:"03"` 把那一格按台词区放大重发（`full:true` 整帧），读的是已存帧，不重新截屏。返回值顺带最近 10 秒的文字与语音。 |
 | `game_watch` | **只有 `status`**。查看采样状态；启停由左侧栏开关决定，工具没有启停入口。 |
 | `game_events` | 读时间线（画面变化 / 屏幕文字 / 语音），带时刻和共享 id；`lastSec` 问「刚才」，`sinceId` 续读，`wait` 长轮询默认 0；`outline:true` 换成 0 视觉 token 的文本地图。 |
 | `game_config` | `status` 自检 Host 是否暴露配置命名空间并读当前值；`set` 写配置，作为配置页不可用时的兜底。 |
@@ -104,8 +104,12 @@ WGC 是**第三种并列选项**，不改变前两种：旧配置（没有 `wind
 - 内存：最近 60 条 `{path, at, ratio, change}`，拼图和提醒从这儿取。
 - `game_look frames:6` → 取最近 6 张，交给 OCR 服务的 `/sheet` 拼成 2×3 / 3×2 网格 PNG，
   文件名 `frame-sheet-*.png`，因此会被同一个淘汰逻辑收走，不会堆积。
-  - 每格烧上 `NN HH:MM:SS` 角标，和返回的 `cell NN | 时刻 | 变化 | 类型` 清单一一对应，
+  - 每格烧上 `NN HH:MM:SS` 角标，和返回的 `cell NN | 时刻 | +Xs | 变化 | 类型` 清单一一对应，
     模型因此可以说「第三格」而不是「画面里有一张图」。
+  - **相对时刻与整段跨度**（`lib/sheet-plan.js` 的 `sheetTimeline`）：每格的 `+Xs` 是从第一格起算的秒数，
+    清单头写「共 N 格 · 整段跨度 X 秒 · 编号 1→N 为时间顺序」。时钟只说明「几点」，说明不了「隔多远」——
+    九格连闪两秒和每五秒一格在纯时钟清单里长得一样。唤醒拼图同样带这段头；`game_look cell:"03"`
+    放大时结果里也会写「第几格、相对第一格多少秒、整段跨度多少」。
   - 长边压到 **1500px**（每格约 500px），因为宿主还会把大图再缩一次；那一次缩小正是以前角标糊掉的原因。
     缩小时用 `INTER_AREA`，放大用 `INTER_CUBIC`——中文小字在最近邻缩放下会碎成色块。
   - `game_look cell:"03"` 走 `/zoom`：从**已存帧**裁出台词区（`ocrBandRect` 或上下比例）并放大到 1400px 长边，
@@ -257,6 +261,15 @@ WGC 是**第三种并列选项**，不改变前两种：旧配置（没有 `wind
   同一句按 `textWakeDedupeSec` 去重；`textWakeKinds` 可选 ocr / clue / asr。它只读文本、不额外截图，因此对
   「采集没落帧」的时段同样有效；`puzzleWakePolicy` 的 passive/quiet 同样作用于这条通道（`text-wake` 在公告梯级里
   等同 wake）。
+- **静默整理**（`silentReviewEnabled`，默认关，实验）：与上面的唤醒是两条路。它在「新线索出现、一段对话停下 4 秒、
+  换镜后 3 秒且前一段有至少 2 条台词、已送达 3 次搭子回复」时发起一次**独立的后台模型调用**，不走会话回合、
+  不推桌宠、不播 TTS。输入只有最近 45 秒的文字（OCR / 线索扫描 / ASR）、最多 2 条本地小 VLM 描述和上一份笔记；
+  输出严格为一行 JSON：最多 3 条线索（区分「事实/待确认」）+ 2 条回复复盘，引用给定的证据 ID。笔记只在本场有效，
+  下一次画面唤醒或文本唤醒把它以 `【场内短笔记】` 放在最前面，并注明「以这次的画面和台词为准」。
+  限流固定在代码里（30 秒冷却、每 10 分钟 6 次、5 秒超时、320 输出 token、单飞）；会话忙、玩家刚提问/说话、
+  前台唤醒在发时会让路或取消。模型路由取陪看会话当前的 provider/model，取不到再用 Host 默认模型，都没有就跳过。
+  每次尝试写一条 `silent-review` 决策日志（原因、条数、耗时、token、跳过/失败原因），不复制原文；因为不改会话历史，
+  这轮调用**不**会出现在聊天气泡里。
 - **慢变化**（`changeDrift`，默认开）：与 3–5 秒（`changeDriftSec`，默认 4）前的网格基线比较，补发「渐变」事件，
   黑场渐亮/渐暗、缓慢推镜不再被逐帧阈值吃掉（窗口采集后端支持；全屏 tick 路径没有网格基线）。
 - 上一轮唤醒后模型没调用过任何工具 → 这一轮**扣住数据**，只发「先看图」；连续 5 次无回应就停止唤醒。
@@ -380,8 +393,8 @@ OCR 那三个调参项（一次读几帧、对话带缓冲、重复静音阈值�
   一律降级为 `comment`，不会把非法 kind 发出去。`priority` 50（自动）/ 80（提示）由应用侧排队，
   插件只在段边界发送，不打断正在播放的段。
 - 错误码：401 未授权、409（`duplicate-conflict` / `stale-generation` / `stale-seq` / queue-full）、
-  410 过期、413 超长。发送默认 **1.5s 超时**，超时/失败只记 `pet-delivery failed` 与 `petError`，
-  不阻塞气泡链路，也不影响陪看。
+  410 过期、413 超长。发送默认 **1.5s 超时**，超时/失败不会阻塞气泡链路，也不影响陪看；
+  结果按五类记进 `logs/decisions-*.jsonl` 的 `pet-delivery`（见下节「投递结果与端点退避」）。
 - 生命周期集中在一处（`STANDALONE_LIFETIMES`）：普通陪看 `startBy 8s / expiresAt 20s`、
   解谜提示 `15s / 45s`、唤醒回复 `12s / 30s`；测试气泡只带 15s 过期。
 - **流代次与租约**：插件每 1s 用 `POST /v1/streams/dsh-game-companion/state` 续约（`leaseMs=3000`，
@@ -422,10 +435,60 @@ OCR 那三个调参项（一次读几帧、对话带缓冲、重复静音阈值�
 - `petWithFrame`（默认开）会把最新一帧作为图片一起发过去，图片由本插件新增的
   `GET /dsh-game-companion/frame.png` 提供（仅回环）。
 - `petName` 默认 `main`，`petDurationMs` 默认 8000ms。
-- 发送失败**静默**（只记在 `game_watch status` 的「宠物：… 失败：…」里），不会影响陪看。
+- 发送失败**静默**：不影响陪看，但不再是黑箱——`game_watch status` 的宠物块会显示五类计数与端点退避剩余时间。
 
 要接自建的 Live2D 窗口，两种做法：把 `petBackend` 设为 `webhook` 并填地址；或者在
 `createPetBackend` 里加一个分支实现同一个 `say({ text, imageUrl, durationMs, meta })` 契约。
+
+### 投递结果与端点退避（build 57）
+
+`dsh-pet` 的 `/broadcast` 成功和失败都回 HTTP 200，靠 body 的 `ok` 区分；只看 `response.ok` 会把
+「限流/拒绝」当成「已送达」。所以每次投递都由 `lib/delivery-outcome.js` 归成五类：
+
+| 结果 | 什么时候 | 计退避 | 日志 status |
+|---|---|---|---|
+| `OK` | `ok:true`（含 standalone 的 `accepted`） | 清零 | `accepted` |
+| `SKIP` | 没发/发不了：`off`、空文本、`token-missing`、`no endpoint`、退避期内主动跳过 | 否 | `skipped` / `backoff-skip` |
+| `SOFT-FAIL` | HTTP 2xx 但 body `ok:false` / `accepted:false`（软拒绝） | 是 | `soft-fail` |
+| `THROTTLE` | HTTP 429 或 5xx（限流/过载） | 是 | `throttled` |
+| `FAIL` | 401/409/410/413、超时、`ECONNREFUSED` 等硬失败 | 是 | `failed` |
+
+- **端点级退避**：失败按 `30s × 2^(n-1)`、上限 **5 分钟**（`lib/delivery-outcome.js` 的
+  `DELIVERY_BACKOFF_BASE_MS` / `DELIVERY_BACKOFF_MAX_MS`），只压住**这个端点**——关掉的独立桌宠
+  不会连带静音玩家同时配置的 webhook。成功一次即清零。
+- **日志字段**：`kind=pet-delivery` 的条目在原有 `status/chars/segmentSeq` 之外带
+  `outcome / code / endpoint / httpStatus`；失败再加 `attempt / backoffMs / retryAt`。
+  `endpoint` 是脱敏后的键（webhook 地址去掉 userinfo/query/hash，避免令牌进日志）。
+- **状态面**：`game_watch status` 的 `pet.delivery` 给 `{ endpoint, counts: {OK,SKIP,SOFT-FAIL,THROTTLE,FAIL}, backoffMs?, attempts? }`；
+  配置页（`watchState`）同源。复盘时先数 `SOFT-FAIL`/`THROTTLE`，再看 `backoff-skip`，
+  就能把「桌宠没说话」拆成「模型没生成」和「投递失败」两种。
+- 退避只挡下一次发送，不在本轮阻塞重试：气泡本身 20–45 秒就过期，等一轮退避再发已经是旧台词。
+
+### 在线状态与离线暂存（build 58）
+
+探活从"谁需要谁探"收成一份缓存：`lib/pet-health.js` 的状态机持有唯一答案，采样 tick 只读、从不等待。
+
+- **轻探活**：只发一次 `GET /v1/status`（免鉴权、**1s 超时**、不读 app 配置、不探 `/v1/events` 鉴权）。
+  定时器 **2 秒**一次，`unref`、入 `loopTimers`，只挂在 standalone + 盯屏开启期间。判定沿用 app 自己的词汇：
+  `connected / starting / not-running / token-error / protocol-mismatch / error`。
+- **缓存规则是不对称的**：只有 `connected` 值得按 TTL（2 秒）复用；离线/未知每次探活都重探——
+  恢复检测不能被 TTL 挡住。`staleMs`（10 秒）之后 `peek().stale=true`，投递路径不再据此拦截。
+- **单飞**：租约、投递、配置页同时要答案时只发一个请求；`force`（配置页刷新）也只合并进在途探活。
+- **免费观测**：每秒的租约续约、每句投递、状态页的结果都通过 `noteResult()` 折进同一份缓存，不额外发请求。
+  任一 HTTP 应答（含 409/413/429）都证明"进程在"，只有网络类错误（`ECONNREFUSED`/`timeout`…）判离线。
+- **离线期间**：投递不再打端点，改为**单槽暂存最新一句**（`createOfflineHold`，新覆盖旧、只有 1 条），
+  决策日志记 `pet-delivery offline-hold`（`outcome=SKIP`，不计退避周期），更早的被覆盖（日志带 `overwritten:1`）。
+- **恢复钩子**：状态翻回 `connected` 时（`kind=pet-health` 一条，带 `from/to/detail/afterMs`）依次做三件事——
+  清掉该端点的投递退避（否则 app 重启 3 秒后还要再静默最多 30 秒）、立即续约一次租约、
+  把暂存的那句发出去；已过期的记 `offline-expired` 丢弃。
+- **设置解析复用**：`createStandaloneSettingsCache` 把 app `config.json` 的解析缓存 5 秒并单飞；
+  租约、投递、配置页、测试气泡共用一份（`standaloneToken` 留空时原本是每秒 + 每句各读一遍文件）。
+  配置保存事件与打开设置页会 `invalidate()`，所以改完令牌立刻生效。
+- **停止即清空**：关盯屏会停掉探活定时器并 `reset()` 缓存，上一局的"离线"不许挡住下一局第一句。
+- **状态面**：`game_watch status` / `watchState` 的 `pet.health` 给
+  `{ state, online, ageMs, stale, detail? }`（读缓存，零网络）；`pet.delivery.held=1` 表示有 1 句在等桌宠回来。
+- **采样路径不变**：`tick()` 里没有任何宠物/探活调用（`tests/pet-health-wiring.test.mjs` 用静态断言钉住），
+  所以关掉桌宠不会掉帧；2 秒探活与租约都挂在独立定时器上。
 
 ## 吐槽模式（build 23）
 
@@ -464,6 +527,14 @@ OCR 那三个调参项（一次读几帧、对话带缓冲、重复静音阈值�
 
 模型带 🐟 的回复照旧经 `session/event` 回显给宠物，所以气泡 + TTS 都沿用同一条链路。吐槽**不受**
 `petOnlyMarked` 的“有料”门槛限制（它本来就带标记），但仍受宠物后端开关约束。
+
+**人味（`toneEnabled`，默认关）**：在标记被切掉之后、拆条/限长之前，给 `🐟` 正文挂一个语气字。只加字，
+不删字、不改标点、不动数字和引号；`🧩` 谜题句、`petOnlyMarked` 之外的普通句、事实句、惊吓静音期、
+`credits/menu` 场景，以及 `classifyScene` 判成情绪/反转的句子都跳过；加上去超过 `petMaxChars` 就整句
+原样保留（绝不为了挂尾巴去截断）。seed 由 beatId 决定，所以同一拍重试得到同一句；`light` 约 1/6，
+`normal` 约 1/3，并且犹豫只出现在多句气泡的第二句——气泡必须从第一个字开口。算法来自
+[dsh-fish-tone](https://github.com/MX3a48c5/dsh-fish-tone)（MIT），裁掉了它的废话、语病层和微标记，
+只留尾巴与犹豫（`lib/tone.js`）。决策日志里每次实际改写记一条 `kind: "tone"`（加了几个字、哪一档）。
 
 ### 气泡排队
 dsh-pet 每收到一句就**替换**气泡，所以两次回复挨得近时，第二句会把第一句从屏幕中间抹掉。
@@ -920,3 +991,16 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
   - **提示词**：文本为空、仅画面变化的唤醒会在 `screenBlock` 之后插入一行 `[画面] …`；OCR 已经读到字时不调用（`has-text`）。预算沿用 `visionVlmMaxPer10Min`。
   - **预热**：开盯屏时先带一张 1×1 图片预热，权重与视觉编码器同时就绪（实测冷加载约 60 秒、预热后 0.3–0.5 秒）。`visionVlmPort` 默认 11434，旧值 8768 自动映射。
   - **设置**：配置页保留「小 VLM 描述」，模型名支持 `qwen3-vl:2b-instruct` 与 `qwen3.5:0.8b` 候选；`game_config` 同步 `visionVlm*` 字段。烘焙测试：`tests/vision-client`、`tests/vision-caption`。
+- **build 57**（2026-12-09 借鉴 dsh-pet-see-live 的调研落地）：
+  - **拼图时间轴**：`lib/sheet-plan.js` 新增 `sheetTimeline / formatOffsetSeconds / formatSpanSeconds / sheetManifestHeader`；`game_look frames:N` 每格清单加 `+Xs`（相对第一格）与整段跨度头；`cell:"03"` 放大结果带 `offsetSec / sheetSpanSec`；唤醒拼图文本用同一段头。九格不再被读成「一个瞬间」。
+  - **投递五分类**：新增 `lib/delivery-outcome.js`（`classifyDelivery` 把结果分成 OK / SKIP / SOFT-FAIL / THROTTLE / FAIL），`pet-backend` 的失败对象补 `httpStatus / softFail / code`；`deliverPetLine` 把 `outcome / code / endpoint / httpStatus`（失败再加 `attempt / backoffMs / retryAt`）写进 `pet-delivery` 决策日志。
+  - **端点级退避**：`createEndpointBackoff` 按端点记 30s×2^(n-1)、上限 5 分钟，成功清零；退避期内的投递记 `backoff-skip`，不占本轮发送。`game_watch status` 的 `pet.delivery` 给五类计数与剩余退避。
+  - **测试**：`tests/sheet-plan`、`tests/sheet-manifest-wiring`、`tests/delivery-outcome`、`tests/pet-delivery-wiring`、`tests/pet-backend`。
+  - **文档**：README 新增「数据去哪了」（本机落盘位置、三条会离开本机的路径、怎么删干净）。
+- **build 58**（2026-12-09 P1：探活从采样链路剥离）：
+  - **在线状态缓存**：新增 `lib/pet-health.js`（`createPetHealth` + `createOfflineHold` 两个纯状态机）。唯一一份 `connected / starting / not-running / token-error / protocol-mismatch / error` 状态，2 秒轻探活（一次 `GET /v1/status`、1s 超时）、TTL 只对 connected 生效、单飞、`noteResult` 免费吸收租约/投递/状态页的结果。
+  - **轻探活与设置缓存**：`pet-backend.js` 新增 `probe()` 与 `createStandaloneSettingsCache`（5s TTL、单飞、可失效）；租约、投递、配置页、测试气泡共用一个 standalone backend 与一份设置解析，`standaloneToken` 留空时不再每秒读 `config.json`。
+  - **采样不受影响**：`tick()` 保持零宠物调用（静态测试钉住）；探活与租约都在各自 `unref` 定时器上。
+  - **掉线语义**：已知离线时跳过 1 Hz 租约写、投递改为单槽暂存最新一句（`offline-hold`，不计投递退避）；恢复时清端点退避、立即续约、只补发最新一句（过期记 `offline-expired`）。`pet-health` 翻转日志带 `from/to/detail/afterMs`。
+  - **状态面**：`game_watch status` / `watchState` 的 `pet.health` 与 `pet.delivery.held`；配置页打开/刷新仍是唯一付费做完整 `status()` 的入口，结果写回缓存。
+  - **测试**：`tests/pet-health`（23）、`tests/pet-health-wiring`（11）、`tests/pet-backend`（19）、`tests/pet-standalone`（29）、`tests/pet-standalone-route`（4，含"一次状态探活后 game_watch 读同一份缓存"）。

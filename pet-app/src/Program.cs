@@ -142,37 +142,59 @@ namespace DshPet
                 Console.WriteLine(Json.Serialize(pack.ToReport(), true));
                 return pack.Ok ? 0 : 1;
             }
-            // Azure TTS check without starting the pet: proves key, region and a
-            // style in one command, and leaves the WAV in the cache.
+            // Cloud TTS check without starting the pet: proves key, region/endpoint
+            // and a style in one command, and leaves the WAV in the cache.
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i] != "--tts-test") continue;
                 CliOptions ttsOptions = CliOptions.Parse(args);
                 AppPaths ttsPaths = AppPaths.Create(ttsOptions.Profile, ttsOptions.DataDir);
+                // This branch returns before the normal startup path, so the log
+                // would stay uninitialised and a failed probe would be silent.
+                try { ttsPaths.Ensure(); } catch { }
+                Log.Init(ttsPaths.LogFile, string.IsNullOrEmpty(ttsOptions.LogLevel) ? "info" : ttsOptions.LogLevel);
                 AzureTts.DataDir = ttsPaths.DataDir;
                 AppConfig ttsConfig = AppConfig.Load(ttsPaths.ConfigFile, ttsPaths.Profile);
+                string mode = ValueAfter(args, "--mode") ?? ttsConfig.Speech.CloudMode;
                 string style = ValueAfter(args, "--style") ?? "";
                 string text = ValueAfter(args, "--text") ?? "你终于回来了，我等了好久好久。";
-                string mapped, degree, pitch;
-                AzureTts.StyleFor(style, out mapped, out degree, out pitch);
                 byte[] audio;
                 string error;
-                bool ok = AzureTts.Synthesize(text, ttsConfig.Speech.CloudVoice, mapped, degree, pitch,
-                    ttsConfig.Speech.CloudKey, ttsConfig.Speech.CloudRegion, Math.Max(2000, ttsConfig.Speech.CloudTimeoutMs),
-                    out audio, out error);
+                bool ok;
+                string label;
+                if (mode == "qwen")
+                {
+                    string voice = string.IsNullOrEmpty(ttsConfig.Speech.CloudVoice) ? QwenTts.DefaultVoice : ttsConfig.Speech.CloudVoice;
+                    string model = string.IsNullOrEmpty(ttsConfig.Speech.CloudModel) ? QwenTts.DefaultModel : ttsConfig.Speech.CloudModel;
+                    string endpoint = string.IsNullOrEmpty(ttsConfig.Speech.CloudEndpoint) ? QwenTts.DefaultEndpoint : ttsConfig.Speech.CloudEndpoint;
+                    label = "qwen model=" + model + " voice=" + voice + " instruction=" + QwenTts.InstructionFor(style);
+                    ok = QwenTts.Synthesize(text, model, voice, QwenTts.InstructionFor(style), endpoint,
+                        ttsConfig.Speech.CloudKey, ttsConfig.Speech.Volume, Math.Max(6000, ttsConfig.Speech.CloudTimeoutMs),
+                        out audio, out error);
+                }
+                else
+                {
+                    string mapped, degree, pitch;
+                    AzureTts.StyleFor(style, out mapped, out degree, out pitch);
+                    label = "azure style=" + mapped + " voice=" + ttsConfig.Speech.CloudVoice;
+                    ok = AzureTts.Synthesize(text, ttsConfig.Speech.CloudVoice, mapped, degree, pitch,
+                        ttsConfig.Speech.CloudKey, ttsConfig.Speech.CloudRegion, Math.Max(2000, ttsConfig.Speech.CloudTimeoutMs),
+                        out audio, out error);
+                }
                 long duration = ok ? AzureTts.DurationMs(audio) : 0;
                 if (ok)
                 {
-                    Console.WriteLine("ok style=" + mapped + " voice=" + ttsConfig.Speech.CloudVoice +
-                                      " durationMs=" + duration);
+                    Console.WriteLine("ok " + label + " durationMs=" + duration);
+                    Log.Info("speech", "tts-test ok " + label + " durationMs=" + duration);
                     if (!AzureTts.PlayVoice(audio)) { Console.WriteLine("failed error=audio-output-playback-rejected"); return 1; }
                     System.Threading.Thread.Sleep((int)Math.Min(15000, Math.Max(800, duration + 400)));
                     AzureTts.StopPlayback();
                 }
                 else
                 {
-                    Console.WriteLine("failed error=" + error + " region=" + ttsConfig.Speech.CloudRegion +
+                    Console.WriteLine("failed error=" + error + " mode=" + mode + " " + label +
                                       " key=" + (string.IsNullOrEmpty(ttsConfig.Speech.CloudKey) ? "empty" : "set"));
+                    Log.Warn("speech", "tts-test failed mode=" + mode + " error=" + error + " " + label);
                 }
                 return ok ? 0 : 1;
             }

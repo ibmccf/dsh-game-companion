@@ -6,6 +6,8 @@ import {
   RETENTION_PRESETS,
   estimateDiskBytes,
   formatBytes,
+  frameDiskWatermark,
+  plannedFrameSeconds,
   isRetentionPreset,
   retentionMinutes,
   retentionPlan,
@@ -54,6 +56,21 @@ test('the caps are sized for a five-hour long-form run', () => {
     minutes: 300, keepFrames: 4500, frameHistory: 4500, keepTextEvents: 3000, eventCapacity: 9000,
   })
   assert.equal(RETENTION_LIMITS.keepFrames, 4500)
+})
+
+test('denser capture grows the frame rings but not the text and event rings', () => {
+  assert.equal(plannedFrameSeconds(3000, 1500), 4)
+  assert.equal(plannedFrameSeconds(800, 1500), 1.8)
+  assert.equal(plannedFrameSeconds(0, 1500), 1.5)
+  assert.deepEqual(retentionPlan(15, plannedFrameSeconds(800)), {
+    minutes: 15, keepFrames: 500, frameHistory: 500, keepTextEvents: 150, eventCapacity: 450,
+  })
+})
+
+test('disk watermark distinguishes insufficient, sufficient and unknown space', () => {
+  assert.equal(frameDiskWatermark(199, 100, 100).state, 'low')
+  assert.equal(frameDiskWatermark(200, 100, 100).state, 'ok')
+  assert.equal(frameDiskWatermark(null, 100, 100).state, 'unknown')
 })
 
 test('disk estimate only counts frames', () => {

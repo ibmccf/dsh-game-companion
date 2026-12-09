@@ -17,6 +17,21 @@ import {
   upsertPuzzle,
 } from '../lib/puzzle-state.js'
 
+test('a withdrawn clue stays out of the digest and remains distinct from a new observation', () => {
+  const { clue } = upsertClue([], { kind: 'number', value: '117', evidence: ['ev_000001'], evidenceScope: 'first' }, 1)
+  const withdrawn = { ...clue, reviewStatus: 'invalidated', reviewHistory: [{ before: '117' }] }
+  assert.equal(formatPuzzleDigest({ clues: [withdrawn] }), '')
+  const puzzle = { puzzleId: 'p_001', description: '机关', clues: [] }
+  assert.equal(linkClueToPuzzle([puzzle], [withdrawn], puzzle.puzzleId, clue.clueId).ok, false)
+  const next = upsertClue([withdrawn], { kind: 'number', value: '117', evidence: ['ev_000002'], evidenceScope: 'second' }, 2)
+  assert.equal(next.created, true)
+  assert.notEqual(next.clue.clueId, withdrawn.clueId)
+  assert.deepEqual(next.clues[0], withdrawn)
+  assert.match(formatPuzzleDigest({ clues: next.clues }), /117/)
+  const mixed = upsertClue([next.clue], { kind: 'number', value: '117', evidence: ['ev_000001'], evidenceScope: 'third' }, 3)
+  assert.equal(mixed.clue.evidenceScope, undefined)
+})
+
 test('a clue without evidence is coerced to hypothesis', () => {
   const clue = normalizeClue({ kind: 'number', value: '2413', layer: 'observation' })
   assert.equal(clue.layer, 'hypothesis')

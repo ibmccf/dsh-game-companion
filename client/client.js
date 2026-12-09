@@ -20,7 +20,21 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
-    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'minGapMs', 'autoCrop', 'captureRect', 'autoVideoBox', 'videoBoxIntervalSec', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'textWakeEnabled', 'textWakeMinScore', 'textWakeGapSec', 'textWakeMaxPer10Min', 'textWakeStaticSec', 'changeDrift', 'changeDriftSec', 'wakeMergeWhileBusy', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'standalonePort', 'standaloneToken', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min', 'petSplitSegments', 'banterPace', 'memoryFactsPerCharacter', 'audioChannels', 'changeLocalCut', 'changeAreaCut', 'visionVlm', 'visionVlmModel', 'visionVlmMaxPer10Min', 'visionVlmPort']
+    const LOCALE_NS = 'dsh-game-companion'
+    const silentReviewCopy = {
+      zh: {
+        silentReviewTitle: '静默整理（实验）',
+        silentReviewToggle: '启用静默整理',
+        silentReviewHint: '盯屏时遇到新线索、对话停顿或连续回复后，可能向配置的模型发送近期字幕、音频转写和已送达的搭子回复等文字资料，用于做短笔记。不上传截图或音频，不发言；可独立于主动提醒开启，会增加模型用量。保存后生效。',
+      },
+      en: {
+        silentReviewTitle: 'Silent review (experimental)',
+        silentReviewToggle: 'Enable silent review',
+        silentReviewHint: 'While watching, new clues, a pause in dialogue, or several replies may send recent subtitles, audio transcripts, and delivered companion replies as text to the configured model for short notes. It does not upload screenshots or audio or send a reply. It works with proactive alerts off and adds model usage. Changes take effect after saving.',
+      },
+    }
+    const fallbackTranslate = key => silentReviewCopy.zh[key]
+    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'minGapMs', 'autoCrop', 'captureRect', 'autoVideoBox', 'videoBoxIntervalSec', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'textWakeEnabled', 'textWakeMinScore', 'textWakeGapSec', 'textWakeMaxPer10Min', 'textWakeStaticSec', 'textWakeQuestionScore', 'textWakeSurpriseScore', 'textWakeSelfAskScore', 'textWakeUrgentBypass', 'textWakeUrgentMinGapSec', 'textWakeUrgentMinScore', 'echoSplitSentences', 'echoMinClauseLength', 'echoMinClauseSimilarity', 'flashWakeEnabled', 'flashWakeGapSec', 'flashWakeMaxPer10Min', 'scareWakeEnabled', 'scareWakeFallbackSec', 'changeDrift', 'changeDriftSec', 'wakeMergeWhileBusy', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'standalonePort', 'standaloneToken', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min', 'petSplitSegments', 'banterPace', 'memoryFactsPerCharacter', 'audioChannels', 'changeLocalCut', 'changeAreaCut', 'visionVlm', 'visionVlmModel', 'visionVlmMaxPer10Min', 'visionVlmPort']
 
     /**
      * Only the preset labels live here. The preview text is whatever the Host
@@ -28,6 +42,8 @@ window.__ModuleLoader__.load({
      * the next wake actually sends (the old local copy did drift: it still capped
      * replies at a much longer length than the Host allowed).
      */
+    FIELDS.push('silentReviewEnabled')
+    FIELDS.push('toneEnabled', 'toneStrength')
     // The semantic group writes through the same save path as every other row.
     FIELDS.push('semanticEnabled', 'semanticShadow', 'semanticDedup', 'semanticDedupThreshold', 'semanticDedupWindowSec', 'semanticRecall', 'semanticRecallThreshold', 'semanticRecallTopN', 'semanticRecallBudget', 'semanticModelPath', 'semanticTimeoutMs', 'semanticServicePort')
     // 主体被破坏的主动唤醒、定时巡场、血腥快通道
@@ -384,8 +400,9 @@ window.__ModuleLoader__.load({
       const singleControl = ['input', 'select', 'textarea'].includes(vnodeTag(props.children))
       return h(singleControl ? 'label' : 'div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
         h('span', { style: { display: 'inline-flex', alignItems: 'center', fontSize: '13px', fontWeight: 600, color: text.primary } },
-          props.label, h(HintBadge, { hint: props.hint })),
+          props.label, !props.inlineHint && h(HintBadge, { hint: props.hint })),
         props.children,
+        props.inlineHint ? h('p', { id: props.inlineHint, style: { margin: 0, fontSize: '12px', lineHeight: 1.6, color: 'var(--dsw-alias-label-secondary)' } }, props.hint) : null,
       )
     }
 
@@ -426,7 +443,7 @@ window.__ModuleLoader__.load({
         group('采集目标', '采集范围|窗口目标'),
         group('画面裁剪', '自动裁黑边|播放器裁剪'),
         group('字幕识别', '文字识别（OCR）|识别引擎|OCR 语言'),
-        group('采样间隔与变化识别', '采样间隔（毫秒）|变化阈值（%）|局部突变也唤醒|面积变化也唤醒', { advanced: true }),
+        group('采样间隔与变化识别', '采样间隔（毫秒）|存帧最小间隔（毫秒）|变化阈值（%）|局部突变也唤醒|面积变化也唤醒', { advanced: true }),
         group('字幕精度与缓冲', '一次读几帧|对话带缓冲|重复静音阈值', { advanced: true, requires: '开启文字识别（OCR）。' }),
         group('非文字画面', '小 VLM 描述|小 VLM 主动唤醒|小 VLM 巡场|血腥/闪光快通道', { advanced: true }),
       ],
@@ -437,10 +454,11 @@ window.__ModuleLoader__.load({
         group('多通道音频', '多通道（实验）', { advanced: true }),
       ],
       '提醒与桌宠': [
-        group('提醒频率', '变化时主动提醒|最短提醒间隔（秒）|不限提醒条数（实时模式）|每 10 分钟提醒上限（条）|台词/线索也提醒', { requires: '开启「变化时主动提醒」。' }),
+        group('提醒频率', '变化时主动提醒|最短提醒间隔（秒）|不限提醒条数（实时模式）|每 10 分钟提醒上限（条）|台词/线索也提醒|silentReviewEnabled'),
         group('回复风格', '唤醒提示词|自定义唤醒指令', { requires: '开启「变化时主动提醒」。' }),
+        group('语音唤醒与回声', '疑问 / 惊讶 / 自问自答的权重|这类事件可插队|回声过滤（自己的声音）'),
         group('提示词预览与唤醒细节', '实际发送的提示词|文本唤醒的节奏|唤醒时附带画面|带上多少语音|复用专用盯屏对话|全局影子运行', { advanced: true, requires: '开启「变化时主动提醒」。' }),
-        group('桌宠与吐槽', '显示在哪|念出来|吐槽模式|吐槽间隔（秒）|事实吐槽间隔（秒）|节奏|什么时候开口', { requires: '选择一个桌宠后端。' }),
+        group('桌宠与吐槽', '显示在哪|念出来|人味（实验）|掰多少|吐槽模式|吐槽间隔（秒）|事实吐槽间隔（秒）|节奏|什么时候开口', { requires: '选择一个桌宠后端。' }),
         group('气泡与桌宠连接', '宠物名称|显示时长（毫秒）|气泡字数上限|长回复拆条|只发有料的|配合动作|附带画面|后端地址|独立桌宠端口|配对令牌|连接与测试', { advanced: true, requires: '选择一个桌宠后端。' }),
         group('吐槽触发与指令', 'HUD 区域|影子验证|开腔门槛|取词窗口（秒）|自定义吐槽指令|吐槽指令', { advanced: true, requires: '选择一个桌宠后端。' }),
       ],
@@ -453,7 +471,7 @@ window.__ModuleLoader__.load({
       ],
       '恐怖解谜': [
         group('解谜陪看', '恐怖解谜扩展|游戏 ID|周目 / 存档|默认提示等级|新线索提醒间隔（秒）', { requires: '开启恐怖解谜扩展。' }),
-        group('惊吓反应', '惊吓静音（秒）|惊吓反应|紧张时降频', { requires: '开启恐怖解谜扩展。' }),
+        group('惊吓反应', '惊吓静音（秒）|惊吓反应|未确认闪屏唤醒|惊吓反应改由模型说|紧张时降频', { requires: '开启恐怖解谜扩展。' }),
         group('线索扫描与回复', '静态巡检间隔（秒）|线索识别区域|暗图增强|回复字数上限|剧透拦截日志', { advanced: true, requires: '开启恐怖解谜扩展。' }),
         group('叠加策略', '陪看唤醒|吐槽|OCR 优先级|提示词附录上限（字）|两路共用配额|剧透过滤|解谜写入总上限（条/10 分钟）', { advanced: true, requires: '开启恐怖解谜扩展。' }),
       ],
@@ -472,7 +490,8 @@ window.__ModuleLoader__.load({
     requires('小 VLM 主动唤醒|小 VLM 巡场|血腥/闪光快通道', '开启「启用小 VLM」，并填好 Ollama 视觉模型。')
     requires('API 地址|密钥环境变量', '选择远端 HTTP API 引擎。')
     requires('响度阈值（dB）', '开启语音转写，并将静音判定设为响度阈值。')
-    requires('文本唤醒的节奏', '开启主动提醒和「台词/线索也提醒」。')
+    requires('最短提醒间隔（秒）|不限提醒条数（实时模式）|台词/线索也提醒', '开启「变化时主动提醒」。')
+    requires('文本唤醒的节奏|疑问 / 惊讶 / 自问自答的权重|这类事件可插队', '开启主动提醒和「台词/线索也提醒」。')
     requires('每 10 分钟提醒上限（条）', '开启主动提醒，并关闭「不限提醒条数」。')
     requires('自定义唤醒指令', '开启主动提醒并选择「自定义」唤醒提示词。')
     requires('吐槽间隔（秒）|节奏|什么时候开口|取词窗口（秒）|自定义吐槽指令', '选择桌宠后端，并将吐槽模式设为「按台词」。')
@@ -481,6 +500,7 @@ window.__ModuleLoader__.load({
     requires('吐槽指令', '选择按台词吐槽，并开启「自定义吐槽指令」。')
     requires('独立桌宠端口|配对令牌|连接与测试', '将桌宠显示位置设为「独立桌宠」。')
     requires('后端地址', '选择 dsh-pet 或 Webhook 桌宠后端。')
+    requires('掰多少', '先打开「人味（实验）」。')
     requires('本档保留', '选择 15、30 或 60 分钟的保留档位。')
     requires('预估磁盘占用', '将保留时长切换为「自定义」。')
 
@@ -492,7 +512,8 @@ window.__ModuleLoader__.load({
       if (Array.isArray(node)) {
         node.forEach(child => collectRows(child, rows))
       } else if (vnodeTag(node) === Row) {
-        rows.set(vnodeProps(node).label, node)
+        const props = vnodeProps(node)
+        rows.set(props.fieldId ?? props.label, node)
       } else if (vnodeTag(node)) {
         collectRows(vnodeChildren(node), rows)
       }
@@ -560,7 +581,7 @@ window.__ModuleLoader__.load({
       }
     `
 
-    function SettingsLayout({ fields, footer, location, navigate }) {
+    function SettingsLayout({ fields, footer, location, navigate, t }) {
       const { page, query, target } = location
       const input = React.useRef(null)
       const destination = React.useRef(null)
@@ -570,6 +591,7 @@ window.__ModuleLoader__.load({
       const targetAvailable = rows.has(target)
       const selected = target && directory.find(entry => entry.page === page && entry.label === target)
       const condition = entry => searchHints[entry.label] || entry.section.requires
+      const displayLabel = label => label === 'silentReviewEnabled' ? t('silentReviewTitle') : label
       const open = (nextPage, nextTarget = '') => navigate({ page: nextPage, target: nextTarget, query: '' })
 
       React.useEffect(() => {
@@ -583,7 +605,7 @@ window.__ModuleLoader__.load({
 
       const results = needle && directory.filter(entry => {
         const hint = rows.has(entry.label) ? vnodeProps(rows.get(entry.label)).hint : ''
-        return [entry.label, entry.page, entry.section.title, hint].some(value => value && value.toLowerCase().includes(needle))
+        return [displayLabel(entry.label), entry.page, entry.section.title, hint].some(value => value && value.toLowerCase().includes(needle))
       })
 
       const renderGroup = section => {
@@ -621,7 +643,7 @@ window.__ModuleLoader__.load({
               h('p', { role: 'status', className: 'fgc-note' }, results.length ? `找到 ${results.length} 项设置` : '没有匹配的设置，试试「窗口」「热词」或「提醒」。'),
               results.map(entry => h('button', {
                 type: 'button', key: entry.label, className: 'fgc-result', onClick: () => open(entry.page, entry.label),
-              }, h('strong', null, entry.label), h('small', null, entry.page + ' / ' + entry.section.title + (rows.has(entry.label) ? '' : ' · ' + condition(entry))))))
+              }, h('strong', null, displayLabel(entry.label)), h('small', null, entry.page + ' / ' + entry.section.title + (rows.has(entry.label) ? '' : ' · ' + condition(entry))))))
               : pages[page].map(renderGroup))),
         footer)
     }
@@ -1257,6 +1279,7 @@ window.__ModuleLoader__.load({
           type: 'checkbox',
           checked: props.checked === true,
           disabled: props.disabled,
+          'aria-describedby': props.describedBy,
           onChange: (event) => props.onChange(event.target.checked),
         }),
         props.label,
@@ -1426,6 +1449,8 @@ window.__ModuleLoader__.load({
      * @param props - `snapshot` (Host config snapshot) and `mutate` (Host write queue).
      */
     function ConfigFields(props) {
+      const t = props.t ?? fallbackTranslate
+      const silentReviewHintId = React.useId ? React.useId() : 'fgc-silent-review-hint'
       const snapshot = props.snapshot
       const revision = snapshot ? snapshot.revision : undefined
       const values = snapshot && snapshot.status === 'ready' && snapshot.value ? snapshot.value : undefined
@@ -2273,6 +2298,20 @@ window.__ModuleLoader__.load({
               }),
               '画面不动、台词有信息也叫醒我',
             )) : null,
+        h(Row, {
+          fieldId: 'silentReviewEnabled',
+          label: t('silentReviewTitle'),
+          hint: t('silentReviewHint'),
+          inlineHint: silentReviewHintId,
+        },
+          h(Toggle, {
+            label: t('silentReviewToggle'),
+            describedBy: silentReviewHintId,
+            checked: draft.values.silentReviewEnabled === true,
+            disabled,
+            onChange: (on) => update('silentReviewEnabled', on),
+          })),
+
         draft.values.autoNotify === true && draft.values.textWakeEnabled !== false
           ? h(Row, {
             label: '文本唤醒的节奏',
@@ -2323,6 +2362,182 @@ window.__ModuleLoader__.load({
                 style: inputStyle(disabled),
               }),
               h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '秒')))
+          : null,
+
+        draft.values.autoNotify === true && draft.values.textWakeEnabled !== false
+          ? h(Row, {
+            label: '疑问 / 惊讶 / 自问自答的权重',
+            hint: '主播反问、被吓到、或者自己问自己答的时候，是最该接话的三刻。旧版三项都只算 10 分，对着 45 分门槛永远唤不醒。建议 25 / 20 / 30；设 0 就退回旧行为。',
+          },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', maxWidth: '620px' } },
+              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '疑问'),
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 80,
+                step: 5,
+                value: String(draft.values.textWakeQuestionScore ?? 25),
+                disabled,
+                onChange: (event) => update('textWakeQuestionScore', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '分；惊恐'),
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 80,
+                step: 5,
+                value: String(draft.values.textWakeSurpriseScore ?? 20),
+                disabled,
+                onChange: (event) => update('textWakeSurpriseScore', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '分；自问自答'),
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 80,
+                step: 5,
+                value: String(draft.values.textWakeSelfAskScore ?? 30),
+                disabled,
+                onChange: (event) => update('textWakeSelfAskScore', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '分')))
+          : null,
+
+        draft.values.autoNotify === true && draft.values.textWakeEnabled !== false
+          ? h(Row, {
+            label: '这类事件可插队',
+            hint: '被反问、被吓到是瞬时事件，等满 30 秒再答就不是迟答而是答错。开启后它们跳过画面唤醒后的静默期与共用间隔，只受自己的最小间隔约束；每 10 分钟条数上限仍然有效。',
+          },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', maxWidth: '580px' } },
+              h(Toggle, {
+                label: '允许插队',
+                checked: draft.values.textWakeUrgentBypass !== false,
+                disabled,
+                onChange: (on) => update('textWakeUrgentBypass', on),
+              }),
+              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '最小间隔'),
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 120,
+                step: 2,
+                value: String(draft.values.textWakeUrgentMinGapSec ?? 8),
+                disabled,
+                onChange: (event) => update('textWakeUrgentMinGapSec', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '秒；这类事件的门槛'),
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 100,
+                step: 5,
+                value: String(draft.values.textWakeUrgentMinScore ?? 25),
+                disabled,
+                onChange: (event) => update('textWakeUrgentMinScore', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '分')))
+          : null,
+
+        h(Row, {
+          label: '回声过滤（自己的声音）',
+          hint: '桌宠会朗读，系统回环把这句话又录回来。开启分句比对后，一段被 ASR 拼成长句的转写也能认出里面属于自己的一句。最短片段与相似度是核心参考：太松会误吞游戏台词，太紧会漏。',
+        },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', maxWidth: '640px' } },
+            h(Toggle, {
+              label: '先分句再比对',
+              checked: draft.values.echoSplitSentences !== false,
+              disabled,
+              onChange: (on) => update('echoSplitSentences', on),
+            }),
+            h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '最短片段'),
+            h('input', {
+              type: 'number',
+              min: 3,
+              max: 20,
+              step: 1,
+              value: String(draft.values.echoMinClauseLength ?? 6),
+              disabled,
+              onChange: (event) => update('echoMinClauseLength', Number(event.target.value)),
+              style: inputStyle(disabled),
+            }),
+            h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '字；相似度'),
+            h('input', {
+              type: 'number',
+              min: 0.5,
+              max: 1,
+              step: 0.05,
+              value: String(draft.values.echoMinClauseSimilarity ?? 0.85),
+              disabled,
+              onChange: (event) => update('echoMinClauseSimilarity', Number(event.target.value)),
+              style: inputStyle(disabled),
+            }))),
+
+        draft.values.gameMode === 'horror-puzzle'
+          ? h(Row, {
+            label: '未确认闪屏唤醒',
+            hint: '白闪 / 红屏 / 跳脸在惊吓门槛里算"证据不足"，现在既不静音也不说话。开启后改走单独通道：带上那一刻的帧唤醒一次、只看一眼、说一句短的，不写静音窗口，配额独立。',
+          },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', maxWidth: '620px' } },
+              h(Toggle, {
+                label: '闪屏时看一眼',
+                checked: draft.values.flashWakeEnabled !== false,
+                disabled,
+                onChange: (on) => update('flashWakeEnabled', on),
+              }),
+              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '间隔 ≥'),
+              h('input', {
+                type: 'number',
+                min: 5,
+                max: 600,
+                step: 5,
+                value: String(draft.values.flashWakeGapSec ?? 60),
+                disabled,
+                onChange: (event) => update('flashWakeGapSec', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '秒；每 10 分钟'),
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 60,
+                step: 1,
+                value: String(draft.values.flashWakeMaxPer10Min ?? 4),
+                disabled,
+                onChange: (event) => update('flashWakeMaxPer10Min', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '次')))
+          : null,
+
+        draft.values.gameMode === 'horror-puzzle'
+          ? h(Row, {
+            label: '惊吓反应改由模型说',
+            hint: '已确认的尖叫 / 鬼叫原本从三条固定台词里挑一句；开启后改成带触发原因的唤醒，让回复贴合当下。兜底秒数是模型没回话时退回固定台词的时间，0 = 不兜底。',
+          },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', maxWidth: '600px' } },
+              h(Toggle, {
+                label: '用模型回复',
+                checked: draft.values.scareWakeEnabled !== false,
+                disabled,
+                onChange: (on) => update('scareWakeEnabled', on),
+              }),
+              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '兜底'),
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 30,
+                step: 1,
+                value: String(draft.values.scareWakeFallbackSec ?? 4),
+                disabled,
+                onChange: (event) => update('scareWakeFallbackSec', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }),
+              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '秒后仍无回复就退回固定台词')))
           : null,
 
         draft.values.autoNotify === true
@@ -3114,6 +3329,27 @@ window.__ModuleLoader__.load({
                 onChange: (on) => update('petSpeak', on),
               })),
 
+            h(Row, { label: '人味（实验）', hint: '给 🐟 气泡的正文加一个没用的语气字（啊 / 啦 / 嘛 / 的），像真人说话那样松一点。只加字，不改内容、不碰数字与引号；谜题句、事实句和恐怖/告别场景一律不动；加上去会超字数就整句放弃。同一个节拍永远得到同一句。默认关。' },
+              h(Toggle, {
+                label: '给气泡加一点人味',
+                checked: draft.values.toneEnabled === true,
+                disabled,
+                onChange: (on) => update('toneEnabled', on),
+              })),
+
+            draft.values.toneEnabled === true
+              ? h(Row, { label: '掰多少', hint: '轻：大约六句里挂一次尾巴；中：三句里一次，短句更容易被犹豫断一下。两种都只加一两个字。' },
+                h('select', {
+                  value: draft.values.toneStrength === 'normal' ? 'normal' : 'light',
+                  disabled,
+                  onChange: (event) => update('toneStrength', event.target.value),
+                  style: inputStyle(disabled),
+                }, [
+                  { value: 'light', label: '轻（默认）' },
+                  { value: 'normal', label: '中' },
+                ].map((option) => h('option', { key: option.value, value: option.value }, option.label))))
+              : null,
+
             h(Row, { label: '吐槽模式', hint: '按台词：有对白才吐槽；按玩法事实：只对 HUD 中确认的事件开口，替代普通画面唤醒；关闭只停独立吐槽。' },
               h('select', {
                 value: ['lines', 'facts'].includes(draft.values.banterMode) ? draft.values.banterMode : 'off',
@@ -3322,7 +3558,7 @@ window.__ModuleLoader__.load({
           }, '撤销修改'),
       )
 
-      return h(SettingsLayout, { fields, footer, location, navigate: setLocation })
+      return h(SettingsLayout, { fields, footer, location, navigate: setLocation, t })
     }
 
     /** Subscribe to a Host form without requiring a particular React version. */
@@ -3356,6 +3592,7 @@ window.__ModuleLoader__.load({
         h('h2', { style: { margin: '0 0 6px', fontSize: '16px', fontWeight: 700, color: text.primary } }, '肥鱼实况'),
         h(ConfigFields, {
           snapshot,
+          t: props.t,
           mutate: (ops) => form.mutate(ops),
         }),
       )
@@ -3367,7 +3604,7 @@ window.__ModuleLoader__.load({
       if (!form) {
         return h('p', { style: { fontSize: '13px', color: text.secondary } }, '这个入口没有提供配置表单。')
       }
-      return h(ConfigFields, { snapshot: form.state, mutate: (ops) => form.mutate(ops) })
+      return h(ConfigFields, { snapshot: form.state, mutate: (ops) => form.mutate(ops), t: props.t })
     }
 
     /** Build the editable draft from accepted Host values. */
@@ -3399,10 +3636,25 @@ window.__ModuleLoader__.load({
       if (!Number.isFinite(next.wakeSpeechLines)) next.wakeSpeechLines = 4
       if (next.autoNotify === undefined) next.autoNotify = false
       if (next.textWakeEnabled === undefined) next.textWakeEnabled = true
+      next.silentReviewEnabled = next.silentReviewEnabled === true
       if (!Number.isFinite(next.textWakeMinScore)) next.textWakeMinScore = 45
       if (!Number.isFinite(next.textWakeGapSec)) next.textWakeGapSec = 30
       if (!Number.isFinite(next.textWakeMaxPer10Min)) next.textWakeMaxPer10Min = 6
       if (!Number.isFinite(next.textWakeStaticSec)) next.textWakeStaticSec = 20
+      if (!Number.isFinite(next.textWakeQuestionScore)) next.textWakeQuestionScore = 25
+      if (!Number.isFinite(next.textWakeSurpriseScore)) next.textWakeSurpriseScore = 20
+      if (!Number.isFinite(next.textWakeSelfAskScore)) next.textWakeSelfAskScore = 30
+      if (next.textWakeUrgentBypass === undefined) next.textWakeUrgentBypass = true
+      if (!Number.isFinite(next.textWakeUrgentMinGapSec)) next.textWakeUrgentMinGapSec = 8
+      if (!Number.isFinite(next.textWakeUrgentMinScore)) next.textWakeUrgentMinScore = 25
+      if (next.echoSplitSentences === undefined) next.echoSplitSentences = true
+      if (!Number.isFinite(next.echoMinClauseLength)) next.echoMinClauseLength = 6
+      if (!Number.isFinite(next.echoMinClauseSimilarity)) next.echoMinClauseSimilarity = 0.85
+      if (next.flashWakeEnabled === undefined) next.flashWakeEnabled = true
+      if (!Number.isFinite(next.flashWakeGapSec)) next.flashWakeGapSec = 60
+      if (!Number.isFinite(next.flashWakeMaxPer10Min)) next.flashWakeMaxPer10Min = 4
+      if (next.scareWakeEnabled === undefined) next.scareWakeEnabled = true
+      if (!Number.isFinite(next.scareWakeFallbackSec)) next.scareWakeFallbackSec = 4
       if (next.changeDrift === undefined) next.changeDrift = true
       if (!Number.isFinite(next.changeDriftSec)) next.changeDriftSec = 4
       if (next.wakeMergeWhileBusy === undefined) next.wakeMergeWhileBusy = true
@@ -3481,6 +3733,8 @@ window.__ModuleLoader__.load({
       if (!Number.isFinite(next.petDurationMs)) next.petDurationMs = 8000
       if (!Number.isFinite(next.petMaxChars)) next.petMaxChars = 28
       if (next.petOnlyMarked === undefined) next.petOnlyMarked = true
+      if (next.toneEnabled === undefined) next.toneEnabled = false
+      if (!['light', 'normal'].includes(next.toneStrength)) next.toneStrength = 'light'
       if (next.petSpeak === undefined) next.petSpeak = true
       if (next.petAnimations === undefined) next.petAnimations = true
       if (next.decisionLog === undefined) next.decisionLog = true
@@ -3531,6 +3785,7 @@ window.__ModuleLoader__.load({
      */
     function sameField(key, left, right) {
       if (key === 'windowCaptureBackend') return (left === 'wgc') === (right === 'wgc')
+      if (key === 'silentReviewEnabled') return (left === true) === (right === true)
       // A legacy row never wrote the standalone fields; their defaults must not
       // make the page look dirty or write them on an unrelated save.
       if (key === 'standalonePort') {
@@ -3618,11 +3873,25 @@ window.__ModuleLoader__.load({
         if (key === 'asrArtifactFilter') value = value !== false
         if (key === 'wakeSpeechSec') value = clamp(Number(value), 5, 120, 15)
         if (key === 'wakeSpeechLines') value = clamp(Number(value), 1, 10, 4)
-        if (key === 'autoNotify') value = value === true
+        if (key === 'autoNotify' || key === 'silentReviewEnabled') value = value === true
         if (key === 'textWakeEnabled') value = value !== false
         if (key === 'textWakeMinScore') value = clamp(Number(value), 20, 100, 45)
         if (key === 'textWakeGapSec') value = clamp(Number(value), 15, 600, 30)
         if (key === 'textWakeMaxPer10Min') value = clamp(Number(value), 0, 30, 6)
+        if (key === 'textWakeQuestionScore') value = clamp(Number(value), 0, 80, 25)
+        if (key === 'textWakeSurpriseScore') value = clamp(Number(value), 0, 80, 20)
+        if (key === 'textWakeSelfAskScore') value = clamp(Number(value), 0, 80, 30)
+        if (key === 'textWakeUrgentBypass') value = value !== false
+        if (key === 'textWakeUrgentMinGapSec') value = clamp(Number(value), 0, 120, 8)
+        if (key === 'textWakeUrgentMinScore') value = clamp(Number(value), 0, 100, 25)
+        if (key === 'echoSplitSentences') value = value !== false
+        if (key === 'echoMinClauseLength') value = clamp(Number(value), 3, 20, 6)
+        if (key === 'echoMinClauseSimilarity') value = clamp(Number(value), 0.5, 1, 0.85)
+        if (key === 'flashWakeEnabled') value = value !== false
+        if (key === 'flashWakeGapSec') value = clamp(Number(value), 5, 600, 60)
+        if (key === 'flashWakeMaxPer10Min') value = clamp(Number(value), 0, 60, 4)
+        if (key === 'scareWakeEnabled') value = value !== false
+        if (key === 'scareWakeFallbackSec') value = clamp(Number(value), 0, 30, 4)
         if (key === 'textWakeStaticSec') value = clamp(Number(value), 0, 120, 20)
         if (key === 'changeDrift') value = value !== false
         if (key === 'changeDriftSec') value = clamp(Number(value), 3, 5, 4)
@@ -3647,6 +3916,8 @@ window.__ModuleLoader__.load({
         if (key === 'petDurationMs') value = clamp(Number(value), 1000, 60000, 8000)
         if (key === 'petMaxChars') value = clamp(Number(value), 16, 28, 28)
         if (key === 'petOnlyMarked') value = value !== false
+        if (key === 'toneEnabled') value = value === true
+        if (key === 'toneStrength') value = value === 'normal' ? 'normal' : 'light'
         if (key === 'petSpeak') value = value !== false
         if (key === 'petAnimations') value = value !== false
         if (key === 'decisionLog') value = value !== false
@@ -3715,8 +3986,9 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'configForms'],
+      inject: ['slots', 'configForms', 'locale'],
       apply(ctx) {
+        if (ctx.locale) ctx.effect(() => ctx.locale.register(LOCALE_NS, silentReviewCopy), 'game-companion: locale')
         // One form for this plugin entry, shared by every surface below.
         const form = ctx.configForms.get(ENTRY_ID)
 
@@ -3725,18 +3997,21 @@ window.__ModuleLoader__.load({
           id: 'game-companion',
           order: 70,
           label: () => '肥鱼实况',
-        }, () => h(OwnedFormPage, { form })))
+          locale: LOCALE_NS,
+        }, ({ t } = {}) => h(OwnedFormPage, { form, t })))
 
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
           id: 'game-companion',
           order: 150,
           label: () => '肥鱼实况',
-        }, () => h(OwnedFormPage, { form })))
+          locale: LOCALE_NS,
+        }, ({ t } = {}) => h(OwnedFormPage, { form, t })))
 
         ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
           name: 'plugins.row.config',
           key: 'dsh-game-companion#game-companion',
+          locale: LOCALE_NS,
         }, RowConfigPage))
 
         // 陪玩主入口：侧边栏底部的「盯屏」开关。Slot wiring is guarded: a

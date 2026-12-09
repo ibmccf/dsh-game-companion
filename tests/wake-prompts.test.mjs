@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
+  OUTPUT_HYGIENE_RULES,
   VISUAL_ENTITY_CHECK,
   WAKE_PROMPT_PRESETS,
   effectiveWakePrompt,
@@ -52,12 +53,12 @@ test('invalid preset falls back to buddy unless legacy custom is enabled', () =>
 
 test('effective prompt is the preset plus the entity check, for every preset', () => {
   for (const preset of ['buddy', 'narrator']) {
-    assert.equal(effectiveWakePrompt({ preset }), WAKE_PROMPT_PRESETS[preset].text + '\n' + VISUAL_ENTITY_CHECK)
+    assert.equal(effectiveWakePrompt({ preset }), WAKE_PROMPT_PRESETS[preset].text + '\n' + VISUAL_ENTITY_CHECK + '\n' + OUTPUT_HYGIENE_RULES)
   }
-  assert.equal(effectiveWakePrompt({ preset: 'custom', custom: '只说这类改动。' }), '只说这类改动。\n' + VISUAL_ENTITY_CHECK)
+  assert.equal(effectiveWakePrompt({ preset: 'custom', custom: '只说这类改动。' }), '只说这类改动。\n' + VISUAL_ENTITY_CHECK + '\n' + OUTPUT_HYGIENE_RULES)
   // An empty custom still resolves to buddy, exactly like the wake composer.
-  assert.equal(effectiveWakePrompt({ preset: 'custom', custom: '  ' }), WAKE_PROMPT_PRESETS.buddy.text + '\n' + VISUAL_ENTITY_CHECK)
-  assert.equal(effectiveWakePrompt({ preset: 'buddy', extra: '  ' }), WAKE_PROMPT_PRESETS.buddy.text)
+  assert.equal(effectiveWakePrompt({ preset: 'custom', custom: '  ' }), WAKE_PROMPT_PRESETS.buddy.text + '\n' + VISUAL_ENTITY_CHECK + '\n' + OUTPUT_HYGIENE_RULES)
+  assert.equal(effectiveWakePrompt({ preset: 'buddy', extra: '  ' }), WAKE_PROMPT_PRESETS.buddy.text + '\n' + OUTPUT_HYGIENE_RULES)
 })
 
 test('the config page previews the Host string instead of its own preset copy', () => {
@@ -67,4 +68,21 @@ test('the config page previews the Host string instead of its own preset copy', 
   // The stale copy that drifted from the Host told the player "15~60字".
   assert.doesNotMatch(client, /15~60字/)
   assert.doesNotMatch(client, /30~90字/)
+})
+
+
+test('every prompt carries the output hygiene rules, custom ones included', () => {
+  for (const preset of ['buddy', 'narrator', 'custom']) {
+    const text = effectiveWakePrompt({ preset, custom: '按我的说法来。' })
+    assert.ok(text.includes(OUTPUT_HYGIENE_RULES), preset + ' must carry the hygiene rules')
+    assert.match(text, /台词卫生/)
+  }
+})
+
+test('the hygiene rules name the three failures the review found', () => {
+  assert.match(OUTPUT_HYGIENE_RULES, /置信度/)
+  assert.match(OUTPUT_HYGIENE_RULES, /线索本/)
+  assert.match(OUTPUT_HYGIENE_RULES, /END/)
+  assert.match(OUTPUT_HYGIENE_RULES, /菜单项/)
+  assert.match(OUTPUT_HYGIENE_RULES, /没采到/)
 })

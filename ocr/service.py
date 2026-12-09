@@ -159,7 +159,12 @@ def compose_grid(images, cols=None, labels=None, max_edge=1500):
     rows = (count + cols - 1) // cols
     widest = max(image.shape[1] for image in images)
     if max_edge and max_edge > 0:
-        cell_w = max(1, int(round(min(widest, max_edge / cols))))
+        row_aspects = [max(image.shape[0] / image.shape[1] for image in images[start:start + cols])
+                       for start in range(0, count, cols)]
+        cell_w = max(1, int(min(widest, max_edge / max(cols, sum(row_aspects)))))
+        # Row heights round independently, so enforce the cap after rounding too.
+        while cell_w > 1 and sum(max(1, round(cell_w * aspect)) for aspect in row_aspects) > max_edge:
+            cell_w -= 1
     else:
         cell_w = widest
 

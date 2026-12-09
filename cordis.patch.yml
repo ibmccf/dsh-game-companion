@@ -95,6 +95,10 @@
         petWithFrame: false
         petMaxChars: 120
         petOnlyMarked: true
+        # Give a watch bubble one small particle (啊/啦/嘛/的). Off by default; only
+        # adds characters, never touches puzzle lines, facts, or serious scenes.
+        toneEnabled: false
+        toneStrength: light
         petSpeak: true
         petAnimations: true
         # Append-only decision log for debriefs (logs/decisions-YYYY-MM-DD.jsonl).
@@ -151,6 +155,10 @@
         wakePromptPreset: ''
         useCustomWakePrompt: false
         wakePrompt: ''
+        # Opt-in background review: one short model call after new clues, a finished
+        # dialogue beat, a cut or several delivered replies; it writes a note only
+        # and never speaks. Independent of autoNotify.
+        silentReviewEnabled: false
         notifyMinGapMs: 45000
         # Real-time mode: notifyUnlimited drops the per-window cap entirely;
         # notifyMaxPer10Min is the cap used while it is off (0 = unlimited).

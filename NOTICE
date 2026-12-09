@@ -1,0 +1,55 @@
+# NOTICE
+
+dsh-game-companion（肥鱼实况 / Fat Fish Live）
+以 MIT 许可发布，许可证全文见 [LICENSE](LICENSE)。
+
+本文件说明两类不属于本项目版权的内容：参考过的开源项目，以及运行时会用到的第三方组件。
+本仓库**不打包**下列组件的源码、二进制或模型权重；它们由用户按 [docs/INSTALL.md](docs/INSTALL.md)
+自行安装，或随操作系统 / 宿主提供。
+
+## 一、参考项目（借鉴思路，未复制源码）
+
+- **dsh-pet-see-live** — <https://github.com/Camus2001/dsh-pet-see-live>
+  - 许可：Apache-2.0。该仓库的 `LICENSE` / `NOTICE` 声明版权人为 **SAOS-3624**，仓库作者为
+    **Camus2001**；两者关系该仓库未说明，如需复用其代码，请先向其维护者确认权利链。
+  - 本项目的使用方式：2026-12-09 的一次工程调研阅读了该仓库的实现，参考了其中若干"桥接层"做法——
+    联系表（contact sheet）的编号 / 相对时间轴、投递结果分五类并按端点指数退避、在文档里主动声明
+    "数据去哪了 / 不做什么"。相关功能在本仓库中**独立实现**，未复制其源代码，因此不构成衍生作品；
+    若后续确需引用其代码，将按 Apache-2.0 第 4 条随附许可证副本、保留归属声明，并在修改过的文件上
+    标注"已修改"。
+  - 该项目自身依赖的上游 `dsh-see-now`（Apache-2.0，版权归其作者）没有被本项目引用。
+
+英文摘要 / English summary:
+
+> This project is licensed under MIT (see LICENSE). Portions of the engineering
+> *design* were informed by the Apache-2.0 project `Camus2001/dsh-pet-see-live`
+> (its LICENSE/NOTICE states "Copyright 2026 SAOS-3624"); **no source code from
+> that project is copied or vendored here**. All such features are independently
+> implemented. If any of its code is ever reused, the Apache-2.0 §4 obligations
+> (license copy, attribution notices, modified-file markings) will be applied.
+
+## 二、运行时使用的第三方组件
+
+以下组件不在本仓库中分发，许可证以各自发布页为准；表中列出所在环节，便于审计。
+
+| 组件 | 用途 | 许可 | 获取方式 |
+|---|---|---|---|
+| [koffi](https://koffi.dev/) | Node 侧原生调用（采集 / 窗口 API） | MIT | `package.json` 依赖，随 npm 安装 |
+| [RapidOCR](https://github.com/RapidAI/RapidOCR) | 可选 OCR 侧车 | Apache-2.0 | 用户自行安装（`docs/requirements-ocr.txt`） |
+| [ONNX Runtime](https://onnxruntime.ai/) | OCR / VAD / 声音事件推理 | MIT | 同上 |
+| [OpenCV](https://opencv.org/) | OCR 侧车图像处理 | Apache-2.0 | 同上（headless wheel） |
+| [NumPy](https://numpy.org/) | 侧车数值计算 | BSD-3-Clause | 同上 |
+| [PyAudioWPatch](https://github.com/s0d3s/PyAudioWPatch) | WASAPI 环路录音 | MIT | 同上 |
+| [faster-whisper](https://github.com/SYSTRAN/faster-whisper) | 可选本地语音转写 | MIT | 用户自行安装（`docs/requirements-asr.txt`） |
+| [CTranslate2](https://github.com/OpenNMT/CTranslate2) | Whisper 推理后端 | MIT | 同上 |
+| [Hugging Face Hub / tokenizers](https://huggingface.co/) | 模型下载与分词 | Apache-2.0 | 同上 |
+| [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) | VAD / 声音事件 / SenseVoice 推理 | Apache-2.0 | 同上 |
+| [Silero VAD](https://github.com/snakers4/silero-vad) | 人声判定模型 | MIT | 模型随上述环境安装，权重不入库 |
+| [Z3](https://github.com/Z3Prover/z3) | 可选谜题求解侧车 | MIT | `requirements-solver.txt` |
+| [Ollama](https://ollama.com/) | 可选本机小 VLM（默认关） | MIT | 用户自行安装，只走 `127.0.0.1` |
+| Windows Graphics Capture / DirectX | WGC 取帧后端 | 操作系统 API | 随 Windows 提供（`lib/native/wgc/` 为本项目自写宿主与 DLL 源码） |
+| DeepSeek Harness (DSH) | 插件宿主、会话与 `dsh-speech` | 随宿主分发 | 用户安装的 DSH 提供 |
+
+模型权重（Whisper、SenseVoice、Silero、CED 等）**不随本仓库分发**；其许可与使用条款以各自模型
+发布页为准。Python 虚拟环境（`ocr/venv`、`asr/venv`）、桌宠构建产物、日志、记忆与采样帧同样被
+[.gitignore](.gitignore) 排除，详见 README 的[「数据去哪了」](README.md#二数据去哪了只在本机还是会上传)一节。

@@ -442,3 +442,107 @@ test('standaloneConfigPath honours the explicit override and LOCALAPPDATA', () =
   assert.equal(standaloneConfigPath({ configPath: 'C:\\pets\\config.json' }), 'C:\\pets\\config.json')
   assert.equal(standaloneConfigPath({ localAppData: 'C:\\Users\\x\\AppData\\Local' }), join('C:\\Users\\x\\AppData\\Local', 'dsh-standalone-pet', 'config.json'))
 })
+
+test('probe reports connected with one status request and no events poll', async (t) => {
+  const stub = await startStub(t)
+  const backend = createPetBackend({ kind: 'standalone', port: stub.port, token: stub.token, timeoutMs: 500 })
+  const result = await backend.probe()
+  assert.deepEqual(result, { state: 'connected', ok: true, detail: '' })
+  assert.equal(stub.captured.statuses, 1, 'a probe is exactly one GET /v1/status')
+  assert.equal(stub.captured.events.length, 0, 'probe must not poll /v1/events for an auth answer')
+  assert.equal(stub.captured.auth.length, 0, 'probe sends no bearer token and no authed request')
+})
+
+test('probe maps an unauthorized status to token-error', async (t) => {
+  const stub = await startStub(t, {
+    onStatus: (send) => send(401, { ok: false, error: 'unauthorized' }),
+  })
+  const backend = createPetBackend({ kind: 'standalone', port: stub.port, token: stub.token, timeoutMs: 500 })
+  assert.deepEqual(await backend.probe(), { state: 'token-error', ok: false, detail: 'unauthorized' })
+})
+
+test('probe maps a failing status route to error', async (t) => {
+  const stub = await startStub(t, {
+    onStatus: (send) => send(500, { ok: false, error: 'boom' }),
+  })
+  const backend = createPetBackend({ kind: 'standalone', port: stub.port, token: stub.token, timeoutMs: 500 })
+  assert.deepEqual(await backend.probe(), { state: 'error', ok: false, detail: 'status HTTP 500' })
+})
+
+test('probe reports starting while the app instance is not ready', async (t) => {
+  const readyAtZero = await startStub(t, {
+    onStatus: (send) => send(200, {
+      protocol: { name: STANDALONE_PROTOCOL_NAME, version: 1, minVersion: 1 },
+      server: { running: true },
+      instance: { readyAt: 0 },
+    }),
+  })
+  const notReady = createPetBackend({ kind: 'standalone', port: readyAtZero.port, token: readyAtZero.token, timeoutMs: 500 })
+  assert.deepEqual(await notReady.probe(), { state: 'starting', ok: false, detail: 'app not ready' })
+
+  const noInstance = await startStub(t, {
+    onStatus: (send) => send(200, {
+      protocol: { name: STANDALONE_PROTOCOL_NAME, version: 1, minVersion: 1 },
+      server: { running: true },
+    }),
+  })
+  const missing = createPetBackend({ kind: 'standalone', port: noInstance.port, token: noInstance.token, timeoutMs: 500 })
+  assert.equal((await missing.probe()).state, 'starting', 'no instance block means not ready yet')
+})
+
+test('probe reports a protocol mismatch', async (t) => {
+  const stub = await startStub(t, {
+    onStatus: (send) => send(200, { protocol: { name: 'other-protocol', version: 9 } }),
+  })
+  const backend = createPetBackend({ kind: 'standalone', port: stub.port, token: stub.token, timeoutMs: 500 })
+  assert.deepEqual(await backend.probe(), {
+    state: 'protocol-mismatch',
+    ok: false,
+    detail: 'protocol other-protocol v9',
+  })
+})
+
+test('probe reports not-running when the app server says it is stopped', async (t) => {
+  const stub = await startStub(t, {
+    onStatus: (send) => send(200, {
+      protocol: { name: STANDALONE_PROTOCOL_NAME, version: 1, minVersion: 1 },
+      server: { running: false },
+      instance: { readyAt: 2 },
+    }),
+  })
+  const backend = createPetBackend({ kind: 'standalone', port: stub.port, token: stub.token, timeoutMs: 500 })
+  assert.deepEqual(await backend.probe(), { state: 'not-running', ok: false, detail: 'server.running=false' })
+})
+
+test('probe times out into not-running instead of throwing', async (t) => {
+  const stub = await startStub(t, { onStatus: () => { /* never answer */ } })
+  const backend = createPetBackend({ kind: 'standalone', port: stub.port, token: stub.token, timeoutMs: 100 })
+  const started = Date.now()
+  const result = await backend.probe()
+  assert.deepEqual(result, { state: 'not-running', ok: false, detail: 'timeout' })
+  assert.ok(Date.now() - started < 1500, 'the probe must not hang waiting for a status reply')
+})
+
+test('probe maps a refused connection to not-running', async (t) => {
+  const port = await closedPort(t)
+  const backend = createPetBackend({ kind: 'standalone', port, token: 'x', timeoutMs: 500 })
+  const result = await backend.probe()
+  assert.equal(result.state, 'not-running')
+  assert.equal(result.ok, false)
+  assert.match(result.detail, /ECONNREFUSED/)
+})
+
+test('probe never reads the app config', async (t) => {
+  const stub = await startStub(t)
+  let reads = 0
+  const backend = createPetBackend({
+    kind: 'standalone',
+    port: stub.port,
+    token: '',
+    configPath: 'C:\\pets\\config.json',
+    readFileImpl: async () => { reads += 1; return '{}' },
+    timeoutMs: 500,
+  })
+  assert.equal((await backend.probe()).state, 'connected')
+  assert.equal(reads, 0, 'probe must stay light: no settings resolution, no config read')
+})

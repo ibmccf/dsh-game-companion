@@ -28,7 +28,10 @@ test('the settings page exposes the scare reaction toggle', () => {
 test('a visual flash only becomes a candidate, never a scare by itself', () => {
   assert.match(source, /function noteScareSignal\(/)
   assert.match(source, /const decision = scareGate\.observe\(/)
-  assert.match(source, /if \(decision\.status !== 'confirmed'\) return decision/)
+  // A non-confirmed decision leaves the scare path here. Since 2026-12-08 a
+  // visual-only flash may still open its own low-key wake channel, which is
+  // asserted separately (it must not mute).
+  assert.match(source, /if \(decision\.status !== 'confirmed'\) \{[\s\S]*return decision\s*\}/)
   assert.match(source, /noteScareSignal\(now, 'flash'\)/)
   assert.match(source, /noteScareSignal\(at, 'speech', \{ speechIsScare: true \}\)/)
   assert.match(source, /noteScareSignal\(Number\(event\.t\) \|\| Date\.now\(\), 'sound', \{ soundIsScare: true \}\)/)
@@ -37,7 +40,7 @@ test('a visual flash only becomes a candidate, never a scare by itself', () => {
 })
 
 test('only a confirmed candidate writes the mute window and schedules a line', () => {
-  assert.match(source, /if \(decision\.status !== 'confirmed'\) return decision[\s\S]*noteScare\(watcher\.puzzle, at, \{ sec: puzzleScareMuteSec\(\), reason: decision\.reason \}\)[\s\S]*scheduleScareReaction\(at, reason, decision\.reason, decision\.candidateId\)/)
+  assert.match(source, /if \(decision\.status !== 'confirmed'\) \{[\s\S]*return decision\s*\}[\s\S]*noteScare\(watcher\.puzzle, at, \{ sec: puzzleScareMuteSec\(\), reason: decision\.reason \}\)[\s\S]*scheduleScareReaction\(at, reason, decision\.reason, decision\.candidateId\)/)
   assert.match(source, /function scheduleScareReaction\(at, trigger, reason, candidateId = ''\)/)
   assert.match(source, /if \(!captureValid\(token\)\) return[\s\S]*detach\(deliverScareReaction\(at, trigger, seq, token, candidateId\), 'scare-reaction'\)/)
   assert.match(source, /kind: 'scare-candidate'/)

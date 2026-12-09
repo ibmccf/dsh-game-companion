@@ -74,3 +74,17 @@ test('speech is spaced out and skipped while the provider backs off', () => {
   assert.equal(backoff.speak, false)
   assert.equal(backoff.reason, 'backoff')
 })
+
+
+test('internal state never reaches the bubble', () => {
+  // 2026-12-08: 「这条「白」OCR 只到 0.73」「已记进线索本」两句话被玩家看到了。
+  assert.equal(leakReason('这条「白」OCR 只到 0.73'), 'internal-state')
+  assert.equal(leakReason('二〇〇六年十月已记进线索本'), 'internal-state')
+  assert.equal(leakReason('置信度不够，先别写'), 'internal-state')
+  assert.equal(leakReason('证据 ev_000396 支持这句'), 'internal-state')
+})
+
+test('an ordinary line that merely mentions a door still passes', () => {
+  assert.equal(leakReason('这扇门总是锁着，钥匙还没影'), '')
+  assert.equal(leakReason('她说「别过来」'), '')
+})

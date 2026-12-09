@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
@@ -351,8 +351,8 @@ namespace DshPet
             {
                 if (!(raw is string)) return FailField("cloudMode", raw, "expected string");
                 input.CloudMode = (string)raw;
-                if (input.CloudMode != "stub" && input.CloudMode != "http" && input.CloudMode != "azure")
-                    return FailField("cloudMode", raw, "expected stub|http|azure");
+                if (input.CloudMode != "stub" && input.CloudMode != "http" && input.CloudMode != "azure" && input.CloudMode != "qwen")
+                    return FailField("cloudMode", raw, "expected stub|http|azure|qwen");
             }
 
             if (Json.TryGet(d, "voice", out raw))

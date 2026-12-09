@@ -86,11 +86,16 @@ export async function startPetStub(t, options = {}) {
   const server = createServer(handler)
   await new Promise((resolve, reject) => {
     server.once('error', reject)
-    server.listen(0, '127.0.0.1', resolve)
+    server.listen(options.port ?? 0, '127.0.0.1', resolve)
   })
-  t.after(async () => {
+  // A test may simulate the app going away and coming back: `close()` releases
+  // the port now, and a later startPetStub({ port }) can take it again. The
+  // registered hook tolerates an already-closed server.
+  const close = async () => {
+    if (!server.listening) return
     if (typeof server.closeAllConnections === 'function') server.closeAllConnections()
     await new Promise((resolve) => server.close(resolve))
-  })
-  return { server, port: server.address().port, token, captured }
+  }
+  t.after(close)
+  return { server, port: server.address().port, token, captured, close }
 }

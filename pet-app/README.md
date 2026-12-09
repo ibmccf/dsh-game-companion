@@ -2,7 +2,7 @@
 
 一个独立运行的 Windows 桌面宠物：透明置顶、托盘控制、本机 HTTP JSON 协议接收肥鱼实况的已授权文本，负责分段显示、离线中文语音与动作提示。它是 dsh-pet 桌宠、Webhook 之外的**又一个可选输出后端**，不替代现有链路，也不修改 DSH 插件代码。
 
-当前版本 **v1.4.1**（新形象 + 点击回弹 + 右键菜单 + 大小比例），变更见文末「版本」。
+当前版本 **v1.6.0**（云语音按模式分档：Azure / Qwen / HTTP 各存一份，切换不再互相覆盖），变更见文末「版本」。
 
 ![桌宠与气泡](docs/screenshot.png)
 
@@ -129,9 +129,15 @@
 | speech.engine | sapi | sapi / silent（仅文字）/ cloud（适配器） |
 | speech.voice | Microsoft Huihui Desktop | 配置名 → zh-CN → 首个可用，三级兜底 |
 | speech.rate / volume | 0 / 90 | -10..10 / 0..100 |
-| speech.cloudMode | stub | stub（不联网、可模拟超时）/ http |
-| speech.cloudEndpoint / cloudKey / cloudVoice | 空 | 云适配器参数 |
-| speech.cloudTimeoutMs / cloudStubDelayMs | 1200 / 2600 | 云超时；桩延迟（大于超时即触发降级） |
+| speech.cloudMode | stub | stub（不联网、可模拟超时）/ http / azure / qwen |
+| speech.cloudProfiles.{azure,qwen,http} | 每档独立 | **每个云模式一份**：endpoint / key / region / model / voice / timeoutMs / fallbackLocal。切模式只切视图，互不覆盖 |
+| speech.cloudProfilesVersion | 2 | 2 = 按模式分档；读到 1（旧的平铺字段）时自动把旧值迁进当时选中的那一档 |
+| speech.cloudEndpoint / cloudKey / cloudVoice | 空 | **兼容镜像**：活动档的副本，供引擎与旧版读取器使用；写盘时跟随活动档 |
+| speech.cloudModel | 空（按 qwen 默认 qwen-audio-3.1-tts-flash） | 仅 qwen 模式使用；镜像字段同上 |
+| speech.cloudRegion | eastasia | 仅 azure 模式使用；镜像字段同上 |
+| speech.cloudTimeoutMs / cloudStubDelayMs | 1200 / 2600 | 云超时（azure 下限 3 s、qwen 下限 6 s）；桩延迟（大于超时即触发降级） |
+
+> 云凭据按模式分开存放（v1.6.0）：配好 Qwen 再配 Azure 不会互相清空。设置页切换「云模式」时先把当前可见字段存回原档，再载入目标档；`check-config.ps1` 可离线验证这一行为（约 1 秒，不启动第二个桌宠）。
 
 ---
 
@@ -211,7 +217,8 @@ show / hide / toggle-visible、mute / unmute / toggle-mute、skip、move-mode、
 - DPI：Per-Monitor V2 清单；按窗口 DPI 重算形象、气泡、字号；显示器变化重新布局。
 - 分段：按段落/句末标点切分，超段按逗号/空格/字素兜底；段内按像素换行；单条消息总预算 120 可见字符，超出截断并在末段加省略号 + 气泡「节选」角标。文本只按纯文本渲染，绝不解析 HTML/Markdown。
 - 播放：首段立即显示；后续段在「语音播完 + 最短阅读时间」后推进；静音时按阅读时间推进。
-- 语音：SAPI 离线合成在专用 STA 线程 SpeakAsync；音色三级兜底；云端异常/超时（默认 1200 ms）产生 speechFailed，气泡继续按文本时间推进。
+- 语音：SAPI 离线合成在专用 STA 线程 SpeakAsync；音色三级兜底；云端异常/超时（默认 1200 ms，azure 下限 3 s、qwen 下限 6 s）产生 speechFailed，气泡继续按文本时间推进。
+- 云语音：Azure 走 SSML `express-as`；Qwen（百炼 `qwen-audio-3.1-tts-flash`）走 `instruction` 情绪句。两者都把 WAV 缓存到 `tts-cache/`，同一句第二次直接出声；情绪词仍由插件给，上层不变。
 - 静音：立即停止当前语音，气泡保留；跳过：清空当前与等待并停止语音。
 - 队列：当前 1 条 + 等待最多 2 条；高优先级可抢占当前；同级新消息替换等待项；过期/过 startBy 的等待消息直接丢弃并记事件。
 - 单实例：命名 Mutex；第二个进程唤醒已有实例后退出。
@@ -253,7 +260,7 @@ show / hide / toggle-visible、mute / unmute / toggle-mute、skip、move-mode、
 
 ## 9. 已知限制
 
-- 云 TTS 本轮不真实调用：默认云模式为自测桩；HTTP 适配器已接但无音频解码/播放实现，成功仅按文本时长模拟。启用真实服务前需确认地域连通、密钥、音色与费用。
+- 云 TTS：Azure 与 Qwen 都会真实联网合成并播放，失败或超时降级为纯文本气泡。Qwen 每句要两次往返（合成 + 下载 WAV），首句通常比 Azure 慢；同一句有缓存后接近 0 延迟。启用前需确认地域、密钥、音色与费用。
 - 静态形象 + 轻微浮动/说话声波/情绪角标；无 Live2D、口型、多动作。
 - 情绪只影响角标颜色/符号，不修改 SAPI 音色参数。
 - 事件环 1000 条，事件默认含分段文本（用于回声）；日志始终不含原文。
@@ -280,6 +287,7 @@ show / hide / toggle-visible、mute / unmute / toggle-mute、skip、move-mode、
 
 ## 11. 版本
 
+- v1.6.0：**云凭据按模式分档**——`speech.cloudProfiles.{azure,qwen,http}` 各存 endpoint/key/region/model/voice/timeout，旧的平铺配置自动迁入当时选中的那一档；设置页切换云模式先回存再载入。可用 `check-config.ps1` 离线验证。`- v1.5.0：**Qwen 云端语音**（百炼 `qwen-audio-3.1-tts-flash`，北京）：非流式 HTTP 合成后下载 WAV 播放，复用 Azure 的缓存与 winmm 通道；服务返回的流式 WAV 头长度是占位值（约 2 GiB），落地前会按实际字节改写，否则播放器与时长解析都会拒绝；情绪改走 `instruction`（8 档映射），音色默认 **叶知晴 `yezhiqing_v3.1`**；超时下限 6 秒；`--tts-test --mode qwen` 可单独验证 key 与音色，失败会写日志。
 - v1.4.1：配置改到不随程序更新的位置并自动迁移；日志菜单改为内置查看器；保存失败会当场提示；云端语音合成后直接播放，缓存写不进去也能出声；云超时下限提到 3 秒。`r`n- v1.4.0：**内置形象换成新的看板娘**；**点击宠物**会压缩回弹并播放合成音效；**右键宠物**弹出与托盘相同的菜单（移动模式下生效）；尺寸改为 **50%–200% 比例**（原尺寸=100%）；移动模式改为默认开启；设置里新增**「云失败时改用本地音色」**开关（默认关）；设置 → 语音 里有**语音测试**：填一句台词，点一下就让宠物显示气泡并按当前引擎念出来（不用先保存）。
 - v1.3.0：**Azure 云端语音**——SSML express-as 情绪（8 档情绪各自映射到 cheerful/sad/angry/gentle/serious）、WAV 缓存（同样的句子第二次 0 延迟）、播放走 winmm；Pet.exe --tts-test --style happy 可以单独验证 key 与音色。
 - v1.2.0：**常驻移动模式**（托盘勾选后一直有效，无需每次重开）；只有宠物身上的不透明像素可拖，气泡与空白保持点击穿透；**气泡不再挤动宠物**——宠物锚点固定，气泡允许越出屏幕左右边缘，贴近屏幕上沿时自动翻到宠物下方；`Ctrl+Alt+P` 临时把整窗变成纯图片（再按一次恢复）。

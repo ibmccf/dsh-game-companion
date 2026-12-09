@@ -263,15 +263,15 @@ test('minGapMs is configurable, clamped, and reported as the frame throttle', as
     host.cleanup()
   }
 })
-test('the P0 skeleton switches are declared, default to today', async (t) => {
+test('sampling and delivery switches expose their intended defaults', async (t) => {
   const host = harness(t, { captureMode: 'window', processName: 'msedge' })
   try {
     const before = await host.config.execute({ action: 'status' })
-    assert.equal(before.values.sheetColumnsPolicy, 'count', 'the count rule is still the default column policy')
+    assert.equal(before.values.sheetColumnsPolicy, 'legibility', 'two-column readability is the default')
     assert.deepEqual(
       [before.values.wakeSheet, before.values.screenProbeAgent, before.values.requireLook],
-      [false, false, false],
-      'every skeleton switch ships off',
+      [false, true, false],
+      'screen capture defaults to its persistent agent; wake experiments are opt-in',
     )
 
     const on = await host.config.execute({
@@ -308,6 +308,26 @@ test('the P0 skeleton switches are declared, default to today', async (t) => {
     host.cleanup()
   }
 })
+test('retention status and endpoint use the same updated gap and disk estimate', async (t) => {
+  const host = harness(t, { captureMode: 'window', retentionPreset: '15m', keepFrames: 77, minGapMs: 800 })
+  try {
+    const status = await host.config.execute({ action: 'status' })
+    assert.equal(status.values.keepFrames, 500)
+    assert.equal(status.values.frameHistory, 500)
+    assert.equal(status.values.frameDisk.plannedFrameSeconds, 1.8)
+    assert.ok(status.values.frameDisk.estimatedRingBytes > 0)
+    const response = await reply(host.routes.get('/dsh-game-companion/retention'), 'GET')
+    assert.equal(response.status, 200)
+    assert.equal(response.value.plans['15m'].keepFrames, 500)
+    assert.equal(response.value.frameDisk.estimatedRingBytes, status.values.frameDisk.estimatedRingBytes)
+    assert.equal(host.store.keepFrames, 77)
+    const custom = await host.config.execute({ action: 'set', retentionPreset: 'custom' })
+    assert.equal(custom.values.keepFrames, 77)
+  } finally {
+    host.cleanup()
+  }
+})
+
 test('the small-VLM timeout is configurable, clamped and reported', async (t) => {
   const host = harness(t, { captureMode: 'window', processName: 'msedge' })
   try {
@@ -327,6 +347,33 @@ test('the small-VLM timeout is configurable, clamped and reported', async (t) =>
   }
 })
 
+test('the tone layer is opt-in and only accepts the two documented strengths', async (t) => {
+  const host = harness(t, { captureMode: 'window', processName: 'msedge' })
+  try {
+    const before = await host.config.execute({ action: 'status' })
+    assert.equal(before.values.toneEnabled, false, '人味默认关')
+    assert.equal(before.values.toneStrength, 'light')
+
+    const on = await host.config.execute({ action: 'set', toneEnabled: true })
+    assert.equal(on.values.toneEnabled, true)
+    assert.equal(host.store.toneEnabled, true, 'the live config row carries the value')
+
+    const normal = await host.config.execute({ action: 'set', toneStrength: 'normal' })
+    assert.equal(normal.values.toneStrength, 'normal')
+    assert.deepEqual(host.writes.at(-1), ['toneStrength'], '写法只动这一个键')
+
+    // 认不出的档位不写入，也不能被当成一个空 patch 悄悄成功。
+    await assert.rejects(
+      host.config.execute({ action: 'set', toneStrength: 'max' }),
+      /nothing to set/,
+      'max 不在气泡档位里，必须报错而不是静默存储',
+    )
+    assert.equal(host.store.toneStrength, 'normal', '值保持原样')
+  } finally {
+    host.cleanup()
+  }
+})
+
 test('the status reports attempts next to successes, so "never called" is distinguishable', async (t) => {
   const host = harness(t, { captureMode: 'window', processName: 'msedge' })
   try {
@@ -337,7 +384,7 @@ test('the status reports attempts next to successes, so "never called" is distin
       'a fresh session reports four zeroes, not a missing field',
     )
     assert.equal(status.values.visionLastError, '')
-    assert.equal(status.values.sheetColumnsPolicy, 'count', 'the P0 switches are visible in the same payload')
+    assert.equal(status.values.sheetColumnsPolicy, 'legibility', 'the P0 switches are visible in the same payload')
   } finally {
     host.cleanup()
   }

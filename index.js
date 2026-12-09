@@ -35,9 +35,15 @@
 
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { access, appendFile, copyFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { access, appendFile, copyFile, mkdir, readFile, readdir, rename, rm, stat, statfs, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { CaptureAgent } from './lib/agent-client.js'
+import { cadenceComparison } from './lib/probe-cadence.js'
+import { createWatchRecord, watchRecordMarkdown } from './lib/watch-record.js'
+import { resultState } from './lib/result-state.js'
+import { createNoiseFloor } from './lib/noise-floor.js'
+import { createOnlineSampler } from './lib/online-sampler.js'
+import { lookGate } from './lib/look-gate.js'
 import { createCaptureProvenance } from './lib/capture-provenance.js'
 import { createWgcAgent } from './lib/wgc-agent.js'
 import { captureWindowPreview, createWindowPreviewRoute } from './lib/window-preview.js'
@@ -66,7 +72,7 @@ import {
   upsertCharacter,
   upsertThread,
 } from './lib/memory.js'
-import { createSelfEchoRing, isSelfEcho } from './lib/echo.js'
+import { createSelfEchoRing, isSelfEcho, ECHO_CLAUSE_DEFAULTS } from './lib/echo.js'
 import { clueEligibility, hasClueHostChrome, shortNumberNoticeAllowed } from './lib/clue-eligibility.js'
 import { cleanMemorySpace, memorySpaceFromVideoTitle } from './lib/memory-space.js'
 import { isClueLine, isFormatNoise, isHostUi } from './lib/text-filters.js'
@@ -87,6 +93,7 @@ import {
 import { extractNarrativeClues } from './lib/narrative-clue.js'
 import {
   TEXT_WAKE_DEFAULTS,
+  classifyTextWake,
   composeTextWake,
   mergeTextWakeLines,
   scoreTextWake,
@@ -144,7 +151,7 @@ import {
   upsertClue,
   upsertPuzzle,
 } from './lib/puzzle-state.js'
-import { isScareMuted, isScareSound, isScareVoice, noteScare, pickScareReactionLine, scareReactionAllowed, tensionFromAudio } from './lib/scare.js'
+import { isScareMuted, isScareSound, isScareVoice, noteScare, pickScareReactionLine, scareReactionAllowed, tensionFromAudio, buildFlashWakeText, buildScareWakeText } from './lib/scare.js'
 import { SCARE_FRAME_WINDOW_MS, createScareGate } from './lib/scare-gate.js'
 import { deliveryTag, formatSpeechBlock, normalizeWakeReply } from './lib/wake-input.js'
 import { effectiveWakePrompt, VISUAL_ENTITY_CHECK, WAKE_PROMPT_PRESETS, resolveWakePrompt, resolveWakePromptPreset } from './lib/wake-prompts.js'
@@ -155,11 +162,23 @@ import {
   RETENTION_CUSTOM,
   RETENTION_PRESETS,
   estimateDiskBytes,
+  formatBytes,
+  frameDiskWatermark,
+  plannedFrameSeconds,
   isRetentionPreset,
   retentionMinutes,
   retentionPlan,
 } from './lib/retention.js'
 import { createEventQueue } from './lib/event-queue.js'
+import {
+  chooseSheetColumns,
+  formatOffsetSeconds,
+  formatSpanSeconds,
+  planWakeImages,
+  sheetColumnsByCount,
+  sheetManifestHeader,
+  sheetTimeline,
+} from './lib/sheet-plan.js'
 import {
   classifyChange,
   classifyChange2,
@@ -169,7 +188,9 @@ import {
 } from './lib/change-classify.js'
 import { buildOutline } from './lib/outline.js'
 import { GLYPH_SHARE, MIN_GLYPH_PX, pngSize, sheetLegibility, zoomLegibility } from './lib/legibility.js'
-import { createPetBackend, DSH_PET_ROUTE, STANDALONE_DEFAULT_PORT, standaloneLifetime } from './lib/pet-backend.js'
+import { createPetBackend, createStandaloneSettingsCache, DSH_PET_ROUTE, STANDALONE_DEFAULT_PORT, standaloneLifetime } from './lib/pet-backend.js'
+import { DELIVERY_OUTCOMES, classifyDelivery, createEndpointBackoff, deliveryEndpointKey } from './lib/delivery-outcome.js'
+import { createOfflineHold, createPetHealth } from './lib/pet-health.js'
 import { planEchoRegistration } from './lib/pet-echo.js'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
@@ -184,12 +205,16 @@ import {
 } from './lib/capture.js'
 
 import { createWatchDialogueRouter } from './lib/watch-dialogue.js'
+import { createSilentReview } from './lib/silent-review.js'
+import { clueSourceNoise, selectClueReviewCandidates, validateClueReviewChanges } from './lib/clue-review.js'
+import { runSilentReviewCall } from './lib/silent-review-host.js'
+import { toneLine } from './lib/tone.js'
 
 export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 51
+export const BUILD = 58
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -358,6 +383,9 @@ export const Config = z === undefined
     petDurationMs: z.number().default(8000).volatile(),
     petMaxChars: z.number().default(28).volatile(),
     petOnlyMarked: z.boolean().default(true).volatile(),
+    /** 气泡的「人味」后处理：只加语气尾巴，不发言、不改事实。默认关。 */
+    toneEnabled: z.boolean().default(false).volatile(),
+    toneStrength: z.string().default('light').volatile(),
     petSpeak: z.boolean().default(true).volatile(),
     /** Let the pet act: trailing （吓）/（困）/… tags become dsh-pet animations. */
     petAnimations: z.boolean().default(true).volatile(),
@@ -483,10 +511,15 @@ export const Config = z === undefined
      * reproduces today's behaviour; no call site reads them yet, so declaring
      * them cannot change what the plugin does.
      */
-    sheetColumnsPolicy: z.string().default('count').volatile(),
+    sheetColumnsPolicy: z.string().default('legibility').volatile(),
     wakeSheet: z.boolean().default(false).volatile(),
-    screenProbeAgent: z.boolean().default(false).volatile(),
+    screenProbeAgent: z.boolean().default(true).volatile(),
     requireLook: z.boolean().default(false).volatile(),
+    requireSegmentAnalysis: z.boolean().default(false).volatile(),
+    onlineSampling: z.boolean().default(false).volatile(),
+    sampleChangeUnits: z.number().default(0.3).volatile(),
+    sampleMaxGapMs: z.number().default(6000).volatile(),
+    sampleFrameLimit: z.number().default(0).volatile(),
     /**
      * Text/line-driven wake (the "the picture didn't move but the dialogue did"
      * channel). Scored from OCR/clue/ASR text that is already captured: no extra
@@ -494,12 +527,42 @@ export const Config = z === undefined
      * it is inert until autoNotify is on.
      */
     textWakeEnabled: z.boolean().default(true).volatile(),
+    silentReviewEnabled: z.boolean().default(false).volatile(),
     textWakeMinScore: z.number().default(TEXT_WAKE_DEFAULTS.minScore).volatile(),
     textWakeGapSec: z.number().default(TEXT_WAKE_DEFAULTS.gapSec).volatile(),
     textWakeMaxPer10Min: z.number().default(TEXT_WAKE_DEFAULTS.maxPer10Min).volatile(),
     textWakeKinds: z.string().default(TEXT_WAKE_DEFAULTS.kinds).volatile(),
     textWakeStaticSec: z.number().default(TEXT_WAKE_DEFAULTS.staticSec).volatile(),
     textWakeDedupeSec: z.number().default(TEXT_WAKE_DEFAULTS.dedupeSec).volatile(),
+    /**
+     * Tiered weights: a question, an open surprise, and a "ask + answer in one
+     * breath" line are the three moments a companion is actually wanted. Before
+     * 2026-12-08 all three were worth 10 points against a 45 threshold, so they
+     * could never wake on their own.
+     */
+    textWakeQuestionScore: z.number().default(TEXT_WAKE_DEFAULTS.questionScore).volatile(),
+    textWakeSurpriseScore: z.number().default(TEXT_WAKE_DEFAULTS.surpriseScore).volatile(),
+    textWakeSelfAskScore: z.number().default(TEXT_WAKE_DEFAULTS.selfAskScore).volatile(),
+    /** Let those three jump the normal gap; they are events, not scenery. */
+    textWakeUrgentBypass: z.boolean().default(TEXT_WAKE_DEFAULTS.urgentBypass).volatile(),
+    textWakeUrgentMinGapSec: z.number().default(TEXT_WAKE_DEFAULTS.urgentMinGapSec).volatile(),
+    textWakeUrgentMinScore: z.number().default(TEXT_WAKE_DEFAULTS.urgentMinScore).volatile(),
+    /** Compare a transcript clause by clause before calling it someone else's line. */
+    echoSplitSentences: z.boolean().default(ECHO_CLAUSE_DEFAULTS.splitSentences).volatile(),
+    echoMinClauseLength: z.number().default(ECHO_CLAUSE_DEFAULTS.minClauseLength).volatile(),
+    echoMinClauseSimilarity: z.number().default(ECHO_CLAUSE_DEFAULTS.minClauseSimilarity).volatile(),
+    /**
+     * Unconfirmed flash: the scare gate rejects a visual-only flash on purpose
+     * (it would mute the companion), but the player asked for the picture to be
+     * looked at. This channel wakes the model with a short "something flashed"
+     * prompt and its own budget, and never writes the mute window.
+     */
+    flashWakeEnabled: z.boolean().default(true).volatile(),
+    flashWakeGapSec: z.number().default(60).volatile(),
+    flashWakeMaxPer10Min: z.number().default(4).volatile(),
+    /** A confirmed scare asks the model for the line, not a canned one. */
+    scareWakeEnabled: z.boolean().default(true).volatile(),
+    scareWakeFallbackSec: z.number().default(4).volatile(),
     /** Shadow run for the text channel only: log what it would have said. */
     textWakeShadow: z.boolean().default(false).volatile(),
     /**
@@ -586,7 +649,7 @@ const LOOK_PARAMETERS = {
     },
     frames: {
       type: 'integer',
-      description: 'Instead of one frame, return a grid of the last N saved frames (2–9), oldest to newest — "what happened in the last few moments" in one picture. Each cell is listed with a cell number, a clock time and what changed.',
+      description: 'Instead of one frame, return a grid of the last N saved frames (2–9), oldest to newest — "what happened in the last few moments" in one picture. Each cell is listed with a cell number, a clock time, its offset in seconds from the first cell, how much changed and what kind of change; the list carries the sheet\'s total span, so a burst and a pause can be told apart.',
     },
     cell: {
       type: 'string',
@@ -625,6 +688,10 @@ const LOOK_OUTPUT = {
     evId: { type: 'string' },
     textNote: { type: 'string' },
     manifest: { type: 'array', items: { type: 'string' } },
+    manifestHeader: { type: 'string' },
+    spanSec: { type: 'number' },
+    offsetSec: { type: 'number' },
+    sheetSpanSec: { type: 'number' },
     recent: {
       type: 'object',
       additionalProperties: true,
@@ -691,6 +758,59 @@ const CAPTURE_RECT_OUTPUT = {
   required: ['ok', 'reason', 'source'],
 }
 
+/**
+ * Delivery verdicts for the pet backend, keyed by endpoint.
+ *
+ * The five classes come from `lib/delivery-outcome.js`; the counts are per
+ * verdict and the backoff fields are present only while that endpoint is
+ * backing off. This is what makes "the pet said nothing" explainable from
+ * `game_watch status` without reading the decision log.
+ */
+const PET_DELIVERY_OUTPUT = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    endpoint: { type: 'string' },
+    counts: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        OK: { type: 'integer' },
+        SKIP: { type: 'integer' },
+        'SOFT-FAIL': { type: 'integer' },
+        THROTTLE: { type: 'integer' },
+        FAIL: { type: 'integer' },
+      },
+    },
+    backoffMs: { type: 'integer' },
+    attempts: { type: 'integer' },
+    /** 1 while a newest line is held for a known-down app. */
+    held: { type: 'integer' },
+  },
+  required: ['endpoint', 'counts'],
+}
+
+/**
+ * The standalone app's cached availability, from `lib/pet-health.js`.
+ *
+ * `ageMs` is how old the last observation is, `stale` says the cache no longer
+ * gates anything, and `state` is the app's own vocabulary (connected / starting
+ * / not-running / token-error / protocol-mismatch / error). Reads never touch
+ * the network — `game_watch status` must stay free.
+ */
+const PET_HEALTH_OUTPUT = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    state: { type: 'string' },
+    online: { type: 'boolean' },
+    ageMs: { type: 'integer' },
+    stale: { type: 'boolean' },
+    detail: { type: 'string' },
+  },
+  required: ['state', 'online', 'ageMs', 'stale'],
+}
+
 const WATCH_OUTPUT = {
   type: 'object',
   additionalProperties: false,
@@ -717,6 +837,12 @@ const WATCH_OUTPUT = {
     notifies: { type: 'integer' },
     skipped: { type: 'integer' },
     wakeImages: { type: 'integer' },
+    probeCadence: { type: 'object', additionalProperties: true },
+    lookGate: { type: 'string' },
+    pendingSegment: { type: 'string' },
+    watchRecordError: { type: 'string' },
+    channels: { type: 'object', additionalProperties: true },
+    sampling: { type: 'object', additionalProperties: true },
     captureRect: {
       type: 'object',
       additionalProperties: false,
@@ -734,6 +860,8 @@ const WATCH_OUTPUT = {
         backend: { type: 'string' },
         said: { type: 'integer' },
         error: { type: 'string' },
+        delivery: PET_DELIVERY_OUTPUT,
+        health: PET_HEALTH_OUTPUT,
       },
       required: ['backend', 'said'],
     },
@@ -824,14 +952,19 @@ const CONFIG_PARAMETERS = {
     intervalMs: { type: 'number', description: 'Sampler interval in milliseconds (500–60000).' },
     changeThreshold: { type: 'number', description: 'Share of cells that must change before a frame is saved (0.001–1).' },
     minGapMs: { type: 'number', description: 'Minimum gap between two processed motion events (a saved frame and its wake), in milliseconds (0–600000, default 3000). A large value throttles the saved-frame rate: the observed 3.3 s cadence at the default comes from this cap, not from the capture itself. Lower it for denser frames, 0 disables the cap. Read live, so it also applies while 盯屏 is already running.' },
-    sheetColumnsPolicy: { type: 'string', enum: ['count', 'legibility'], description: 'How a contact sheet picks its column count. count (default, today) uses two columns up to four frames and three above; legibility picks the widest count that still reaches the 16 px glyph target, so a dialogue-heavy sheet stays at two columns. Skeleton only: nothing reads this yet, and the value changes no output.' },
-    wakeSheet: { type: 'boolean', description: 'Skeleton switch: attach one contact sheet plus one full-resolution frame on a wake instead of a single frame. Off by default, which is exactly today\'s one-PNG wake. Skeleton only: nothing reads this yet.' },
-    screenProbeAgent: { type: 'boolean', description: 'Skeleton switch: run screen-mode probes through the long-lived capture agent instead of spawning powershell.exe per probe (1.5 s interval plus 0.6–1.5 s spawn). Off by default. Skeleton only: nothing reads this yet.' },
-    requireLook: { type: 'boolean', description: 'Skeleton switch: withhold the next batch of data when the model did not look (strict gate) instead of nudging up to five times and then stopping silently. Off by default, which is today\'s nudge behaviour. Skeleton only: nothing reads this yet.' },
+    sheetColumnsPolicy: { type: 'string', enum: ['count', 'legibility'], description: 'How a contact sheet picks its column count. legibility (default) prefers two columns and uses another layout only when needed for the 16 px target; count uses two columns up to four frames and three above.' },
+    wakeSheet: { type: 'boolean', description: 'Attach a two-column temporal sheet and its largest-change source frame to a visual wake. Off by default; falls back to one image if a sheet cannot be delivered.' },
+    screenProbeAgent: { type: 'boolean', description: 'Use the persistent capture agent in screen mode instead of one-shot PowerShell probes. Window capture continues to use its selected agent.' },
+    requireLook: { type: 'boolean', description: 'Withhold the next automatic delivery until the previous visual delivery was acknowledged. Off preserves legacy reminders.' },
     changeDrift: { type: 'boolean', description: 'Also detect slow fades and gradual pans by comparing with a sample a few seconds old (long-baseline diff). Window capture only; a fast cut still uses the normal path.' },
     changeDriftSec: { type: 'number', description: 'How many seconds back the long baseline looks (3–5, default 4).' },
     changeLocalCut: { type: 'boolean', description: 'Also treat a hot 3x2 block as real motion (a small dialogue box, an item appearing). A subtitle rewrite never counts.' },
     changeAreaCut: { type: 'boolean', description: 'Also treat a scattered but wide change (about 4% of cells) as real motion.' },
+    requireSegmentAnalysis: { type: 'boolean', description: 'Require a persisted game_watch_note conclusion before the next automatic delivery.' },
+    onlineSampling: { type: 'boolean', description: 'Use online change integration and static coverage frames on the next watch.' },
+    sampleChangeUnits: { type: 'number', description: 'Cumulative changed area for a visual sample (0.01–30).' },
+    sampleMaxGapMs: { type: 'number', description: 'Coverage target in ms (500–60000), also bounded by minGapMs and the actual probe period.' },
+    sampleFrameLimit: { type: 'integer', description: 'Stop automatic frame recording after this many frames (0 = no session cap).' },
     keepFrames: { type: 'number', description: 'How many PNG frames stay on disk (1–4500; 4500 frames ≈ 5 h at the measured 4 s cadence).' },
     frameHistory: { type: 'number', description: 'How many frame records stay in memory; the pool game_look frames:N draws from (2–4500).' },
     eventCapacity: { type: 'number', description: 'Event queue capacity (50–9000; 9000 ≈ 5 h). Read when the queue is created: on plugin load and on each 盯屏 switch-on.' },
@@ -842,6 +975,7 @@ const CONFIG_PARAMETERS = {
     muteAfter: { type: 'number', description: 'Repeat count after which a low-information line is silenced (2–20).' },
     autoNotify: { type: 'boolean', description: 'Wake the model when the scene changes (proactive reminders).' },
     textWakeEnabled: { type: 'boolean', description: 'Also wake on lines that matter when the picture stands still (subtitle OCR, clue scan, speech). Off keeps the picture-only behaviour; inert unless autoNotify is on.' },
+    silentReviewEnabled: { type: 'boolean', description: 'Run short background model calls to organize recent clues and review delivered companion replies without speaking. Off by default; independent of autoNotify.' },
     textWakeMinScore: { type: 'number', description: 'Information score a line needs before it may wake the model (20–100, default 45).' },
     textWakeGapSec: { type: 'number', description: 'Minimum gap between two text wakes, in seconds (15–600, default 30).' },
     textWakeMaxPer10Min: { type: 'number', description: 'Text wakes per ten-minute window; 0 means unlimited (default 6). Kept apart from notifyMaxPer10Min so picture wakes cannot starve this channel.' },
@@ -863,6 +997,8 @@ const CONFIG_PARAMETERS = {
     petInterruptOnVoice: { type: 'boolean', description: 'Also cancel when the player\'s own microphone picks up speech (default false; the mic channel is off by default and without AEC the pet can hear its own TTS).' },
     petMaxChars: { type: 'number', description: 'Longest line shown in the pet bubble, in visible characters (16–28). Longer replies are cut at a sentence boundary; the hard cap is 28 for watch lines and 32 for puzzle lines.' },
     petOnlyMarked: { type: 'boolean', description: 'Only show a wake reply on the pet when the model marked it worth telling (starts with 🐟). Off shows every reply.' },
+    toneEnabled: { type: 'boolean', description: 'Add one small humanising particle (啊/啦/嘛/的) to watch bubbles. Deterministic, only adds characters, never speaks; off by default.' },
+    toneStrength: { type: 'string', enum: ['light', 'normal'], description: 'How often the tone layer adds a particle (light = about one in six lines).' },
     petSpeak: { type: 'boolean', description: 'Let the pet read the line aloud with its own TTS (dsh-pet supports `speak`).' },
     petAnimations: { type: 'boolean', description: 'Let the pet act: a trailing （吓）（困）（吃）（乐）（尬）（疑） on a line plays the matching dsh-pet animation, and an occasional 「无」 reply earns a thinking beat.' },
     petWithFrame: { type: 'boolean', description: 'Attach the newest frame to the pet line. Off by default: the player is already looking at that frame.' },
@@ -1102,6 +1238,15 @@ const watcher = {  running: false,
   /** Last time a wordless beat was played, so 「无」 cannot mime every wake. */
   lastIdleAnimAt: 0,
   petError: '',
+  /**
+   * Delivery verdicts per class (OK / SKIP / SOFT-FAIL / THROTTLE / FAIL).
+   *
+   * A silent pet had two indistinguishable causes before this: the model chose
+   * 「无」, or the bubble was composed but never accepted. The per-line verdict
+   * lives in the decision log; these counters make the reason visible in
+   * `game_watch status` and the config page without reading the log.
+   */
+  petOutcomes: { OK: 0, SKIP: 0, 'SOFT-FAIL': 0, THROTTLE: 0, FAIL: 0 },
   /** Banter beats: dialogue lines seen, last beat time, beats sent. */
   linesSinceBanter: 0,
   lastBanterAt: 0,
@@ -1156,6 +1301,8 @@ const watcher = {  running: false,
   },
   /** Long-baseline drift bookkeeping: last time a drift event was raised. */
   lastDriftAt: 0,
+  /** Unconfirmed-flash wake ledger: its own gap and 10-minute budget. */
+  flashWake: { lastAt: 0, windowStart: 0, count: 0, lastConfirmedAt: 0 },
   /** A merged wake waiting for the target session to drain (sendNotice busy path). */
   busyWake: { text: '', since: 0, count: 0, timer: null, inFlight: false, options: {} },
   /** A few recent distinct subtitle lines, so a wake carries the last beats too. */
@@ -1241,6 +1388,17 @@ const watcher = {  running: false,
   lastTickAt: 0,
   generation: 0,
 }
+
+/**
+ * Delivery backoff per pet endpoint, shared by every bubble.
+ *
+ * The 2026-12-05/08 reviews could not tell a silent desktop pet from a pet that
+ * was never asked: a `dsh-pet` /broadcast answers HTTP 200 even when it rejects
+ * the line, and every failure was flattened into one `error` string. Failures
+ * now cost 30s × 2^(n-1) (capped at 5 minutes) for *that endpoint only* — a
+ * closed standalone app must not silence a webhook the player is also using.
+ */
+const endpointBackoff = createEndpointBackoff()
 
 /**
  * Every live loop handle. `stopWatcher` clears the whole set, so a `start` after
@@ -1392,6 +1550,8 @@ let lastAppliedSnapshot = null
 export function apply(ctx, rawConfig) {
   const config = rawConfig
   const framesDir = () => resolveFrameDir(String(readOption(config, 'outDir', '')))
+  // Live save throttle; zero disables it. This does not set the probe cadence.
+  const minGapMs = () => Math.round(numberOption(readOption(config, 'minGapMs', 3000), 0, 600000, 3000))
   /**
    * Retention tier. 'custom' (or anything unknown) hands control to the four raw
    * numbers below; a tier derives all four from the target minutes instead, so
@@ -1402,10 +1562,14 @@ export function apply(ctx, rawConfig) {
     const raw = String(readOption(config, 'retentionPreset', RETENTION_CUSTOM)).trim()
     return isRetentionPreset(raw) ? raw : RETENTION_CUSTOM
   }
+  const retentionCadence = () => plannedFrameSeconds(minGapMs(),
+    readOption(config, 'captureMode', 'screen') === 'window' || readOption(config, 'screenProbeAgent', true) === true
+      ? 1000 / fpsOption()
+      : numberOption(readOption(config, 'intervalMs', 1500), 500, 60000, 1500))
   /** Derived ring sizes for the active tier, or null in custom mode. */
   const retentionPlanNow = () => {
     const minutes = retentionMinutes(retentionPreset())
-    return minutes === null ? null : retentionPlan(minutes)
+    return minutes === null ? null : retentionPlan(minutes, retentionCadence())
   }
   /** The four numbers as typed, ignoring any tier (used by the page's estimate). */
   const rawKeepFrames = () => Math.round(numberOption(readOption(config, 'keepFrames', 60), 1, 4500, 60))
@@ -1463,6 +1627,23 @@ export function apply(ctx, rawConfig) {
     } catch {
       return DEFAULT_FRAME_BYTES
     }
+  }
+  async function frameDiskStatus(keep = keepFrames(), frameBytes) {
+    const estimatedRingBytes = estimateDiskBytes({ keepFrames: keep }, frameBytes ?? await averageFrameBytes())
+    let dir = framesDir()
+    let freeBytes = null
+    while (true) {
+      try {
+        const { bavail, bsize } = await statfs(dir)
+        freeBytes = bavail * bsize
+        break
+      } catch (error) {
+        const parent = dirname(dir)
+        if (error?.code !== 'ENOENT' || parent === dir) break
+        dir = parent
+      }
+    }
+    return { estimatedRingBytes, plannedFrameSeconds: retentionCadence(), ...frameDiskWatermark(freeBytes, estimatedRingBytes) }
   }
   /** Dialogue-band images kept for the next batched OCR call. */
   const keepOcrBands = () => Math.round(numberOption(readOption(config, 'keepOcrBands', 6), 2, 12, 6))
@@ -1853,6 +2034,19 @@ export function apply(ctx, rawConfig) {
     return x >= left && y >= top && x + w <= left + width && y + h <= top + height
   }
 
+  // A native game window is itself the source. Browser/desktop text must be
+  // inside a verified player box or the player's explicit, resolved crop.
+  function reviewOcrRegion(rect, insideVideo) {
+    if (insideVideo) return true
+    const source = captureScope.snapshot()
+    if (source.mode === 'window' && source.proc && !/^(?:msedge|chrome|chromium|firefox|brave|vivaldi|opera|iexplore|safari)(?:\.exe)?$/i.test(source.proc)) return true
+    const crop = resolvedCaptureRect()
+    if (crop.status !== 'active' || !crop.rect || !rect) return false
+    const [x, y, w, h] = rect
+    const [left, top, width, height] = crop.rect
+    return x >= left && y >= top && x + w <= left + width && y + h <= top + height
+  }
+
   /** Use the player box when available; otherwise use the user's static rect. */
   function resolvedCaptureRect(size = agentState.dimension) {
     const fallback = resolveCaptureRect({ rectString: String(readOption(config, 'captureRect', '')).trim(),
@@ -1873,6 +2067,8 @@ export function apply(ctx, rawConfig) {
       try {
         inbox.remove(message.id)
         pendingDeliveries.drop(message.id)
+        const segment = watchRecord.pending()
+        if (segment?.messageId === message.id) cancelWatchSegment('removed-from-inbox')
         removed += 1
       } catch {
         /* already claimed by the driver */
@@ -1905,11 +2101,26 @@ export function apply(ctx, rawConfig) {
   }
 
   function clearCaptureInputs() {
+    clueEvidenceScope = randomUUID()
+    resetSilentReview()
+    noiseFloor.reset()
+    onlineSampler?.resetSource()
+    lastLookAt = 0
+    watcher.dataNoticeAt = 0
+    watcher.lastImageWakeAt = 0
+    watcher.notifyMisses = 0
+    strictLookState = 'no-data'
+    cancelWatchSegment('capture-source-changed')
+    lastRecordedAt = Date.now()
     watcher.queue?.clear()
     watcher.frames = []
     watcher.lastSheet = null
     watcher.lastPath = ''
     watcher.lastFrameAt = 0
+    watcher.flashWake.lastAt = 0
+    watcher.flashWake.windowStart = 0
+    watcher.flashWake.count = 0
+    watcher.flashWake.lastConfirmedAt = 0
     watcher.lastText = ''
     watcher.textEvents = []
     watcher.seenLines.clear()
@@ -1939,6 +2150,7 @@ export function apply(ctx, rawConfig) {
     watcher.segmentSeq = 0
     watcher.petSpeakBackoffUntil = 0
     watcher.lastPetSpeakAt = 0
+    resetPetDelivery()
     scareGate.reset()
     sceneEvidence.reset()
     puzzleScope.reset()
@@ -2153,7 +2365,7 @@ export function apply(ctx, rawConfig) {
    *
    * @returns {string[]} the lines actually accepted, oldest first
    */
-  function recordOcrLines(lines, at, label = 'band', frame = '', insideVideo = false) {
+  function recordOcrLines(lines, at, label = 'band', frame = '', insideVideo = false, reviewInsideVideo = insideVideo) {
     if (!captureValid()) return []
     if (hasClueHostChrome(lines)) {
       if (puzzleMode()) noteSuppress('ocr', 'host-chrome')
@@ -2163,14 +2375,16 @@ export function apply(ctx, rawConfig) {
     for (const raw of lines) {
       const text = normalizeText(String(raw && raw.text !== undefined ? raw.text : '')).trim().slice(0, 200)
       if (text.length < 2 || dropSelfEcho(text, at, 'ocr')) continue
-      const eligibility = clueEligibility(text, { source: 'ocr', region: label, captureMode: watcher.settings?.mode, windowTitle: agentState.title })
+      const origin = clueEvidenceOrigin(reviewInsideVideo)
+      if (clueSourceNoise({ ...origin, source: 'ocr', region: label, text })) continue
+      const eligibility = clueEligibility(text, { ...origin, source: 'ocr', region: label })
       if (['host-chrome', 'window-title', 'player-chrome'].includes(eligibility.reason)) continue
       // Puzzle overlay: a pure clue line is *copied* to the clue channel and then
       // falls through to the historical filters untouched. `2413` is still
       // format noise for the subtitle channel, exactly as before; it is only the
       // copy that survives, so the watch input stays byte-identical.
       if (puzzleMode() && (isClueLine(text) || eligibility.clues.some((clue) => clue.kind === 'date' && clue.value === text))) {
-        recordClueLine(text, at, label, typeof raw.score === 'number' ? raw.score : 0, { frame, eligibility, insideVideo })
+        recordClueLine(text, at, label, typeof raw.score === 'number' ? raw.score : 0, { frame, eligibility, insideVideo, reviewInsideVideo })
       }
       // World model: a known room name in the line is evidence for "here". This
       // is additive and gated; it never changes the subtitle verdict.
@@ -2212,6 +2426,7 @@ export function apply(ctx, rawConfig) {
       // In puzzle mode a subtitle line is evidence too: "the game said X at
       // 14:02" must be checkable against a frame, exactly like a clue.
       const lineEvidence = frame ? noteEvidence({
+        ...origin,
         t: at,
         source: 'ocr',
         frame,
@@ -2237,6 +2452,7 @@ export function apply(ctx, rawConfig) {
         confidence: typeof raw.score === 'number' && raw.score > 0 ? raw.score : 1,
         evId: lineEvidence,
         frame,
+        reviewInsideVideo,
       })
       if (!isCreditsText(text) && !isMenuText(text)) void maybeAutoCharacters(text)
     }
@@ -2295,8 +2511,16 @@ export function apply(ctx, rawConfig) {
       trustedAudio: decision.trustedAudio,
       frameAgeMs: decision.frameAgeMs,
     })
-    if (decision.status !== 'confirmed') return decision
+    if (decision.status !== 'confirmed') {
+      // The gate will not confirm a visual-only flash, and it must not (a false
+      // confirmation mutes the companion). But "the screen just flashed" is
+      // still an event the player asked us to look at, so it gets its own
+      // low-key channel: one short look, its own budget, no mute window.
+      if (reason === 'flash' && decision.reason === 'visual-only') void flashWake(at, decision)
+      return decision
+    }
     noteScare(watcher.puzzle, at, { sec: puzzleScareMuteSec(), reason: decision.reason })
+    watcher.flashWake.lastConfirmedAt = at
     watcher.puzzle.lastConfirmedScareAt = at
     watcher.puzzle.lastConfirmedScareReason = decision.reason
     scheduleScareReaction(at, reason, decision.reason, decision.candidateId)
@@ -2306,6 +2530,74 @@ export function apply(ctx, rawConfig) {
   /** May a model `（吓）` tag play an animation right now (a confirmed scare)? */
   function scareTagAllowed(at = Date.now()) {
     return scareGate.tagAllowed(at, undefined, { segmentSeq: watcher.segmentSeq })
+  }
+
+  /**
+   * Wake the model on a flash the gate refused to confirm.
+   *
+   * Deliberately separate from the scare path: no mute window, no `（吓）` tag,
+   * its own gap and per-10-minute budget, and it never competes with a confirmed
+   * scare that just fired. Every refusal is logged so a quiet flash is explainable.
+   */
+  async function flashWake(at, decision) {
+    if (!flashWakeEnabled()) return
+    const now = Date.now()
+    const state = watcher.flashWake
+    if (state.lastConfirmedAt > 0 && now - state.lastConfirmedAt < 8_000) {
+      void appendDecision({ t: now, kind: 'flash-wake', status: 'suppressed', reason: 'scare-just-fired', candidateId: decision.candidateId })
+      return
+    }
+    if (state.lastAt > 0 && now - state.lastAt < flashWakeGapSec() * 1000) {
+      void appendDecision({ t: now, kind: 'flash-wake', status: 'suppressed', reason: 'gap', candidateId: decision.candidateId })
+      return
+    }
+    if (now - state.windowStart > 600_000) { state.windowStart = now; state.count = 0 }
+    const cap = flashWakeMaxPer10Min()
+    if (cap > 0 && state.count >= cap) {
+      void appendDecision({ t: now, kind: 'flash-wake', status: 'suppressed', reason: 'cap', candidateId: decision.candidateId })
+      return
+    }
+    if (isScareMutedNow(now)) {
+      void appendDecision({ t: now, kind: 'flash-wake', status: 'suppressed', reason: 'scare-mute', candidateId: decision.candidateId })
+      return
+    }
+    const sceneKind = currentScene(now)
+    if (sceneKind === 'credits' || sceneKind === 'menu' || sceneKind === 'external') {
+      void appendDecision({ t: now, kind: 'flash-wake', status: 'suppressed', reason: 'scene:' + sceneKind, candidateId: decision.candidateId })
+      return
+    }
+    const text = buildFlashWakeText({ hint: '' })
+    // The flash frame itself is the point: the newest saved frame is the flash,
+    // not the scene before or after it.
+    const newest = watcher.frames.length > 0 ? watcher.frames[watcher.frames.length - 1] : null
+    const frameAt = Number(newest?.at) || (Number(watcher.lastFrameAt) || 0)
+    const frame = newest !== null && Math.abs(now - frameAt) <= 3_000 ? String(newest.path || '') : ''
+    state.lastAt = now
+    state.count += 1
+    const bookkeeping = () => {
+      watcher.notifyAt = now
+      watcher.notifyCount += 1
+      void appendDecision({
+        t: Date.now(),
+        kind: 'flash-wake',
+        status: 'sent',
+        candidateId: decision.candidateId,
+        scene: sceneKind,
+        withImage: frame !== '',
+        count10m: state.count,
+      })
+    }
+    if (shadowMode()) {
+      void appendDecision({ t: now, kind: 'flash-wake', status: 'shadow', candidateId: decision.candidateId })
+      return
+    }
+    const options = { withSilentReview: false, ...(frame !== '' ? { withImage: true, framePath: frame } : {}) }
+    try {
+      if (puzzleMode()) requestNotice({ kind: 'flash-wake', text, options: { ...options, token: captureToken() }, onSent: bookkeeping })
+      else if (await sendNotice(text, options)) bookkeeping()
+    } catch (error) {
+      void appendDecision({ t: Date.now(), kind: 'flash-wake', status: 'error', reason: error instanceof Error ? error.message.slice(0, 80) : String(error) })
+    }
   }
 
   /** Is the companion inside a scare window right now (puzzle mode only)? */
@@ -2372,6 +2664,63 @@ export function apply(ctx, rawConfig) {
       void appendDecision({ t: now, kind: 'scare-reaction', candidateId, status: 'suppressed', trigger, reason: 'pet-busy' })
       return
     }
+    // Model first: a canned line cannot see what just happened. The canned pool
+    // stays as a fallback for the case where no reply lands in time (the pet is
+    // the one outlet allowed to speak during the mute window, so silence there
+    // reads as a broken companion rather than as restraint).
+    if (scareWakeEnabled() && !shadowMode()) {
+      const text = buildScareWakeText({ trigger, soundTags: String(watcher.lastAudioTag || '') })
+      if (puzzleSpoilerGuard() && vault.size() > 0 && vault.leaks(text).leak) {
+        void appendDecision({ t: now, kind: 'scare-reaction', candidateId, status: 'suppressed', trigger, reason: 'spoiler' })
+        return
+      }
+      const before = String(watcher.petLastText || '')
+      const since = Date.now()
+      let settled = false
+      const fallbackSec = scareWakeFallbackSec()
+      const fallback = fallbackSec > 0
+        ? setTimeout(() => {
+          loopTimers.delete(fallbackHandle)
+          if (settled) return
+          settled = true
+          // Did the model answer? A changed pet line means it did, and the canned
+          // line would then be a second, dumber reaction to the same scare.
+          const answered = String(watcher.petLastText || '') !== before
+          if (answered) {
+            void appendDecision({ t: Date.now(), kind: 'scare-reaction', candidateId, status: 'wake-answered', trigger, delayMs: Date.now() - since })
+            return
+          }
+          detach(deliverCannedScareReaction(at, trigger, seq, token, candidateId, 'fallback'), 'scare-reaction')
+        }, fallbackSec * 1000)
+        : null
+      const fallbackHandle = fallback
+      if (fallback !== null && typeof fallback.unref === 'function') fallback.unref()
+      if (fallback !== null) loopTimers.add(fallback)
+      const options = { withSilentReview: false, token }
+      const sent = puzzleMode()
+        ? (requestNotice({ kind: 'scare-wake', text, options, onSent: () => {
+          watcher.notifyAt = Date.now()
+          watcher.notifyCount += 1
+          void appendDecision({ t: Date.now(), kind: 'scare-reaction', candidateId, status: 'wake-sent', trigger, delayMs: Date.now() - since })
+        } }), true)
+        : await sendNotice(text, options)
+      if (sent === false) {
+        if (fallback !== null) { clearTimeout(fallback); loopTimers.delete(fallback) }
+        settled = true
+        void appendDecision({ t: Date.now(), kind: 'scare-reaction', candidateId, status: 'suppressed', trigger, reason: 'wake-send-failed' })
+        return
+      }
+      watcher.puzzle.lastScareReactionAt = at
+      return
+    }
+    await deliverCannedScareReaction(at, trigger, seq, token, candidateId, 'canned')
+  }
+
+  /** The canned scared line: legacy path, and the fallback when no wake lands. */
+  async function deliverCannedScareReaction(at, trigger, seq, token, candidateId = '', mode = 'canned') {
+    const now = Date.now()
+    if (!captureValid(token) || !puzzleMode() || !puzzleScareReaction()) return
+    if (petBackendKind() === 'off') return
     const line = pickScareReactionLine(trigger, seq, watcher.petLastText)
     if (shadowMode()) {
       void appendDecision({ t: now, kind: 'scare-shadow', candidateId, trigger, text: line })
@@ -2382,16 +2731,11 @@ export function apply(ctx, rawConfig) {
       return
     }
     const anim = petAnimations() && petBackendKind() === 'dsh-pet' ? TAG_ANIMATIONS.吓 : null
-    // The line and the action travel together: the action is requested only
-    // after the bubble has been accepted, and a scare line is disposable after a
-    // few seconds.
     const sent = await petSay(line, null, { animation: anim, limit: PET_LINE_CAP, priority: 4, ttlMs: 4_000 })
     if (!sent) {
       void appendDecision({ t: now, kind: 'scare-reaction', candidateId, status: 'suppressed', trigger, reason: 'pet-send-failed' })
       return
     }
-    // A long line buys a longer silence before the next one, and the gap is
-    // rolled here because this is the only place that knows the line's length.
     watcher.lastBanterChars = graphemeLength(line)
     scheduleNextBanterGap(currentScene())
     watcher.recentBanter.push(line)
@@ -2400,7 +2744,7 @@ export function apply(ctx, rawConfig) {
       t: Date.now(),
       kind: 'scare-reaction',
       candidateId,
-      status: 'sent',
+      status: mode === 'fallback' ? 'fallback-sent' : 'sent',
       trigger,
       text: line,
       marker: 'fish',
@@ -2425,14 +2769,19 @@ export function apply(ctx, rawConfig) {
    */
   function recordClueLine(text, at, label = 'band', score = 0, options = {}) {
     if (!captureValid() || !puzzleLoaded || !canUseObservedMemory() || !options.frame) return
-    const verdict = options.eligibility || clueEligibility(text, {
-      source: 'scan', region: label, captureMode: watcher.settings?.mode, windowTitle: agentState.title,
-    })
+    const origin = clueEvidenceOrigin(options.insideVideo || options.reviewInsideVideo)
+    if (clueSourceNoise({ ...origin, source: 'ocr', region: label, text })) return
+    const verdict = options.eligibility || clueEligibility(text, { ...origin, source: 'scan', region: label })
     if (!verdict.eligible) return
-    const extracted = verdict.clues
+    // In an unverified browser crop a bare meter, counter or URL fragment is
+    // ambiguous. Keep labeled readings (e.g. 门牌 117) for review.
+    const unverifiedCounter = !shortNumberNoticeAllowed(text, { region: label, processName: origin.processName,
+      insideVideo: origin.insideVideo === true, includeThreeDigits: true })
+    const extracted = unverifiedCounter ? verdict.clues.filter((clue) => clue.kind !== 'number') : verdict.clues
     // One evidence entry per line: the clue values share the same moment and the
     // same frame, and an id per value would triple the log for one observation.
     const evidenceEntry = evidence.add({
+      ...origin,
       t: at,
       source: 'ocr',
       frame: options.frame,
@@ -2474,6 +2823,7 @@ export function apply(ctx, rawConfig) {
           kind: clue.kind,
           value: clue.value,
           evidence: [clue.evId],
+          evidenceScope: clueEvidenceScope,
           layer: 'observation',
         }, at)
         puzzleState.clues = merged.clues
@@ -2517,6 +2867,8 @@ export function apply(ctx, rawConfig) {
       evId: evidenceEntry.evId,
       frame: options.frame,
       insideVideo: options.insideVideo !== false,
+      structured: clues.length > 0,
+      reviewInsideVideo: options.reviewInsideVideo,
     })
     // A scanned wall note is still evidence even when it contains no clue value;
     // only an actual clue deserves a decision-log line and a notice.
@@ -2564,6 +2916,7 @@ export function apply(ctx, rawConfig) {
         value: candidate.value,
         location: room ? room.name : '',
         evidence: [evId],
+        evidenceScope: clueEvidenceScope,
         layer: 'observation',
       }, at)
       puzzleState.clues = merged.clues
@@ -2615,6 +2968,7 @@ export function apply(ctx, rawConfig) {
    * @param {number} [at]
    */
   function notePlayerAsk(text, at = Date.now(), messageId = '') {
+    if (reviewActive()) silentReview.deferUntil(Date.now() + 4_000)
     watcher.puzzle.lastPlayerAskAt = at
     watcher.puzzle.lastPlayerAskId = String(messageId || '')
     // A player who asks owns the moment: anything the companion was about to
@@ -2864,12 +3218,13 @@ export function apply(ctx, rawConfig) {
     const path = join(dir, `ocr-band-${Date.now()}-${Math.random().toString(16).slice(2, 6)}.png`)
     const options = bandOptions()
     const insideVideo = isInsideVideoRect(options.rect)
+    const reviewInsideVideo = reviewOcrRegion(options.rect, insideVideo)
     const band = await agent.saveBand(path, options)
     if (!captureAccepted(band, token) || band.ok !== true) {
       if (band?.ok) await rm(path, { force: true }).catch(() => {})
       return null
     }
-    const captured = { path, at: band.sampledAt, capture: band, insideVideo }
+    const captured = { path, at: band.sampledAt, capture: band, insideVideo, reviewInsideVideo }
     watcher.ocrBands.push(captured)
     while (watcher.ocrBands.length > keepOcrBands()) {
       const dropped = watcher.ocrBands.shift()
@@ -2902,7 +3257,8 @@ export function apply(ctx, rawConfig) {
       const ocr = await ocrFromAgent(agent, saved?.capture.sampleId)
       if (!captureAccepted(ocr.capture, token) || hasClueHostChrome(ocr.lines)) return []
       const frame = saved?.capture.sampleId === ocr.capture.sampleId ? saved.path : ''
-      return recordOcrLines(windowsDialogueLines(ocr.lines), ocr.capture.sampledAt, 'windows', frame)
+      // Windows OCR only gives a vertical band; it cannot verify a browser crop horizontally.
+      return recordOcrLines(windowsDialogueLines(ocr.lines), ocr.capture.sampledAt, 'windows', frame, false, reviewActive() && reviewOcrRegion(null, false))
     }
     const current = await captureBand(agent, token)
     if (!current) return []
@@ -2930,6 +3286,7 @@ export function apply(ctx, rawConfig) {
           text: normalizeText(line && line.text !== undefined ? line.text : ''),
           score: line && typeof line.score === 'number' ? line.score : 0,
           bandAt: chosen[index].at, bandPath: chosen[index].path, insideVideo: chosen[index].insideVideo,
+          reviewInsideVideo: chosen[index].reviewInsideVideo,
         }
       })
       batched = true
@@ -2938,7 +3295,7 @@ export function apply(ctx, rawConfig) {
       watcher.error = error instanceof Error ? error.message : String(error)
       if (!captureValid(token)) return []
       const ocr = await ocrSavedRegion(current.path)
-      lines = ocr.map((line) => ({ ...line, bandAt: at, bandPath: current.path, insideVideo: current.insideVideo }))
+      lines = ocr.map((line) => ({ ...line, bandAt: at, bandPath: current.path, insideVideo: current.insideVideo, reviewInsideVideo: current.reviewInsideVideo }))
     }
     if (!captureValid(token)) return []
     const usable = lines.filter((line) => line.text.length > 0 && (line.score === undefined || line.score >= 0.5))
@@ -2951,7 +3308,7 @@ export function apply(ctx, rawConfig) {
     const accepted = []
     for (const when of [...groups.keys()].sort((left, right) => left - right)) {
       const group = groups.get(when)
-      accepted.push(...recordOcrLines(group, when, batched ? 'band' : 'band-single', group[0].bandPath, group[0].insideVideo))
+      accepted.push(...recordOcrLines(group, when, batched ? 'band' : 'band-single', group[0].bandPath, group[0].insideVideo, group[0].reviewInsideVideo))
     }
     return accepted
   }
@@ -2967,18 +3324,23 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
-   * One addressable line per cell: `cell 03 | 09:41:12 | 6.3s前 | Δ8.4% | 换镜`.
+   * One addressable line per cell: `cell 03 | 09:41:12 | +2.5s | 6.3s前 | Δ8.4% | 换镜`.
    *
    * This is the half of the sheet the model reads as text. Without it a sheet is
    * a picture of five moments with no way to say "the third one" — with it the
    * picture becomes an index and a follow-up (`game_look cell:"03"`) can zoom any
    * cell without rescanning the whole scene.
+   *
+   * The `+2.5s` stamp is seconds since the first cell, and it is what makes the
+   * list a timeline: a wall clock says *when* a cell was taken but not how far
+   * apart the cells are, so a burst of three changes in two seconds and a change
+   * every five seconds read the same. The header carries the total span.
    */
-  function cellLine(cell, frame, now, readable = true) {
+  function cellLine(cell, frame, now, readable = true, offsetSec = 0) {
     const age = Math.max(0, (now - frame.at) / 1000)
     const ageText = age < 10 ? age.toFixed(1) + 's前' : Math.round(age) + 's前'
     const delta = typeof frame.ratio === 'number' ? 'Δ' + (frame.ratio * 100).toFixed(1) + '%' : 'Δ?'
-    return 'cell ' + cellNumber(cell) + ' | ' + clockOf(frame.at) + ' | ' + ageText + ' | ' + delta
+    return 'cell ' + cellNumber(cell) + ' | ' + clockOf(frame.at) + ' | ' + formatOffsetSeconds(offsetSec) + ' | ' + ageText + ' | ' + delta
       + ' | ' + kindLabel(frame.change) + (readable ? '' : ' | zoom')
   }
 
@@ -2990,41 +3352,53 @@ export function apply(ctx, rawConfig) {
    * it a second time (that shrink is what used to destroy the burned-in labels),
    * and every cell is listed as text so it can be referenced later.
    */
-  async function buildSheet(count) {
+  async function buildSheet(count, { frames, fixedCols, wake = false } = {}) {
     const want = Math.max(2, Math.min(9, Math.round(Number(count) || 6)))
-    const picked = watcher.frames.slice(-want)
+    const picked = frames ?? watcher.frames.slice(-want)
     if (picked.length < 2) throw new Error('拼图需要至少两张帧：先让盯屏多跑一会儿，或先用 game_look 截一张。')
-    await ensureOcrService()
+    if (!wake) await ensureOcrService()
+    const token = captureToken()
     const now = Date.now()
-    const cols = picked.length <= 4 ? 2 : 3
+    // Seconds from the first cell, plus the whole span: the manifest lines carry
+    // both so the model can answer "did it flicker twice in one second, or once
+    // every five seconds" instead of treating the grid as a single instant.
+    const timeline = sheetTimeline(picked)
     const maxEdge = 1500
     const labels = picked.map((frame, index) => cellNumber(index + 1) + ' ' + clockOf(frame.at))
     const buffers = []
     for (const frame of picked) buffers.push(await readFile(frame.path))
     // PNG headers are enough for the legibility estimate; nothing is decoded.
-    const size = pngSize(buffers[0])
+    const sizes = buffers.map(pngSize).filter(Boolean)
+    const size = sizes.reduce((tallest, next) => !tallest || next.height / next.width > tallest.height / tallest.width ? next : tallest, null)
     const band = bandFractionRect()
-    const legible = sheetLegibility({
+    const geometry = {
       frameWidth: size ? size.width : 0,
       frameHeight: size ? size.height : 0,
-      cols,
       maxEdge,
       bandTop: band[1],
       bandBottom: band[1] + band[3],
-    })
+    }
+    const cols = fixedCols ?? (readOption(config, 'sheetColumnsPolicy', 'legibility') === 'count'
+      ? sheetColumnsByCount(picked.length)
+      : chooseSheetColumns({ ...geometry, count: picked.length }).cols)
+    const legible = sheetLegibility({ ...geometry, cols, rows: Math.ceil(picked.length / cols) })
     const images = buffers.map((buffer) => buffer.toString('base64'))
     const response = await fetch(`${ocrServiceUrl()}/sheet`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ images, cols, labels, maxEdge }),
-      signal: AbortSignal.timeout(30000),
+      signal: AbortSignal.timeout(wake ? 250 : 30000),
     })
     if (!response.ok) throw new Error(`sheet endpoint answered HTTP ${response.status}`)
     const bytes = Buffer.from(await response.arrayBuffer())
     // Named like a frame on purpose: pruneFrames() already ages files out by
     // mtime, so a sheet cannot pile up in the frames directory.
-    const path = join(framesDir(), `frame-sheet-${new Date().toISOString().replace(/[:.]/g, '-')}.png`)
+    const path = join(framesDir(), `frame-sheet-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}.png`)
     await writeFile(path, bytes)
+    if (token !== captureToken()) {
+      await rm(path, { force: true }).catch(() => {})
+      throw new Error('采集来源已切换，已丢弃旧拼图。')
+    }
     // Keep the cell -> moment mapping alive so `cell:"03"` means the same thing
     // on the next call, even though the screen has moved on since.
     watcher.lastSheet = {
@@ -3032,6 +3406,7 @@ export function apply(ctx, rawConfig) {
       path,
       cols,
       readable: legible.readable,
+      spanSec: timeline.spanSec,
       cells: picked.map((frame, index) => ({
         cell: cellNumber(index + 1),
         path: frame.path,
@@ -3044,14 +3419,18 @@ export function apply(ctx, rawConfig) {
       path,
       count: picked.length,
       bytes: bytes.length,
+      encoded: wake ? bytes.toString('base64') : undefined,
+      detail: wake ? buffers[picked.reduce((best, frame, i) => (frame.ratio ?? -1) >= (picked[best].ratio ?? -1) ? i : best, 0)].toString('base64') : undefined,
       cols,
       readable: legible.readable,
-      sheetWidth: size ? size.width : 0,
+      sheetWidth: pngSize(bytes)?.width ?? 0,
       cellWidth: legible.cellWidth,
       cellHeight: legible.cellHeight,
       bandPx: legible.bandPx,
       glyphPx: legible.glyphPx,
-      manifest: picked.map((frame, index) => cellLine(index + 1, frame, now, legible.readable)),
+      manifestHeader: sheetManifestHeader({ count: picked.length, spanSec: timeline.spanSec }),
+      spanSec: timeline.spanSec,
+      manifest: picked.map((frame, index) => cellLine(index + 1, frame, now, legible.readable, timeline.offsets[index])),
     }
   }
 
@@ -3122,6 +3501,9 @@ export function apply(ctx, rawConfig) {
     // The crop is only a zoom if it actually got big enough to read; report what
     // came back instead of assuming the service did the right thing.
     const look = zoomLegibility(pngSize(bytes))
+    // Keep the zoom anchored to the same timeline as its sheet: "cell 03" three
+    // seconds late should still say it was +2.5s into that sheet.
+    const offsetSec = Math.max(0, (target.at - sheet.cells[0].at) / 1000)
     return {
       path,
       bytes: bytes.length,
@@ -3133,6 +3515,8 @@ export function apply(ctx, rawConfig) {
       width: look.width,
       height: look.height,
       readable: look.readable,
+      offsetSec,
+      sheetSpanSec: Number(sheet.spanSec) || 0,
     }
   }
 
@@ -3208,7 +3592,7 @@ export function apply(ctx, rawConfig) {
   // Same shape as the OCR service: start lazily, poll /health, never throw. The
   // difference is that a missing model is a normal state, not an error: the
   // sidecar answers model:null and every caller simply skips its work.
-  const semanticService = { child: null, ready: null, client: null, lastError: '', disabledReason: '', index: null, indexDim: 0 }
+  const semanticService = { child: null, ready: null, client: null, lastError: '', disabledReason: '', retryAt: 0, attempts: 0, index: null, indexDim: 0 }
 
   /**
    * Start (once) and return the embed client, or null when the feature is off,
@@ -3219,6 +3603,11 @@ export function apply(ctx, rawConfig) {
     if (semanticService.client !== null) return semanticService.client
     if (semanticService.disabledReason !== '') return null
     if (semanticService.ready !== null) return semanticService.ready
+    // A first start pays the Python + onnxruntime import while the machine is
+    // also capturing and decoding video. The old 30 s deadline judged that slow
+    // start as failure and cached it for the rest of the session, so the feature
+    // was dead after one unlucky boot. A retry with backoff costs one attempt.
+    if (Date.now() < semanticService.retryAt) return null
     semanticService.ready = (async () => {
       const { join: joinPath, dirname: dirOf } = await import('node:path')
       const { fileURLToPath } = await import('node:url')
@@ -3240,15 +3629,26 @@ export function apply(ctx, rawConfig) {
       if (modelPath !== '') args.push('--model', modelPath)
       const child = spawn(python, args, { windowsHide: true, stdio: 'ignore' })
       semanticService.child = child
+      semanticService.lastError = ''
       child.on('exit', (code) => {
         semanticService.child = null
         if (code !== 0 && code !== null) semanticService.lastError = 'semantic service exited with ' + code
       })
+      // A spawn that never produced a process (missing interpreter, bad path)
+      // only emits 'error'; fail fast instead of waiting out the deadline.
+      child.on('error', (error) => {
+        semanticService.child = null
+        semanticService.lastError = error instanceof Error ? error.message : String(error)
+      })
       const client = createEmbedClient({ endpoint: semanticUrl(), timeoutMs: semanticTimeoutMs() })
-      const deadline = Date.now() + 30_000
+      // Same budget the vision pre-warm gets: a cold CPU-only start is allowed
+      // to be slow, it must not be judged as broken.
+      const deadline = Date.now() + 180_000
       let lastError = 'semantic service did not become ready'
       while (Date.now() < deadline) {
-        if (!semanticService.child) throw new Error(lastError)
+        // Surface the child's own error ("spawn python ENOENT") instead of only
+        // the generic deadline text.
+        if (!semanticService.child) throw new Error(semanticService.lastError || lastError)
         const health = await client.health()
         if (health !== null) {
           if (health.model === null) {
@@ -3268,9 +3668,26 @@ export function apply(ctx, rawConfig) {
       return await semanticService.ready
     } catch (error) {
       semanticService.lastError = error instanceof Error ? error.message : String(error)
-      semanticService.disabledReason = 'unavailable'
       semanticService.ready = null
-      void appendDecision({ t: Date.now(), kind: 'semantic', action: 'disabled', reason: 'unavailable', error: semanticService.lastError.slice(0, 120) })
+      semanticService.attempts += 1
+      // Drop the half-started child: leaving it behind used to keep a sidecar
+      // alive that the Host had already given up on, and the retry would have
+      // spawned a second one on the same port.
+      const stale = semanticService.child
+      semanticService.child = null
+      if (stale !== null) {
+        try { stale.kill() } catch { /* already gone */ }
+      }
+      const backoff = Math.min(60_000, 10_000 * semanticService.attempts)
+      semanticService.retryAt = Date.now() + backoff
+      void appendDecision({
+        t: Date.now(),
+        kind: 'semantic',
+        action: 'retry-scheduled',
+        attempts: semanticService.attempts,
+        retryInMs: backoff,
+        error: semanticService.lastError.slice(0, 120),
+      })
       return null
     }
   }
@@ -3364,6 +3781,8 @@ export function apply(ctx, rawConfig) {
     semanticService.ready = null
     semanticService.client = null
     semanticService.disabledReason = ''
+    semanticService.retryAt = 0
+    semanticService.attempts = 0
     semanticService.index = null
     semanticService.indexDim = 0
     if (child !== null) {
@@ -3478,6 +3897,8 @@ export function apply(ctx, rawConfig) {
     ready: semanticService.client !== null,
     reason: semanticService.disabledReason,
     error: semanticService.lastError,
+    attempts: semanticService.attempts,
+    retryInMs: Math.max(0, semanticService.retryAt - Date.now()),
   })
 
   function dshSpeechLanguage() {
@@ -3507,6 +3928,26 @@ export function apply(ctx, rawConfig) {
   const textWakeMaxPer10Min = () => Math.round(numberOption(readOption(config, 'textWakeMaxPer10Min', TEXT_WAKE_DEFAULTS.maxPer10Min), 0, 30, TEXT_WAKE_DEFAULTS.maxPer10Min))
   const textWakeStaticSec = () => Math.round(numberOption(readOption(config, 'textWakeStaticSec', TEXT_WAKE_DEFAULTS.staticSec), 0, 120, TEXT_WAKE_DEFAULTS.staticSec))
   const textWakeDedupeSec = () => Math.round(numberOption(readOption(config, 'textWakeDedupeSec', TEXT_WAKE_DEFAULTS.dedupeSec), 30, 600, TEXT_WAKE_DEFAULTS.dedupeSec))
+  /** Page-tunable weights for question / surprise / self-ask (read at scoring time). */
+  const textWakeWeights = () => ({
+    questionScore: numberOption(readOption(config, 'textWakeQuestionScore', TEXT_WAKE_DEFAULTS.questionScore), 0, 80, TEXT_WAKE_DEFAULTS.questionScore),
+    surpriseScore: numberOption(readOption(config, 'textWakeSurpriseScore', TEXT_WAKE_DEFAULTS.surpriseScore), 0, 80, TEXT_WAKE_DEFAULTS.surpriseScore),
+    selfAskScore: numberOption(readOption(config, 'textWakeSelfAskScore', TEXT_WAKE_DEFAULTS.selfAskScore), 0, 80, TEXT_WAKE_DEFAULTS.selfAskScore),
+  })
+  const textWakeUrgentBypass = () => readOption(config, 'textWakeUrgentBypass', TEXT_WAKE_DEFAULTS.urgentBypass) !== false
+  const textWakeUrgentMinGapSec = () => Math.round(numberOption(readOption(config, 'textWakeUrgentMinGapSec', TEXT_WAKE_DEFAULTS.urgentMinGapSec), 0, 120, TEXT_WAKE_DEFAULTS.urgentMinGapSec))
+  const textWakeUrgentMinScore = () => Math.round(numberOption(readOption(config, 'textWakeUrgentMinScore', TEXT_WAKE_DEFAULTS.urgentMinScore), 0, 100, TEXT_WAKE_DEFAULTS.urgentMinScore))
+  const echoSplitSentences = () => readOption(config, 'echoSplitSentences', ECHO_CLAUSE_DEFAULTS.splitSentences) !== false
+  const echoClauseOptions = () => ({
+    splitSentences: echoSplitSentences(),
+    minClauseLength: Math.round(numberOption(readOption(config, 'echoMinClauseLength', ECHO_CLAUSE_DEFAULTS.minClauseLength), 3, 20, ECHO_CLAUSE_DEFAULTS.minClauseLength)),
+    minClauseSimilarity: numberOption(readOption(config, 'echoMinClauseSimilarity', ECHO_CLAUSE_DEFAULTS.minClauseSimilarity), 0.5, 1, ECHO_CLAUSE_DEFAULTS.minClauseSimilarity),
+  })
+  const flashWakeEnabled = () => readOption(config, 'flashWakeEnabled', true) !== false
+  const flashWakeGapSec = () => Math.round(numberOption(readOption(config, 'flashWakeGapSec', 60), 5, 600, 60))
+  const flashWakeMaxPer10Min = () => Math.round(numberOption(readOption(config, 'flashWakeMaxPer10Min', 4), 0, 60, 4))
+  const scareWakeEnabled = () => readOption(config, 'scareWakeEnabled', true) !== false
+  const scareWakeFallbackSec = () => Math.round(numberOption(readOption(config, 'scareWakeFallbackSec', 4), 0, 30, 4))
   const textWakeShadow = () => readOption(config, 'textWakeShadow', false) === true
   /** Which text sources may wake the model: ocr (subtitle band) / clue / asr. */
   const textWakeKinds = () => {
@@ -3559,6 +4000,16 @@ export function apply(ctx, rawConfig) {
    * session can never point at a different moment later.
    */
   let evidence = createEvidenceStore({ capacity: puzzleEvidenceKeep() })
+  let clueEvidenceScope = randomUUID()
+  let puzzleSaveTail = Promise.resolve()
+  let reviewMemory = null
+
+  function clueEvidenceOrigin(insideVideo) {
+    return { contextId: clueEvidenceScope, sceneId: `${watcher.segmentSeq}:${watcher.cuts}`,
+      processName: captureScope.snapshot().proc || watcher.settings?.processName,
+      windowTitle: agentState.title, captureMode: watcher.settings?.mode,
+      ...(insideVideo === true ? { insideVideo: true } : {}) }
+  }
   /** Pending handle of the static clue scan; null while it is off. */
   let puzzleScanTimer = null
   /** Notice arbitration: a short batch window instead of two messages in one second. */
@@ -3890,6 +4341,7 @@ export function apply(ctx, rawConfig) {
     const dir = puzzleDir()
     const legacy = legacyPuzzleDir()
     const token = watcher.running ? captureToken() : null
+    await puzzleSaveTail
     let clues = await readPuzzleFile(dir, 'clues.json')
     let puzzles = await readPuzzleFile(dir, 'puzzles.json')
     // Migration: builds before the overlay split stored both files directly under
@@ -3936,23 +4388,34 @@ export function apply(ctx, rawConfig) {
     refreshPuzzleDigest()
     watcher.puzzle.lastPuzzleChangeAt = Date.now()
     if (reason !== 'clue-observed' && reason !== 'narrative-clue') watcher.puzzle.lastPuzzleChangeSource = { kind: reason }
-    try {
-      const dir = puzzleDir()
-      const snapshot = [puzzleState.clues, puzzleState.puzzles, puzzleVaultMeta].map((value) => JSON.stringify(value, null, 2))
+    const dir = puzzleDir()
+    const snapshot = [puzzleState.clues, puzzleState.puzzles, puzzleVaultMeta].map((value) => JSON.stringify(value, null, 2))
+    const counts = { clues: puzzleState.clues.length, puzzles: puzzleState.puzzles.length }
+    const save = puzzleSaveTail.then(async () => {
       await mkdir(dir, { recursive: true })
-      await writeFile(join(dir, 'clues.json'), snapshot[0], 'utf8')
+      const path = join(dir, 'clues.json')
+      const temporary = join(dir, '.clues-' + randomUUID() + '.tmp')
+      try {
+        await writeFile(temporary, snapshot[0], 'utf8')
+        await rename(temporary, path)
+      } finally {
+        await rm(temporary, { force: true }).catch(() => {})
+      }
       await writeFile(join(dir, 'puzzles.json'), snapshot[1], 'utf8')
       await writeFile(join(dir, 'answer-vault.json'), snapshot[2], 'utf8')
       void appendDecision({
         t: Date.now(),
         kind: 'puzzle-save',
         reason,
-        clues: puzzleState.clues.length,
-        puzzles: puzzleState.puzzles.length,
+        ...counts,
       })
-    } catch (error) {
+      return true
+    }).catch((error) => {
       watcher.error = error instanceof Error ? error.message : String(error)
-    }
+      return false
+    })
+    puzzleSaveTail = save
+    return save
   }
 
   /** The puzzle currently in scope, with the level actually authorized. */
@@ -4102,14 +4565,15 @@ export function apply(ctx, rawConfig) {
    * across the plugin's lifetime (the app rejects a non-increasing seq).
    */
   const standaloneStream = { id: 'dsh-game-companion', generation: 1, seq: 0, active: false, timer: null, lastLogAt: 0 }
-  const standaloneBackend = () => createPetBackend({
-    kind: 'standalone',
-    port: standalonePort(),
-    token: standaloneToken(),
-    generation: standaloneStream.generation,
-    streamId: standaloneStream.id,
-    timeoutMs: 1500,
-  })
+  /**
+   * The standalone backend, memoised per (port, token, generation).
+   *
+   * Every caller used to build a fresh one, which re-resolved the app's
+   * config.json whenever no token was configured — once per lease tick and once
+   * per bubble. One instance per generation shares the settings cache instead;
+   * `standaloneBackendFor` is a hoisted declaration further below.
+   */
+  const standaloneBackend = () => standaloneBackendFor(standaloneStream.generation)
   /** Where a line falls in the app's lifetime table (one place, not per caller). */
   const standaloneLineKind = (entry) => (entry.petWindow === 'puzzle' ? 'puzzle' : entry.petWindow === 'wake' ? 'wake' : 'reply')
   const petDurationMs = () => Math.round(numberOption(readOption(config, 'petDurationMs', 8000), 1000, 60000, 8000))
@@ -4149,6 +4613,21 @@ export function apply(ctx, rawConfig) {
   const petMaxChars = () => Math.round(numberOption(readOption(config, 'petMaxChars', 28), 16, 28, 28))
   /** Only lines the model explicitly marked as worth telling reach the pet. */
   const petOnlyMarked = () => readOption(config, 'petOnlyMarked', true) !== false
+  /** 气泡「人味」：默认关；只作用于 🐟 正文，不碰谜题句和事实句。 */
+  const toneEnabled = () => readOption(config, 'toneEnabled', false) === true
+  const toneStrength = () => {
+    const value = String(readOption(config, 'toneStrength', 'light')).toLowerCase()
+    return value === 'normal' ? 'normal' : 'light'
+  }
+  /** 同一拍重试得到同一句：seed 由 beatId 决定，而不是每次随机。 */
+  function seedFromBeat(id) {
+    let hash = 2166136261
+    for (const ch of String(id || '')) {
+      hash ^= ch.codePointAt(0) || 0
+      hash = Math.imul(hash, 16777619)
+    }
+    return hash >>> 0
+  }
   /** Let the pet read the line aloud through its own TTS. */
   const petSpeak = () => readOption(config, 'petSpeak', true) !== false
   const petAnimations = () => readOption(config, 'petAnimations', true) !== false
@@ -4172,6 +4651,150 @@ export function apply(ctx, rawConfig) {
   const banterShadow = () => readOption(config, 'banterShadow', false) === true
   /** Shadow run: compose, log, never deliver. */
   const shadowMode = () => readOption(config, 'shadowMode', false) === true
+  const silentReviewEnabled = () => readOption(config, 'silentReviewEnabled', false) === true
+  let reviewEpoch = 0
+  let reviewSince = 0
+  let reviewForeground = 0
+  const reviewKey = () => JSON.stringify([reviewEpoch, captureToken(), puzzleGameId(), puzzlePlaythrough(), observedAudioTrusted()])
+  const reviewActive = () => silentReviewEnabled() && !shadowMode() && captureValid()
+  const sessionIdOf = (agent) => agent?.session?.id || agent?.session?.header?.id || agent?.id
+  function reviewAgent() {
+    const id = watchDialogue.targetId()
+    try {
+      const registry = ctx.get('agents')
+      return registry?.get?.(id)
+        ?? registry?.list?.()?.find((agent) => sessionIdOf(agent) === id)
+        ?? (sessionIdOf(watcher.notifyAgent) === id ? watcher.notifyAgent : null)
+    } catch { return null }
+  }
+  const silentReview = createSilentReview({
+    getContext: () => {
+      const agent = reviewAgent()
+      return {
+        enabled: reviewActive(), sourceKey: reviewKey(),
+        busy: reviewForeground > 0 || agent?.status === 'running' || inboxDepth(agent).total > 0
+          || watcher.busyWake.text !== '' || watcher.heldWakes.size > 0 || noticeTimer !== null
+          || (watcher.textWake.timer !== null && !textWakeShadow()),
+      }
+    },
+    run: (request) => {
+      let llm, selection
+      try {
+        llm = ctx.get('llm')
+        selection = reviewAgent()?.model?.current?.() ?? ctx.get('agentDefaultModel')?.currentSelection?.()
+      } catch { return { skipped: 'no-route' } }
+      return runSilentReviewCall({ ...request, llm, selection })
+    },
+    getReviewCandidates: collectReviewCandidates,
+    onProposals: applyReviewProposals,
+    onDecision: (event) => { void appendDecision({ t: Date.now(), kind: 'silent-review', ...event }) },
+  })
+  const reviewBatches = new WeakMap()
+  const loggedReviewSuggestions = new Set()
+  const reviewTerms = (text) => String(text || '').match(/[\p{Script=Han}]{2,}|[a-z\d]{2,}/giu) || []
+
+  function collectReviewCandidates(snapshot) {
+    if (snapshot.reason === 'reply' || !snapshot.evidence.some((row) => ['ocr', 'clue', 'asr'].includes(row.source))) return []
+    const scope = clueEvidenceScope
+    const rows = evidence.list({ limit: 250 }).filter((row) => row.contextId === scope)
+    const clues = puzzleLoaded && puzzleMode() ? puzzleState.clues.filter((row) => row.evidenceScope === scope && row.reviewStatus !== 'invalidated') : []
+    const trusted = selectClueReviewCandidates({ clues, puzzles: puzzleState.puzzles, evidence: rows, limit: 3 })
+    const batch = new Map(trusted.map((candidate) => [candidate.clueId, { candidate, row: clues.find((row) => row.clueId === candidate.clueId) }]))
+    const material = snapshot.evidence.filter((row) => ['ocr', 'clue', 'asr'].includes(row.source)).map((row) => row.text).join('\n')
+    const related = (text) => reviewTerms(text).some((word) => material.includes(word)
+      || (word.length >= 3 && Array.from({ length: word.length - 2 }, (_, i) => word.slice(i, i + 3)).some((part) => material.includes(part))))
+    const extra = []
+    if (puzzleLoaded && puzzleMode()) {
+      for (const row of puzzleState.clues.slice().reverse()) {
+        if (extra.length >= 2) break
+        if (row.reviewStatus === 'invalidated' || batch.has(row.clueId)) continue
+        const suspectedChrome = clueSourceNoise({ ...clueEvidenceOrigin(), source: 'ocr', region: 'clue', text: row.value })
+        if (!suspectedChrome && !related(row.value)) continue
+        extra.push({ id: row.clueId, kind: '旧线索·仅建议', text: row.value })
+      }
+    }
+    if (reviewMemory?.dir === memoryDir()) {
+      const { characters, events, summary } = reviewMemory.state
+      const person = characters.find((row) => row.known !== false && [row.name, ...(row.aliases ?? [])].some((name) => name && material.includes(name)))
+      if (person) extra.push({ id: 'person-1', kind: '人物·仅建议', text: [person.name, person.role, person.identity, ...(person.facts ?? []).filter((fact) => fact.known !== false).map((fact) => fact.text)].filter(Boolean).join(' ') })
+      const story = events.slice().reverse().find((row) => row.known !== false && related(row.summary || row.text))
+      const storyText = story?.summary || story?.text || (related(summary?.text) ? summary.text : '')
+      if (storyText) extra.push({ id: 'story-1', kind: '剧情·仅建议', text: storyText })
+    }
+    // Candidate projection creates a new snapshot. Keep the immutable old rows
+    // on the shared evidence array, whose identity survives that projection.
+    reviewBatches.set(snapshot.evidence, { scope, key: reviewKey(), dir: puzzleDir(), batch })
+    return [...trusted.map((row) => ({ id: row.clueId, kind: row.reason === 'external-evidence' ? '线索·外部来源' : '线索·可能误读',
+      text: row.reason === 'external-evidence' ? `${row.value}，原读数：${rows.find((item) => row.evidenceIds.includes(item.evId))?.text || ''}` : row.value,
+      evidenceIds: row.evidenceIds })), ...extra].filter((row) => !vault.leaks(row.text).leak)
+  }
+
+  function applyReviewProposals(proposals, candidates, snapshot) {
+    const context = reviewBatches.get(snapshot.evidence)
+    if (!context || context.scope !== clueEvidenceScope || context.key !== reviewKey() || context.dir !== puzzleDir() || !reviewActive()) return
+    const rows = evidence.list({ limit: 250 }).filter((row) => row.contextId === context.scope)
+    const evidenceIds = (proposal) => [...new Set(proposal.refs.flatMap((id) => snapshot.evidence.find((row) => row.id === id)?.evidenceIds || (/^ev_\d+$/.test(id) ? [id] : [])))];
+    let changed = false
+    for (const proposal of proposals) {
+      const sent = candidates.find((candidate) => candidate.id === proposal.id)
+      if (!sent || vault.leaks(proposal.text || '').leak || vault.leaks(proposal.reason).leak) continue
+      const refs = evidenceIds(proposal)
+      if (!refs.length || refs.some((id) => !rows.some((row) => row.evId === id))) continue
+      const entry = context.batch.get(proposal.id)
+      const action = proposal.action === 'invalidate' ? 'quarantine' : proposal.action
+      const [decision] = entry && puzzleLoaded && puzzleMode() && puzzleState.clues.includes(entry.row) && action !== 'suggest'
+        ? validateClueReviewChanges({ changes: [{ action, clueId: proposal.id, evidenceIds: refs, value: proposal.text }],
+          candidates: [entry.candidate], clues: puzzleState.clues, puzzles: puzzleState.puzzles, evidence: rows }) : []
+      const at = Date.now()
+      const after = decision?.value ?? proposal.text
+      const revision = { at, action, before: entry?.row.value ?? sent.text, ...(after ? { after } : {}),
+        evidence: decision?.evidenceIds ?? refs, reason: proposal.reason, basis: decision?.reason || 'model-proposal' }
+      const apply = decision?.status === 'apply' && spendPuzzleWrite().ok
+      if (apply) {
+        const updated = { ...entry.row, reviewHistory: [...(entry.row.reviewHistory ?? []), revision] }
+        if (action === 'quarantine') updated.reviewStatus = 'invalidated'
+        else {
+          updated.value = decision.value
+          updated.evidence = decision.evidenceIds
+        }
+        puzzleState.clues = puzzleState.clues.map((row) => row === entry.row ? updated : row)
+        // Evidence remains available in the ring and audit log. The recent
+        // automatic puzzle digest must stop quoting the superseded reading.
+        watcher.puzzle.clues = watcher.puzzle.clues.filter((row) => !(row.value === entry.row.value && entry.row.evidence.includes(row.evId)))
+        changed = true
+      }
+      const key = JSON.stringify([context.key, sent.kind, proposal.id, revision.before, revision.after, action])
+      if (apply || !loggedReviewSuggestions.has(key)) {
+        if (loggedReviewSuggestions.size >= 100) loggedReviewSuggestions.delete(loggedReviewSuggestions.values().next().value)
+        loggedReviewSuggestions.add(key)
+        void appendDecision({ t: at, kind: 'memory-review', status: apply ? 'applied' : 'suggestion', target: proposal.id, targetKind: sent.kind, ...revision })
+      }
+    }
+    if (changed) void savePuzzleState('clue-reviewed').then((saved) => {
+      if (!saved) void appendDecision({ t: Date.now(), kind: 'memory-review', status: 'save-failed' })
+    })
+  }
+
+  function resetSilentReview() {
+    reviewMemory = null
+    loggedReviewSuggestions.clear()
+    reviewEpoch += 1
+    reviewSince = Date.now()
+    silentReview.reset()
+  }
+  function silentReviewBlock(token) {
+    if (!reviewActive() || !captureValid(token)) return ''
+    return silentReview.renderNote({ rejectItem: (item) => puzzleMode() && puzzleSpoilerGuard() && vault.leaks(item.text).leak })
+  }
+  const silentReviewScopeFields = new Set(['silentReviewEnabled', 'shadowMode', 'puzzleGameId', 'puzzlePlaythrough', 'trustAudioSource', 'dedicatedWatchDialogue', 'captureRect', 'ocrBandRect', 'videoBoxSource'])
+  ctx.on('loader/volatile-update', (paths) => {
+    if (paths.some(([key]) => silentReviewScopeFields.has(key))) resetSilentReview()
+  })
+  ctx.on('agent/status', ({ agent, status }) => {
+    if (!reviewActive() || sessionIdOf(agent) !== watchDialogue.targetId()) return
+    if (status === 'running') silentReview.interrupt()
+    else if (status === 'idle') silentReview.wake()
+  })
   const banterEverySec = () => Math.round(numberOption(readOption(config, 'banterEverySec', 90), 30, 600, 90))
   /** 'fixed' keeps the old knob; 'adaptive' asks lib/banter-trigger for a beat gap. */
   const banterPace = () => (readOption(config, 'banterPace', 'adaptive') === 'fixed' ? 'fixed' : 'adaptive')
@@ -4326,6 +4949,7 @@ export function apply(ctx, rawConfig) {
   }
 
   function resetMemoryScopedState(previousTitle, nextTitle, reason = 'title-change') {
+    resetSilentReview()
     const space = memorySpace()
     void appendDecision({
       t: Date.now(),
@@ -4499,6 +5123,7 @@ export function apply(ctx, rawConfig) {
     const dir = memoryDir()
     try {
       const state = await loadMemory(dir)
+      if (reviewActive() && captureValid(token) && dir === memoryDir()) reviewMemory = { dir, state }
       // Facts ride next to each character, so 「华音(病人)：只记得名字」 is available
       // without a second round trip; 0 keeps the old digest shape exactly.
       return captureValid(token) && dir === memoryDir()
@@ -4573,6 +5198,8 @@ export function apply(ctx, rawConfig) {
     // 直接引用它会让复盘打包缺帧（上一轮 120 张里缺 20 张，全是 band）。
     const cited = durableFrame((input && input.frame) || '', watcher.lastPath || '')
     const entry = evidence.add({
+      ...clueEvidenceOrigin(input?.insideVideo),
+      ...input,
       t: Number(input && input.t) || Date.now(),
       source: (input && input.source) || 'ocr',
       frame: cited.frame,
@@ -4668,6 +5295,7 @@ export function apply(ctx, rawConfig) {
       memoryAutoCharacter: key('memoryAutoCharacter') !== false,
       autoNotify: key('autoNotify') === true || key('autoNotify') === 'on',
       textWakeEnabled: key('textWakeEnabled') !== false,
+      silentReviewEnabled: silentReviewEnabled(),
       textWakeMinScore: key('textWakeMinScore'),
       textWakeGapSec: key('textWakeGapSec'),
       textWakeMaxPer10Min: key('textWakeMaxPer10Min'),
@@ -4705,9 +5333,9 @@ export function apply(ctx, rawConfig) {
       visionSalient: visionSalient(),
       visionAmbient: visionAmbient(),
       // P0 骨架开关的生效值：默认关即今天的采集与唤醒行为。
-      sheetColumnsPolicy: String(key('sheetColumnsPolicy') || 'count'),
+      sheetColumnsPolicy: key('sheetColumnsPolicy') === 'count' ? 'count' : 'legibility',
       wakeSheet: key('wakeSheet') === true,
-      screenProbeAgent: key('screenProbeAgent') === true,
+      screenProbeAgent: key('screenProbeAgent') !== false,
       requireLook: key('requireLook') === true,
       // Which product the session ran as, plus the puzzle knobs. Without these a
       // debrief cannot explain "why did it stay quiet the whole time".
@@ -4993,6 +5621,197 @@ export function apply(ctx, rawConfig) {
     return base === '' ? '' : `${base}/dsh-game-companion/frame.png`
   }
 
+  // ---- pet availability ---------------------------------------------------
+  // The standalone app used to be probed by whoever needed the answer: the 1 Hz
+  // lease renewal, the config page and a failed delivery each did their own
+  // round trip, so the three could disagree. One cached health state now answers
+  // "is the app there" for all of them; the sampler only ever reads it.
+  //
+  // Settings are resolved once per few seconds instead of once per backend: with
+  // `standaloneToken` empty the app's config.json had to be read on every lease
+  // tick and every bubble (the same shape as the "read the whole config on every
+  // heartbeat" mistake the 2026-12-09 research pass warned about).
+  const standaloneSettingsCache = createStandaloneSettingsCache({
+    getOptions: () => ({ port: standalonePort(), token: standaloneToken() }),
+  })
+
+  /** One memoised standalone backend per (port, token, generation). */
+  let standaloneBackendMemo = { key: '', backend: null }
+  function standaloneBackendFor(generation = standaloneStream.generation) {
+    const port = standalonePort()
+    const token = standaloneToken()
+    const gen = Number.isInteger(generation) && generation >= 0 ? generation : standaloneStream.generation
+    const key = port + '|' + gen + '|' + token
+    if (standaloneBackendMemo.backend !== null && standaloneBackendMemo.key === key) return standaloneBackendMemo.backend
+    standaloneBackendMemo = {
+      key,
+      backend: createPetBackend({
+        kind: 'standalone',
+        port,
+        token,
+        generation: gen,
+        streamId: standaloneStream.id,
+        settingsCache: standaloneSettingsCache,
+      }),
+    }
+    return standaloneBackendMemo.backend
+  }
+
+  /** Lines composed while the app was down; only the newest survives. */
+  const offlineHold = createOfflineHold()
+  let petHealthTimer = null
+  /** Probe cadence while the app is reachable; while offline this is the only traffic. */
+  const PET_HEALTH_INTERVAL_MS = 2000
+
+  const probePetApp = () => {
+    const backend = standaloneBackendFor(standaloneStream.generation)
+    return typeof backend.probe === 'function'
+      ? backend.probe()
+      : Promise.resolve({ state: 'error', ok: false, detail: 'no-probe' })
+  }
+
+  /**
+   * Liveness cache for the standalone app.
+   *
+   * `onFlip` is the only place recovery is handled: renew the lease, clear the
+   * delivery ladder (a stale 30s backoff must not silence the first line after a
+   * 3s app restart) and resend the newest held line. The flip log carries the
+   * previous state and how long it lasted, so a debrief can explain silence.
+   */
+  const petHealth = createPetHealth({
+    probe: probePetApp,
+    onFlip: (flip) => handlePetHealthFlip(flip),
+  })
+
+  function handlePetHealthFlip(flip) {
+    void appendDecision({
+      t: Date.now(),
+      kind: 'pet-health',
+      from: flip.from,
+      to: flip.to,
+      detail: String(flip.detail || '').slice(0, 120),
+      afterMs: Math.max(0, Math.round(Number(flip.afterMs) || 0)),
+    })
+    if (flip.to !== 'connected') return
+    if (!watcher.running || petBackendKind() !== 'standalone') return
+    // The app is back. Its queue/generation state is unknown after being away,
+    // so adopt on the next 409 (see deliverPetLine) and renew the lease now.
+    endpointBackoff.reset(petEndpointKey())
+    watcher.petError = ''
+    if (standaloneStream.active) detach(renewStandaloneLease(), 'pet-lease')
+    else startStandaloneLease()
+    flushOfflineHold()
+  }
+
+  /** Resend the newest line composed while offline; older ones are already gone. */
+  function flushOfflineHold() {
+    const entry = offlineHold.take()
+    if (entry === null) return
+    const now = Date.now()
+    if (entry.expiresAt > 0 && now >= entry.expiresAt) {
+      notePetOutcome(DELIVERY_OUTCOMES.SKIP)
+      void appendDecision({
+        t: now,
+        kind: 'pet-delivery',
+        beatId: entry.beatId || '',
+        status: 'offline-expired',
+        outcome: DELIVERY_OUTCOMES.SKIP,
+        chars: entry.text.length,
+      })
+      return
+    }
+    detach(deliverPetLine(entry), 'pet-line')
+  }
+
+  /** Probe on a timer while the standalone app is the backend; never from tick. */
+  function armPetHealth() {
+    stopPetHealth()
+    if (!watcher.running || petBackendKind() !== 'standalone') return
+    detach(petHealth.ensure(), 'pet-health')
+    const handle = setInterval(() => detach(petHealth.ensure(), 'pet-health'), PET_HEALTH_INTERVAL_MS)
+    if (typeof handle.unref === 'function') handle.unref()
+    loopTimers.add(handle)
+    petHealthTimer = handle
+  }
+
+  function stopPetHealth() {
+    if (petHealthTimer === null) return
+    const handle = petHealthTimer
+    petHealthTimer = null
+    clearInterval(handle)
+    loopTimers.delete(handle)
+  }
+
+  /** Start a new watch session with no stale availability evidence. */
+  function resetPetAvailability() {
+    petHealth.reset()
+    offlineHold.clear()
+    standaloneBackendMemo = { key: '', backend: null }
+  }
+
+  /** Read-only availability snapshot for `game_watch status` and the config page. */
+  function petHealthSummary() {
+    const view = petHealth.peek()
+    return {
+      state: view.state,
+      online: view.online === true,
+      ageMs: Math.max(0, Math.round(Number(view.ageMs) || 0)),
+      stale: view.stale === true,
+      ...(view.detail ? { detail: String(view.detail).slice(0, 120) } : {}),
+    }
+  }
+
+  // ---- pet delivery verdicts ---------------------------------------------
+  // The backend contract reports `{ ok, error }`; `lib/delivery-outcome.js`
+  // turns that into OK / SKIP / SOFT-FAIL / THROTTLE / FAIL and owns the
+  // per-endpoint backoff ladder (30s → 5min). This block only keys the table,
+  // counts the verdicts and names the decision-log status.
+  /** Which endpoint this delivery talks to; the backoff table is keyed by it. */
+  const petEndpointKey = () => deliveryEndpointKey({
+    kind: petBackendKind(),
+    endpoint: petBase(),
+    port: standalonePort(),
+  })
+
+  /** Count one verdict so a status line can explain a silent pet. */
+  function notePetOutcome(outcome) {
+    const value = String(outcome || '')
+    const key = Object.values(DELIVERY_OUTCOMES).includes(value) ? value : DELIVERY_OUTCOMES.FAIL
+    watcher.petOutcomes[key] = (watcher.petOutcomes[key] || 0) + 1
+  }
+
+  /** A fresh watch session starts with a clean ledger: an old fault is not evidence. */
+  function resetPetDelivery() {
+    watcher.petOutcomes = { OK: 0, SKIP: 0, 'SOFT-FAIL': 0, THROTTLE: 0, FAIL: 0 }
+    for (const key of Object.keys(endpointBackoff.snapshot())) endpointBackoff.reset(key)
+    resetPetAvailability()
+  }
+
+  /** Decision-log word for one verdict; existing greps keep working. */
+  const deliveryStatusFor = (outcome) => outcome === DELIVERY_OUTCOMES.OK
+    ? 'accepted'
+    : outcome === DELIVERY_OUTCOMES.SKIP
+      ? 'skipped'
+      : outcome === DELIVERY_OUTCOMES.SOFT_FAIL
+        ? 'soft-fail'
+        : outcome === DELIVERY_OUTCOMES.THROTTLE
+          ? 'throttled'
+          : 'failed'
+
+  /** One-glance delivery state for `game_watch status` and the config page. */
+  function petDeliverySummary() {
+    const endpoint = petEndpointKey()
+    const state = endpointBackoff.state(endpoint)
+    const counts = {}
+    for (const outcome of Object.values(DELIVERY_OUTCOMES)) counts[outcome] = watcher.petOutcomes[outcome] || 0
+    return {
+      endpoint,
+      counts,
+      ...(state.retryInMs > 0 ? { backoffMs: state.retryInMs, attempts: state.attempts } : {}),
+      ...(offlineHold.state().count > 0 ? { held: 1 } : {}),
+    }
+  }
+
   /**
    * A reply may not be shown as-is: `lib/pet-contract.js` strips markdown,
    * rejects prompt/role leakage and cuts to the grapheme budget. Kept here as a
@@ -5022,13 +5841,13 @@ export function apply(ctx, rawConfig) {
    * previous line. The matching itself lives in lib/echo.js so it stays testable.
    */
   function dropSelfEcho(text, at, source) {
-    if (!selfSaid.matches(text, at, { source })) return false
+    if (!selfSaid.matches(text, at, { source, clause: echoClauseOptions() })) return false
     void appendDecision({ t: Date.now(), kind: 'echo-drop', gate: 'self-echo', source, at, chars: text.length })
     return true
   }
 
   function isEchoOfSelf(text) {
-    return isSelfEcho(text, [watcher.petLastText, ...watcher.recentBanter])
+    return isSelfEcho(text, [watcher.petLastText, ...watcher.recentBanter], echoClauseOptions())
   }
 
   /**
@@ -5514,6 +6333,12 @@ export function apply(ctx, rawConfig) {
   /** A puzzle hint may stay valid while the same puzzle is still on screen. */
   const PET_HINT_TTL_MS = 18_000
 
+  function noteReviewedDelivery(entry, delivery, at) {
+    if (!entry.reviewReplyId || !reviewActive() || entry.reviewSource !== reviewKey() || !captureValid(entry.sourceRevision)) return
+    if (puzzleMode() && puzzleSpoilerGuard() && vault.leaks(entry.text).leak) return
+    silentReview.addReply({ id: entry.reviewReplyId, text: entry.text, delivery, at: Math.min(at, Date.now()) })
+  }
+
   /** Push one entry to the pet backend. Never throws. */
   async function deliverPetLine(entry) {
     const now = Date.now()
@@ -5541,19 +6366,53 @@ export function apply(ctx, rawConfig) {
     }
     const backendKind = petBackendKind()
     const standalone = backendKind === 'standalone'
+    const endpoint = petEndpointKey()
+    // A known-down app is not a send: hold the newest line and let the health
+    // flip deliver it. Unknown/stale state still tries — a cache miss must never
+    // cost a line.
+    if (standalone) {
+      const health = petHealth.peek()
+      if (!health.stale && !health.online) {
+        notePetOutcome(DELIVERY_OUTCOMES.SKIP)
+        const held = offlineHold.hold(entry)
+        void log('offline-hold', {
+          outcome: DELIVERY_OUTCOMES.SKIP,
+          reason: 'pet-offline',
+          endpoint,
+          state: health.state,
+          ...(held !== null && held.overwritten > 0 ? { overwritten: held.overwritten } : {}),
+        })
+        return false
+      }
+    }
+    // A failing endpoint must not be asked again once per beat. The ladder is
+    // per endpoint and the skip is logged with the remaining wait, so a silent
+    // pet has one explanation instead of "the bubble just did not appear".
+    const gate = endpointBackoff.gate(endpoint, now)
+    if (gate.gated) {
+      notePetOutcome(DELIVERY_OUTCOMES.SKIP)
+      void log('backoff-skip', {
+        outcome: DELIVERY_OUTCOMES.SKIP,
+        reason: 'backoff',
+        endpoint,
+        attempt: gate.attempts,
+        retryAt: gate.retryAt,
+        waitMs: gate.waitMs,
+      })
+      return false
+    }
     if (standalone && !standaloneStream.active) startStandaloneLease()
-    let backend = createPetBackend({
-      kind: backendKind,
-      endpoint: petBase(),
-      petName: petName(),
-      durationMs: petDurationMs(),
-      ...(standalone ? {
-        port: standalonePort(),
-        token: standaloneToken(),
-        generation: standaloneStream.generation,
-        streamId: standaloneStream.id,
-      } : {}),
-    })
+    // Every backend shares the settings cache: resolving the standalone app's
+    // config.json once per lease tick and once per bubble is exactly the
+    // per-heartbeat config read the research pass warned about.
+    let backend = standalone
+      ? standaloneBackendFor(standaloneStream.generation)
+      : createPetBackend({
+        kind: backendKind,
+        endpoint: petBase(),
+        petName: petName(),
+        durationMs: petDurationMs(),
+      })
     // A failing/rate-limited TTS should not cost the bubble: speech is skipped
     // while the provider is backing off, and a burst of bubbles is spaced out so
     // the provider is not asked five times in ten seconds (28 of 139 synthesis
@@ -5591,24 +6450,36 @@ export function apply(ctx, rawConfig) {
       const nextGeneration = Number(result.currentGeneration)
       if (Number.isFinite(nextGeneration) && nextGeneration >= 0 && nextGeneration !== standaloneStream.generation) {
         standaloneStream.generation = nextGeneration
-        backend = createPetBackend({
-          kind: 'standalone',
-          port: standalonePort(),
-          token: standaloneToken(),
-          generation: standaloneStream.generation,
-          streamId: standaloneStream.id,
-        })
+        backend = standaloneBackendFor(standaloneStream.generation)
         result = await backend.say(payload)
       }
     }
-    if (!result.ok) {
+    // Every send is also an observation: a yes/no answer refreshes the liveness
+    // cache without an extra probe (a refusal over HTTP still means "app there").
+    if (standalone) petHealth.noteResult(result)
+    const verdict = classifyDelivery(result)
+    if (verdict.outcome !== DELIVERY_OUTCOMES.OK) {
       if (/429|rate.?limit|too many/i.test(String(result.error || ''))) {
         watcher.petSpeakBackoffUntil = Date.now() + 60_000
       }
       if (result.error !== 'off') watcher.petError = result.error
-      void log('failed', { error: String(result.error || '').slice(0, 120), spoke: spoken })
+      notePetOutcome(verdict.outcome)
+      const retry = endpointBackoff.record(endpoint, verdict.outcome, Date.now())
+      void log(deliveryStatusFor(verdict.outcome), {
+        outcome: verdict.outcome,
+        code: verdict.code,
+        endpoint,
+        ...(verdict.httpStatus > 0 ? { httpStatus: verdict.httpStatus } : {}),
+        ...(retry && retry.attempts > 0
+          ? { attempt: retry.attempts, backoffMs: retry.backoffMs, retryAt: retry.retryAt }
+          : {}),
+        error: String(verdict.error || '').slice(0, 120),
+        spoke: spoken,
+      })
       return false
     }
+    notePetOutcome(DELIVERY_OUTCOMES.OK)
+    endpointBackoff.record(endpoint, DELIVERY_OUTCOMES.OK, Date.now())
     if (wanted && !spoken) void log('tts-degraded', { reason: plan.reason })
     if (backend.kind === 'standalone' && typeof backend.waitForDelivery === 'function') {
       // Sending only means "queued". Register the echo when the app reports
@@ -5617,11 +6488,18 @@ export function apply(ctx, rawConfig) {
       detach(rememberStandaloneEcho(backend, result, entry, { spoken, sentAt }), 'pet-echo')
     } else {
       selfSaid.remember(entry.text, sentAt, { spoken })
+      if (!standalone) noteReviewedDelivery(entry, 'backendAccepted', Date.now())
     }
     if (spoken) watcher.lastPetSpeakAt = sentAt
     watcher.petSaid += 1
     watcher.petError = ''
-    void log('accepted', { spoke: spoken, delayMs: Math.max(0, Date.now() - entry.sourceAt) })
+    void log('accepted', {
+      outcome: DELIVERY_OUTCOMES.OK,
+      code: verdict.code,
+      endpoint,
+      spoke: spoken,
+      delayMs: Math.max(0, Date.now() - entry.sourceAt),
+    })
     // The action belongs to the bubble that was actually accepted; it is not
     // requested before the text is on screen.
     if (entry.animation) detach(sendPetAnim(entry.animation), 'pet-line-anim')
@@ -5629,17 +6507,19 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
-   * Renew the standalone stream lease every second (leaseMs=3000). A failure is
-   * logged at most once a minute: a closed app must not flood the decision log.
+   * Renew the standalone stream lease every second (leaseMs=3000).
+   *
+   * This used to double as the liveness probe and the only place that noticed a
+   * closed app. It is now just the write half: a known-down app is skipped (the
+   * 2 s health probe is the only traffic until it answers), and every result is
+   * fed to the availability cache for free. A failure is logged at most once a
+   * minute: a closed app must not flood the decision log.
    */
   async function renewStandaloneLease() {
     if (!watcher.running || petBackendKind() !== 'standalone' || !standaloneStream.active) return
-    const backend = createPetBackend({
-      kind: 'standalone',
-      port: standalonePort(),
-      token: standaloneToken(),
-      streamId: standaloneStream.id,
-    })
+    const health = petHealth.peek()
+    if (!health.stale && !health.online) return
+    const backend = standaloneBackendFor(standaloneStream.generation)
     const seq = standaloneStream.seq + 1
     standaloneStream.seq = seq
     const result = await backend.updateStream({
@@ -5648,6 +6528,7 @@ export function apply(ctx, rawConfig) {
       leaseMs: 3000,
       cancelled: false,
     })
+    petHealth.noteResult(result)
     if (result.ok) {
       if (Number.isFinite(result.generation) && result.generation >= 0) standaloneStream.generation = result.generation
       if (Number.isFinite(result.cancelledUpTo) && result.cancelledUpTo >= standaloneStream.generation) {
@@ -5674,7 +6555,7 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  /** Start the 1s lease renewal loop; called when the watch starts on standalone. */
+  /** Start the 1s lease renewal loop and the 2s health probe; called on standalone. */
   function startStandaloneLease() {
     stopStandaloneLease()
     if (!watcher.running || petBackendKind() !== 'standalone') return
@@ -5683,10 +6564,12 @@ export function apply(ctx, rawConfig) {
     if (typeof handle.unref === 'function') handle.unref()
     loopTimers.add(handle)
     standaloneStream.timer = handle
+    armPetHealth()
     detach(renewStandaloneLease(), 'pet-lease')
   }
 
   function stopStandaloneLease() {
+    stopPetHealth()
     if (standaloneStream.timer === null) return
     const handle = standaloneStream.timer
     standaloneStream.timer = null
@@ -5710,12 +6593,7 @@ export function apply(ctx, rawConfig) {
     const seq = standaloneStream.seq + 1
     standaloneStream.seq = seq
     try {
-      const backend = createPetBackend({
-        kind: 'standalone',
-        port: standalonePort(),
-        token: standaloneToken(),
-        streamId: standaloneStream.id,
-      })
+      const backend = standaloneBackendFor(generation)
       const result = await backend.updateStream({ generation, seq, leaseMs: 0, cancelled: true, reason })
       if (!result.ok && result.code === 'stale-seq' && Number.isFinite(result.seq)) {
         standaloneStream.seq = Math.max(standaloneStream.seq, Number(result.seq))
@@ -5743,6 +6621,8 @@ export function apply(ctx, rawConfig) {
       delivery = { ok: false, reason: 'events-error', error: error instanceof Error ? error.message : String(error) }
     }
     const plan = planEchoRegistration({ delivery, spoken: spoken === true, sentAt })
+    if (plan.shownAt > 0) noteReviewedDelivery(entry, 'bubbleShown', plan.shownAt)
+    else if (delivery?.ok && Number(delivery.speechAt) > 0) noteReviewedDelivery(entry, 'speechStarted', Number(delivery.speechAt))
     for (const item of plan.entries) selfSaid.remember(entry.text, item.at, { spoken: item.spoken })
     void appendDecision({
       t: Date.now(),
@@ -5966,6 +6846,7 @@ export function apply(ctx, rawConfig) {
     const framePath = typeof input.framePath === 'string' ? input.framePath : ''
     if (framePath === '') return null
     if (!visionSalient() && !visionAmbient()) return null
+    const reviewSource = reviewActive() ? reviewKey() : ''
     const config = visionConfig()
     const now = Date.now()
     // 刚有一次带图唤醒：那一刻的帧模型已经亲眼看过，巡场不必重复。
@@ -6013,6 +6894,9 @@ export function apply(ctx, rawConfig) {
       return null
     }
     const verdict = destructionVerdict(result.caption)
+    if (reviewSource !== '' && reviewActive() && reviewSource === reviewKey() && verdict.parsed && verdict.what) {
+      silentReview.addVisual({ kind: 'summary', text: verdict.what, at: sampledAt || now })
+    }
     noteVision('ok')
     void appendDecision({
       t: Date.now(), kind: 'vision-salient', status: verdict.destroyed ? 'destroyed' : 'quiet',
@@ -6094,6 +6978,7 @@ export function apply(ctx, rawConfig) {
   async function petSaySequence(segments, receipt = null, options = {}) {
     const list = (Array.isArray(segments) ? segments : []).map((item) => String(item || '').trim()).filter((item) => item !== '')
     if (list.length === 0) return false
+    if (receipt) options = { ...options, reviewSource: reviewActive() ? reviewKey() : '' }
     let accepted = await petSay(list[0], receipt, { ...options, holdMs: PET_SEGMENT_HOLD_MS })
     for (const segment of list.slice(1)) {
       await new Promise((resolve) => setTimeout(resolve, PET_SEGMENT_GAP_MS))
@@ -6127,10 +7012,12 @@ export function apply(ctx, rawConfig) {
     if (clean === '' || clean === watcher.petLastText) return false
     watcher.petLastText = clean
     const sourceAt = Number(receipt?.sourceAt) || Date.now()
+    const reviewReplyId = reviewActive() && marker !== 'puzzle' && receipt ? (receipt.messageId || receipt.beatId) : ''
     const ttlMs = Number(options.ttlMs) || (marker === 'puzzle' ? PET_HINT_TTL_MS : PET_LINE_TTL_MS)
     const entry = {
       text: clean,
       beatId: receipt?.beatId || '',
+      ...(reviewReplyId ? { reviewReplyId, reviewSource: options.reviewSource ?? reviewKey() } : {}),
       sourceRevision: receipt?.token ?? captureToken(),
       segmentSeq: watcher.segmentSeq,
       sourceAt,
@@ -6190,21 +7077,13 @@ export function apply(ctx, rawConfig) {
   const notifyUnlimited = () => readOption(config, 'notifyUnlimited', false) === true
   /** 0 also means unlimited, so an explicit count of zero behaves like the switch. */
   const notifyMaxPer10Min = () => Math.round(numberOption(readOption(config, 'notifyMaxPer10Min', 10), 0, 1000, 10))
-  /**
-   * 存帧/事件的最小间隔。
-   *
-   * 这个值限制的是「两次被处理的变化之间至少隔多久」，不是截图速度：默认 3000 ms
-   * 把存帧率钉在每分钟 20 张以内，实测 13:26–13:49 那段的存帧间隔中位 3.32 s 正是
-   * 它造成的。历史版本把它写死在 watcher.settings 里、配置页也不暴露，所以整段
-   * 会话都改不了。现在按调用点实时读配置：改完立刻生效，不必重开盯屏。
-   * 0 = 不限间隔（每个达标变化都处理），上限 10 分钟。
-   */
-  const minGapMs = () => Math.round(numberOption(readOption(config, 'minGapMs', 3000), 0, 600000, 3000))
-
   /** Remember the agent that last drove this plugin, so change notices can wake it. */
   function rememberAgent(exec) {
     const agent = exec && exec.agent
-    if (agent && typeof agent.followup === 'function') watchDialogue.bind(agent)
+    if (agent && typeof agent.followup === 'function') {
+      watchDialogue.bind(agent)
+      if (reviewActive() && sessionIdOf(agent) === watchDialogue.targetId() && agent.status === 'running') silentReview.interrupt()
+    }
     // Any tool call is proof the model is awake; the wake path uses this to
     // notice a session that stopped answering.
     watcher.lastAgentCallAt = Date.now()
@@ -6243,7 +7122,7 @@ export function apply(ctx, rawConfig) {
     if (typeof message.text === 'string') return message.text
     const content = Array.isArray(message.content) ? message.content : []
     return content
-      .filter((part) => part && part.type === 'text' && typeof part.text === 'string')
+      .filter((part) => part && part.type === 'text' && typeof part.text === 'string' && !part.text.startsWith('【场内短笔记】\n'))
       .map((part) => part.text)
       .join('\n')
   }
@@ -6262,6 +7141,15 @@ export function apply(ctx, rawConfig) {
    * @param {object} [extra] confidence/emotion/insideVideo/lowConfidence/evId/frame
    */
   function noteTextForWake(text, at, source, extra = {}) {
+    if (reviewActive() && extra.reviewEligible !== false && (source !== 'asr' || observedAudioTrusted())
+      && at >= reviewSince && at >= captureScope.snapshot().activeSince && !isEchoOfSelf(text)
+      && !(puzzleMode() && puzzleSpoilerGuard() && vault.leaks(text).leak)) {
+      const insideVideo = extra.reviewInsideVideo ?? extra.insideVideo
+      const scored = scoreTextWake({ text, source, ...extra, insideVideo })
+      silentReview.addEvidence({ text, at, source, score: scored.score, filterReason: scored.skip,
+        insideVideo, structured: extra.structured,
+        evidenceIds: extra.evId ? [extra.evId] : [] })
+    }
     if (!watcher.running || !autoNotify() || !textWakeEnabled()) return
     if (!textWakeKinds().has(source)) return
     const scored = scoreTextWake({
@@ -6271,6 +7159,7 @@ export function apply(ctx, rawConfig) {
       emotion: extra.emotion,
       insideVideo: extra.insideVideo,
       lowConfidence: extra.lowConfidence,
+      weights: textWakeWeights(),
     })
     if (scored.skip !== '' || scored.score <= 0) return
     const state = watcher.textWake
@@ -6281,6 +7170,9 @@ export function apply(ctx, rawConfig) {
       score: scored.score,
       parts: scored.parts,
       boundary: scored.boundary,
+      // A question / surprise / self-ask may jump the normal gap (configurable).
+      urgent: textWakeUrgentBypass() && scored.urgent === true,
+      beats: scored.beats || {},
       evId: extra.evId || '',
       frame: extra.frame || '',
     })
@@ -6343,7 +7235,14 @@ export function apply(ctx, rawConfig) {
     const base = Math.max(...fresh.map((item) => item.score))
     const score = Math.min(100, base + clusterBonus)
     const boundary = fresh.some((item) => item.boundary)
-    const minScore = textWakeMinScore()
+    // An urgent beat is a momentary event: the streamer just asked something or
+    // yelped. Answering it 30 seconds later is not a late answer, it is a wrong
+    // one. It bypasses the static gap, the shared picture-wake gap and the normal
+    // text gap, but still honours its own (much shorter) floor and every cap.
+    const urgent = textWakeUrgentBypass() && fresh.some((item) => item.urgent === true)
+    // An urgent beat also gets its own score floor: the tiered weights are 20–30,
+    // so holding them to the normal 45 would make the tiers unreachable.
+    const minScore = urgent ? Math.min(textWakeMinScore(), textWakeUrgentMinScore()) : textWakeMinScore()
     if (!boundary && score < minScore) {
       state.lastSkip = 'low-score'
       return
@@ -6352,7 +7251,7 @@ export function apply(ctx, rawConfig) {
       if (puzzleMode()) noteSuppress('text-wake', 'scare')
       return
     }
-    if (!boundary) {
+    if (!boundary && !urgent) {
       const sceneKind = currentScene(now)
       if (sceneKind === 'credits' || sceneKind === 'menu' || sceneKind === 'external') {
         if (puzzleMode()) noteSuppress('text-wake', 'scene:' + sceneKind)
@@ -6363,6 +7262,13 @@ export function apply(ctx, rawConfig) {
         state.lastSkip = 'static-gap'
         return
       }
+    } else if (urgent) {
+      // Even urgent must not fire into a menu/credits card.
+      const sceneKind = currentScene(now)
+      if (sceneKind === 'credits' || sceneKind === 'menu' || sceneKind === 'external') {
+        if (puzzleMode()) noteSuppress('text-wake', 'scene:' + sceneKind)
+        return
+      }
     }
     const policy = puzzleMode() ? puzzleWakePolicy() : 'coexist'
     const tension = puzzleMode() && puzzleTensionQuiet() && watcher.puzzle.tension >= 0.7
@@ -6370,8 +7276,8 @@ export function apply(ctx, rawConfig) {
       policy,
       score,
       minScore,
-      gapMs: textWakeGapSec() * 1000,
-      doubled: tension,
+      gapMs: (urgent ? textWakeUrgentMinGapSec() : textWakeGapSec()) * 1000,
+      doubled: tension && !urgent,
     })
     if (!decision.allowed) {
       if (puzzleMode()) noteSuppress('text-wake', decision.reason)
@@ -6385,7 +7291,7 @@ export function apply(ctx, rawConfig) {
     // Shared quota with picture wakes: honour the minimum gap so the two
     // channels do not double up. The 10-minute count stays separate (design
     // review): sharing it is what starved the clue notices in the 2026-12-07 run.
-    if (puzzleShareQuota() && watcher.notifyAt > 0 && now - watcher.notifyAt < notifyMinGapMs()) {
+    if (!urgent && puzzleShareQuota() && watcher.notifyAt > 0 && now - watcher.notifyAt < notifyMinGapMs()) {
       if (puzzleMode()) noteSuppress('text-wake', 'shared-gap')
       state.lastSkip = 'shared-gap'
       return
@@ -6430,6 +7336,8 @@ export function apply(ctx, rawConfig) {
         sources,
         cluster,
         boundary,
+        urgent,
+        beats: fresh.map((item) => item.beats).filter(Boolean),
         gapMs: decision.gapMs,
         ...(puzzleMode() ? { wakePolicy: policy } : {}),
         ...(frame !== '' ? { frame } : {}),
@@ -6440,16 +7348,17 @@ export function apply(ctx, rawConfig) {
       void appendDecision({ t: now, kind: 'text-wake-shadow', score, lines: composed.lines, preview: composed.text.slice(0, 160) })
       return
     }
+    const options = { withSilentReview: true, ...(frame !== '' ? { withImage: true, framePath: frame } : {}) }
     if (puzzleMode()) {
       requestNotice({
         kind: 'text-wake',
         text: composed.text,
-        options: { token: captureToken(), ...(frame !== '' ? { withImage: true, framePath: frame } : {}) },
+        options: { ...options, token: captureToken() },
         onSent: bookkeeping,
       })
       return
     }
-    if (await sendNotice(composed.text, frame !== '' ? { withImage: true, framePath: frame } : {})) bookkeeping()
+    if (await sendNotice(composed.text, options)) bookkeeping()
   }
 
   /**
@@ -6478,6 +7387,7 @@ export function apply(ctx, rawConfig) {
       // cannot turn into a wall of text.
       if (!state.text.includes(body.slice(0, 24))) state.text = state.text + '\n' + body
       if (state.text.length > 3600) state.text = state.text.slice(-3600)
+      if (options.withSilentReview) state.options.withSilentReview = true
     }
     state.count += 1
     void appendDecision({ t: now, kind: 'wake-merge', items: state.count, chars: state.text.length, sinceMs: now - state.since })
@@ -6529,7 +7439,7 @@ export function apply(ctx, rawConfig) {
       state.options = {}
       // A merged message covers several moments; pairing it with the first wake's
       // frame would point the model at the wrong picture, so it goes out as text.
-      const sent = await sendNotice(text, { merged: true, ...(options.token ? { token: options.token } : {}) })
+      const sent = await sendNotice(text, { merged: true, withSilentReview: options.withSilentReview === true, ...(options.token ? { token: options.token } : {}) })
       void appendDecision({ t: Date.now(), kind: sent ? 'wake-merge-sent' : 'wake-merge-failed', chars: text.length })
       if (!sent && state.text === '') {
         // The queue filled up again between the check and the send: keep the
@@ -6566,13 +7476,36 @@ export function apply(ctx, rawConfig) {
     const frame = watcher.frames.length > 0 ? watcher.frames[watcher.frames.length - 1] : null
     const path = framePath || (frame ? frame.path : watcher.lastPath)
     if (!path) return fallback
+    const candidates = framePath
+      ? (() => {
+          const end = watcher.frames.findLastIndex((entry) => entry.path === framePath) + 1
+          return watcher.frames.slice(Math.max(0, end - 4), end)
+        })()
+      : watcher.frames.slice(-4)
+    const plan = planWakeImages({ count: candidates.length, wakeSheet: readOption(config, 'wakeSheet', false) === true, policy: 'count' })
+    if (plan.mode === 'sheet+detail') {
+      try {
+        if (candidates.length < 2) throw new Error('not enough saved frames')
+        const sheet = await buildSheet(4, { frames: candidates, fixedCols: plan.sheet.cols, wake: true })
+        const parts = await attachments.admitPromptContent([
+          { type: 'text', text: (textWithImage || text) + '\n时序拼图：' + sheet.manifestHeader + '（随后是变化最大的原存帧）：\n' + sheet.manifest.join('\n') },
+          { type: 'image', data: sheet.encoded, mediaType: 'image/png', name: 'timeline.png' },
+          { type: 'image', data: sheet.detail, mediaType: 'image/png', name: 'detail.png' },
+        ])
+        if (!Array.isArray(parts) || parts.filter((part) => part.type === 'image').length !== 2) throw new Error('sheet attachments refused')
+        watcher.wakeImages += 2
+        return { parts, attached: true }
+      } catch (error) {
+        void appendDecision({ t: Date.now(), kind: 'wake-sheet', status: 'fallback', reason: String(error?.message ?? error) })
+      }
+    }
     try {
       const data = (await readFile(path)).toString('base64')
       const parts = await attachments.admitPromptContent([
         { type: 'text', text: textWithImage || text },
         { type: 'image', data, mediaType: 'image/png', name: 'frame.png' },
       ])
-      if (!Array.isArray(parts) || parts.length < 2) return fallback
+      if (!Array.isArray(parts) || !parts.some((part) => part.type === 'image')) return fallback
       watcher.wakeImages += 1
       return { parts, attached: true }
     } catch (error) {
@@ -6593,7 +7526,96 @@ export function apply(ctx, rawConfig) {
   }
 
   /** Send one notice into the owning session. Returns true when it went out. */
-  async function sendNotice(text, options = {}) {
+  let watchRecord = createWatchRecord()
+  let lastRecordedAt = 0
+  let watchRecordError = ''
+  const requireSegmentAnalysis = () => readOption(config, 'requireSegmentAnalysis', false) === true
+  const writeWatchRecord = async (dir, row) => {
+    await mkdir(dir, { recursive: true })
+    await appendFile(join(dir, 'watch-record.jsonl'), JSON.stringify(row) + '\n', 'utf8')
+  }
+  function cancelWatchSegment(reason) {
+    const segment = watchRecord.pending()
+    if (!segment) return
+    watchRecord.discard(segment)
+    if (segment.delivered) void writeWatchRecord(segment.directory, {
+      kind: 'not-delivered', id: segment.id, t: Date.now(), reason,
+    }).catch(() => {})
+  }
+  let lastLookAt = 0
+  let strictLookState = 'no-data'
+  let strictDelivering = false
+  const requireLook = () => readOption(config, 'requireLook', false) === true
+  function lookPermission(now) {
+    return lookGate({ now, dataNoticeAt: watcher.dataNoticeAt, lastAgentCallAt: watcher.lastAgentCallAt,
+      lastImageWakeAt: watcher.lastImageWakeAt, misses: watcher.notifyMisses, strict: requireLook(), lastLookAt })
+  }
+  function sendNotice(text, options = {}) {
+    if (!reviewActive()) return sendForegroundNotice(text, options)
+    reviewForeground += 1
+    silentReview.interrupt()
+    return sendForegroundNotice(text, options).finally(() => {
+      reviewForeground -= 1
+      silentReview.wake()
+    })
+  }
+  async function sendForegroundNotice(text, options) {
+    if (options.lookReminder) return deliverNotice(text, options)
+    const strict = requireLook(), record = requireSegmentAnalysis()
+    if (!strict && !record) return deliverNotice(text, options)
+    const ledger = watchRecord
+    if (strictDelivering || (strict && !lookPermission(Date.now()).release) || (record && ledger.pending())) return false
+    if (shadowMode()) return false
+    const token = options.token ?? captureToken()
+    if (!captureValid(token)) return false
+    strictDelivering = true
+    const start = Date.now()
+    let segment = null, sent = false
+    const onDelivered = (at, attached, messageId) => {
+      if (segment) {
+        segment.messageId = messageId
+        ledger.delivered(segment)
+      }
+      if (!strict) return
+      watcher.dataNoticeAt = at
+      if (attached) lastLookAt = at + 1
+    }
+    options = { ...options, onDelivered }
+    try {
+      if (record) {
+        const from = Math.min(start, lastRecordedAt || watchStartAt || start)
+        const frames = watcher.frames.filter(frame => frame.at > from && frame.at <= start)
+          .map(({ at, path, change }) => ({ at, path, change }))
+        const speech = observedAudioTrusted() ? (watcher.queue?.read({ lastSec: Math.max(1, (start - from) / 1000), limit: 500 }).events ?? [])
+          .filter(event => event.kind === 'speech' && event.at > from && event.at <= start)
+          .map(({ at, text }) => ({ at, text })) : []
+        segment = ledger.stage({ from, to: start, frames, speech, channels: channelStates() }, memoryDir())
+        await writeWatchRecord(segment.directory, { kind: 'facts', id: segment.id, t: start, ...segment.facts })
+        watchRecordError = ''
+        const note = '\n本段分析（' + segment.id + '）：看完后用 game_watch_note 提交本段结论；没看到也要说明采样缺口，未提交前不会投递下一段。'
+        text += note
+        options = { ...options, token, recordSegment: true, ...(options.textWithImage ? { textWithImage: options.textWithImage + note } : {}) }
+      }
+      if (!await deliverNotice(text, options) || !captureValid(token) || watchRecord !== ledger) return false
+      sent = true
+      if (segment) {
+        ledger.delivered(segment)
+        lastRecordedAt = start
+        void appendDecision({ t: start, kind: 'watch-record', status: 'awaiting-analysis', id: segment.id })
+      }
+      return true
+    } catch (error) {
+      watchRecordError = '观看记录写入失败：' + String(error?.message ?? error)
+      return false
+    } finally {
+      if (segment && !sent) {
+        ledger.discard(segment)
+        await writeWatchRecord(segment.directory, { kind: 'not-delivered', id: segment.id, t: start, reason: 'send-not-confirmed' }).catch(() => {})
+      }
+      strictDelivering = false
+    }
+  }
+  async function deliverNotice(text, options = {}) {
     const token = options.token ?? captureToken()
     const valid = () => !shadowMode() && captureValid(token) && (!options.expiresAt || Date.now() < options.expiresAt)
     if (!valid()) return false
@@ -6608,7 +7630,7 @@ export function apply(ctx, rawConfig) {
         // A backed-up session gets one merged notice later instead of losing
         // this one: the old drop is what made the 2026-12-07 session lose four
         // wakes while the model was inside its first long turn.
-        if (options.merged === true) {
+        if (options.merged === true || options.recordSegment === true) {
           watcher.notifySkipped += 1
           return false
         }
@@ -6652,15 +7674,19 @@ export function apply(ctx, rawConfig) {
       const notice = { messageId, token, beatId: options.beatId || '', expiresAt: options.expiresAt || 0,
         sourceAt: options.sourceAt || Date.now(), kind: options.fact ? 'fact' : 'notice' }
       pendingDeliveries.stage(messageId, notice)
+      const reviewBlock = options.withSilentReview ? silentReviewBlock(token) : ''
       try {
         await agent.followup({
           id: messageId,
           role: 'user',
-          content: built.parts.map((part) => {
-            // The prompt-admission result is a Host value; persist plain blocks.
-            if (part.type === 'image') return { type: 'image', attachment: part.attachment }
-            return { type: 'text', text: part.text }
-          }),
+          content: [
+            ...(reviewBlock ? [{ type: 'text', text: reviewBlock + '\n' }] : []),
+            ...built.parts.map((part) => {
+              // The prompt-admission result is a Host value; persist plain blocks.
+              if (part.type === 'image') return { type: 'image', attachment: part.attachment }
+              return { type: 'text', text: part.text }
+            }),
+          ],
           source: { kind: 'game-companion' },
         })
       } catch (error) {
@@ -6668,6 +7694,8 @@ export function apply(ctx, rawConfig) {
         throw error
       }
       if (!valid()) return false
+      const deliveredAt = Date.now()
+      options.onDelivered?.(deliveredAt, built.attached, messageId)
       if (built.attached) {
         // The frame travelled with the message, so the model already saw it:
         // this wake must not be followed by a "you did not look" nudge.
@@ -6690,7 +7718,7 @@ export function apply(ctx, rawConfig) {
    * five silent wakes the watching session stops being woken at all.
    */
   async function maybeNotify(info) {
-    if (!autoNotify() || watcher.notifyExhausted || banterMode() === 'facts') return
+    if (!autoNotify() || (!requireLook() && watcher.notifyExhausted) || banterMode() === 'facts') return
     if (!captureValid()) return
     const token = captureToken()
     const now = Date.now()
@@ -6824,26 +7852,26 @@ export function apply(ctx, rawConfig) {
     if (speechLines.length > 0) bits.push('语音 ' + speechLines.length + ' 句')
     if (bits.length === 0) return
 
-    // "Did the model look?" A look made after the last data notice counts, and
-    // so does any tool call in the last two minutes: waking the model again a
-    // second after it already answered would only ask for a second look.
-    const previousData = watcher.dataNoticeAt
-    const recentlyActive = watcher.lastAgentCallAt > 0 && now - watcher.lastAgentCallAt < 120_000
-    const sawAttachedFrame = watcher.lastImageWakeAt > previousData
-    const lookedSince = previousData > 0
-      && (watcher.lastAgentCallAt > previousData || recentlyActive || sawAttachedFrame)
-    if (previousData > 0 && !lookedSince) {
-      watcher.notifyMisses += 1
-      if (watcher.notifyMisses >= 5) {
-        watcher.notifyExhausted = true
+    if (requireSegmentAnalysis() && watchRecord.pending()) return
+    const gate = lookPermission(now)
+    if (!gate.release) {
+      watcher.notifyMisses = gate.misses
+      if (gate.exhausted) {
+        if (requireLook() && strictLookState !== 'exhausted') {
+          strictLookState = 'exhausted'
+          void appendDecision({ t: now, kind: 'look-gate', status: 'exhausted', misses: gate.misses })
+        } else if (!requireLook()) watcher.notifyExhausted = true
         return
       }
+      if (requireLook()) {
+        strictLookState = 'hold'
+        void appendDecision({ t: now, kind: 'look-gate', status: 'hold', misses: gate.misses })
+      }
       const nudge = '[肥鱼实况] 上一轮没有看图。请先调用 game_look 看当前画面，再用一句话说值得注意的地方；没有异常就回「无异常」。'
-      // Rate-limit only: dataNoticeAt stays put so the next check still compares
-      // against the last real notice.
-      if (await sendNotice(nudge, { token })) watcher.notifyAt = now
+      if (await sendNotice(nudge, { token, lookReminder: true })) watcher.notifyAt = now
       return
     }
+    strictLookState = gate.state
 
     watcher.notifyMisses = 0
     // One reaction, not a report. The old two-paragraph instruction ("第一段
@@ -6852,13 +7880,11 @@ export function apply(ctx, rawConfig) {
     // The built-in preset is the single source of truth: the inline copy used to
     // describe a different companion, so the two could drift apart.
     const defaultInstruction = WAKE_PROMPT_PRESETS.buddy.text
-    // Two emotional pairs anchor the tone, one joke proves the companion can
-    // still be funny, one bad example names the failure the 2026-12-07 review
-    // found: a deathbed line read as a horror beat.
+    // Give the model the scene as well as the response, including when to stay quiet.
     const fewShot = sceneKind === 'emotional' || sceneKind === 'revelation'
-      ? '示例——好：' + PET_MARKER + ' 她一直在说对不起，可该道歉的好像不是她。 好：' + PET_MARKER + ' 有些话，到了墓前才说得出口。'
+      ? '示例——迟到的朋友连声说对不起，大家接着聊天 → 无。朋友说旧地方拆了还想去看看 → ' + PET_MARKER + ' 嗯，我也想回去看一眼。'
         + ' 坏：' + PET_MARKER + ' 「一起走」这句话，听得人心里发凉。（把遗言当恐怖桥段，不要学）'
-      : '示例——好：' + PET_MARKER + ' 这哪是工作电话，这是心动来电。 好：' + PET_MARKER + ' 她一直在说对不起，可该道歉的好像不是她。'
+      : '示例——朋友笑着说小时候每天都很开心，话还在往下聊 → 无。几个人互相推谁请客 → ' + PET_MARKER + ' 哈哈，到底谁请啊。'
         + ' 坏：' + PET_MARKER + ' 画面切回拨号那一拍了：工位旁冒出个气泡…（复述画面，不要学）'
     const selectedInstruction = wakePrompt()
     // The style sentence is chosen from what is on screen *and* what was just
@@ -6967,7 +7993,7 @@ export function apply(ctx, rawConfig) {
     const wakeBookkeeping = () => {
       if (!captureValid(token)) return
       watcher.notifyAt = now
-      watcher.dataNoticeAt = now
+      if (!requireLook()) watcher.dataNoticeAt = now
       watcher.lastWakeAt = now
       watcher.notifyCount += 1
       watcher.lastWakeScreen = screenKey
@@ -7002,7 +8028,7 @@ export function apply(ctx, rawConfig) {
       // advance the same cadence counters so the next decision sees realistic
       // gaps. Nothing leaves the plugin.
       watcher.notifyAt = now
-      watcher.dataNoticeAt = now
+      if (!requireLook()) watcher.dataNoticeAt = now
       watcher.lastWakeAt = now
       watcher.notifyCount += 1
       watcher.lastWakeScreen = screenKey
@@ -7034,12 +8060,12 @@ export function apply(ctx, rawConfig) {
       requestNotice({
         kind: 'wake',
         text: composed.text,
-        options: { withImage: true, textWithImage: composedWithImage.text, token, beatId, sourceAt: info.sampledAt, framePath: info.frame },
+        options: { withImage: true, withSilentReview: true, textWithImage: composedWithImage.text, token, beatId, sourceAt: info.sampledAt, framePath: info.frame },
         onSent: wakeBookkeeping,
       })
       return
     }
-    if (await sendNotice(text, { withImage: true, textWithImage, token, beatId, sourceAt: info.sampledAt, framePath: info.frame })) {
+    if (await sendNotice(text, { withImage: true, withSilentReview: true, textWithImage, token, beatId, sourceAt: info.sampledAt, framePath: info.frame })) {
       wakeBookkeeping()
       // A picture with no text is exactly what OCR cannot describe. The caption
       // is fire-and-forget: it must never delay the bubble or the next wake.
@@ -7117,6 +8143,17 @@ export function apply(ctx, rawConfig) {
     const petLimit = replyMarker === 'puzzle'
       ? PET_PUZZLE_CAP
       : receipt.kind === 'fact' ? Math.min(PET_FACT_CAP, petMaxChars()) : Math.min(PET_LINE_CAP, petMaxChars())
+    // 人味（可选，默认关）：只给 🐟 正文挂一两个语气字。谜题句、事实句、
+    // 惊吓/情绪场景和带数字/引号的句子一律不动；超预算就整句原样保留。
+    if (toneEnabled() && replyMarker === 'fish' && receipt.kind !== 'fact'
+      && !isScareMutedNow() && currentScene() === 'dialogue'
+      && classifyScene({ text: value, tension: watcher.puzzle.tension }).kind === 'dialogue') {
+      const toned = toneLine(value, { strength: toneStrength(), seed: seedFromBeat(receipt.beatId || receipt.messageId || ''), limit: petLimit })
+      if (toned !== value) {
+        void appendDecision({ t: Date.now(), kind: 'tone', beatId: receipt.beatId || '', chars: value.length, added: toned.length - value.length, strength: toneStrength() })
+        value = toned
+      }
+    }
     // A long reply used to be cut at the budget; the player saw half a sentence.
     // Now it becomes up to N complete bubbles instead.
     const splitMax = petSplitSegments()
@@ -7335,6 +8372,7 @@ export function apply(ctx, rawConfig) {
     // here is why cross-channel de-duplication never saw a channel at all and
     // every line looked like game dialogue.
     if (event.channel === 'game' || event.channel === 'desktop' || event.channel === 'player') heard.channel = event.channel
+    if (heard.channel === 'player' && reviewActive()) silentReview.deferUntil(Date.now() + 4_000)
     // A3 (B path): the player's own microphone is the truest "stop talking"
     // signal. Debounced, because one sentence arrives as several segments.
     if (heard.channel === 'player' && readOption(config, 'petInterruptOnVoice', false) === true
@@ -7372,6 +8410,7 @@ export function apply(ctx, rawConfig) {
         confidence: heard.confidence,
         emotion: heard.emotion,
         evId: speechEvidence,
+        reviewEligible: heard.channel !== 'player',
       })
     }
     // Puzzle mode keeps a coarse tension estimate so a tense scene slows the
@@ -7776,9 +8815,11 @@ export function apply(ctx, rawConfig) {
     const region = puzzleClueRegion()
     const rect = /^\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*\d+$/.test(region) ? region.split(',').map(Number) : null
     let saved
+    let reviewRect = rect
     let insideVideo = false
     if (region === 'band') {
       const options = bandOptions()
+      reviewRect = options.rect
       insideVideo = isInsideVideoRect(options.rect)
       saved = await agent.saveBand(path, options)
     } else if (rect) {
@@ -7786,6 +8827,7 @@ export function apply(ctx, rawConfig) {
       saved = await agent.save(path, maxWidth, false, { rect })
     } else {
       const crop = resolvedCaptureRect()
+      reviewRect = crop.status === 'active' ? crop.rect : null
       insideVideo = isInsideVideoRect(crop.rect)
       // Keep the anchor/status shared with the frame path: whichever resolves
       // first must record the size a pixel rect was measured at.
@@ -7795,7 +8837,8 @@ export function apply(ctx, rawConfig) {
       else saved = await agent.save(path, maxWidth, autoCropOption())
     }
     if (!saved || saved.ok !== true) return null
-    return { path, lines: await ocrSavedRegion(path, puzzleOcrEnhance()), capture: saved, insideVideo }
+    const reviewInsideVideo = reviewOcrRegion(reviewRect, insideVideo)
+    return { path, lines: await ocrSavedRegion(path, puzzleOcrEnhance()), capture: saved, insideVideo, reviewInsideVideo }
   }
 
   async function ocrSavedRegion(path, enhance = false) {
@@ -7874,7 +8917,7 @@ export function apply(ctx, rawConfig) {
       if (!scanned || !captureAccepted(scanned.capture, token) || hasClueHostChrome(scanned.lines)) return
       for (const line of scanned.lines) {
         if (dropSelfEcho(line.text, scanned.capture.sampledAt, 'ocr')) continue
-        recordClueLine(line.text, scanned.capture.sampledAt, 'clue', line.score, { frame: scanned.path, insideVideo: scanned.insideVideo })
+        recordClueLine(line.text, scanned.capture.sampledAt, 'clue', line.score, { frame: scanned.path, insideVideo: scanned.insideVideo, reviewInsideVideo: scanned.reviewInsideVideo })
       }
       watcher.puzzle.lastScanAt = at
       void appendDecision({
@@ -8044,7 +9087,10 @@ export function apply(ctx, rawConfig) {
     // Only a picture change feeds the 'events' rhythm: a line of text appearing
     // is not "something happened on screen".
     if (change.kind !== 'overlay') watcher.peakMotion = Math.max(watcher.peakMotion, change.ratio)
-    if (change.kind === 'cut') watcher.cuts += 1
+    if (change.kind === 'cut') {
+      watcher.cuts += 1
+      if (reviewActive()) silentReview.addVisual({ kind: 'cut', at: frameRecord?.at ?? watcher.lastChangeAt })
+    }
     let event = null
     if (watcher.queue !== null) {
       event = watcher.queue.add('motion', {
@@ -8086,6 +9132,7 @@ export function apply(ctx, rawConfig) {
     }
     watcher.ocrBusy = true
     watcher.ocrOwner = 'subtitle'
+    ocrAttempts += 1
     watcher.ocrError = ''
     void ocrAndRecord(agentState.agent, token)
       .catch((error) => {
@@ -8245,7 +9292,7 @@ export function apply(ctx, rawConfig) {
    * @param {{signature: {kind: string, share: number}, nowMs: number}} input
    */
   async function saveGoreEvidence(input = {}) {
-    if (!watcher.running || agentState.saving) return
+    if (!watcher.running || agentState.saving || samplingStatus()?.limited) return
     const token = captureToken()
     agentState.saving = true
     try {
@@ -8259,6 +9306,7 @@ export function apply(ctx, rawConfig) {
       watcher.lastPath = saved.path
       const record = { path: saved.path, at: watcher.lastFrameAt, ratio: 0, change: 'gore-fast', capture: saved.capture }
       watcher.frames.push(record)
+      noteSavedSample(record, 'gore-fast')
       if (watcher.frames.length > frameHistory()) watcher.frames.splice(0, watcher.frames.length - frameHistory())
       const signature = input.signature || { kind: '', share: 0 }
       void appendDecision({
@@ -8282,17 +9330,48 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  const noiseFloor = createNoiseFloor()
+  function observeNoise(ratio, threshold) {
+    const floor = noiseFloor.floor(threshold)
+    noiseFloor.push(ratio)
+    return floor
+  }
+  let onlineSampler = null
+  let samplingLimitLogged = false
+  const samplingConfig = () => ({
+    onlineSampling: readOption(config, 'onlineSampling', false) === true,
+    sampleChangeUnits: numberOption(readOption(config, 'sampleChangeUnits', 0.3), 0.01, 30, 0.3),
+    sampleMaxGapMs: Math.round(numberOption(readOption(config, 'sampleMaxGapMs', 6000), 500, 60000, 6000)),
+    sampleFrameLimit: Math.round(numberOption(readOption(config, 'sampleFrameLimit', 0), 0, 1000000, 0)),
+  })
+  const samplingStatus = () => onlineSampler?.snapshot(Date.now(), minGapMs())
+  function sampleReason(at, ratio, floor) {
+    const reason = onlineSampler.observe({ at, ratio, floor, minGapMs: minGapMs() })
+    if (reason === 'limit' && !samplingLimitLogged) {
+      samplingLimitLogged = true
+      void appendDecision({ t: at, kind: 'frame-coverage', status: 'stopped', reason: 'session-frame-limit', ...samplingStatus() })
+    }
+    return reason
+  }
+  function noteSavedSample(record, reason) {
+    if (onlineSampler === null) return
+    onlineSampler.commit(record.at)
+    void appendDecision({ t: record.at, kind: 'frame-coverage', status: 'saved', reason, frame: record.path })
+  }
   async function onAgentFrame(frame) {
     noteCapture(frame)
     const token = captureToken()
     if (!captureAccepted(frame, token)) return
     const boxChanged = observeVideoBox(frame)
-    watcher.lastTickAt = Date.now()
+    noteProbe(frame.sampledAt || Date.now())
+    if (watcher.samples < 64 && frame.i >= 64) void appendDecision({ t: Date.now(), kind: 'probe-cadence', engine: watcher.engine, ...probeCadence() })
     watcher.samples = frame.i
     watcher.lastRatio = frame.diff
+    const fixedThreshold = watcher.settings.changeThreshold
+    const floor = onlineSampler && !boxChanged ? observeNoise(frame.diff, fixedThreshold) : 0
     if (!watcher.running || agentState.saving) return
     maybeSampleFacts(Date.now())
-    const threshold = watcher.settings.changeThreshold
+    const threshold = onlineSampler ? Math.min(fixedThreshold, Math.max(0.004, floor)) : fixedThreshold
     // A slow fade / gradual pan never crosses the pairwise threshold. Compare
     // against the sampled grid a few seconds back (published by the WGC backend);
     // only reach for it when the pairwise diff itself stayed quiet.
@@ -8316,7 +9395,7 @@ export function apply(ctx, rawConfig) {
         }
       }
     }
-    if (!boxChanged && drift === null && frame.diff < threshold) return
+    if (!onlineSampler && !boxChanged && drift === null && frame.diff < threshold) return
     const rows = drift !== null ? drift.rows : (Array.isArray(frame.rows) ? frame.rows : null)
     const change = classifySample({
       ratio: drift !== null ? drift.ratio : frame.diff,
@@ -8340,14 +9419,28 @@ export function apply(ctx, rawConfig) {
       // Only a picture change can be undone: a subtitle blinking back out is
       // simply not worth an event.
       if (watcher.lastMotion !== null && watcher.lastMotion.change !== 'overlay') markFlash()
-      return
+      if (!onlineSampler) return
     }
-    if (!boxChanged && now - watcher.lastEventAt < minGapMs()) return
-    watcher.lastEventAt = now
-    if (!boxChanged && drift === null && change.kind === 'overlay') {
-      recordMotion(change, null)
-      kickOcr(now)
-      return
+    const meaningful = !boxChanged && change.kind !== 'flash' && (drift !== null || (frame.diff >= threshold && frame.diff > floor))
+    let reason = null
+    if (onlineSampler) {
+      if (meaningful && now - watcher.lastEventAt >= minGapMs()) {
+        watcher.lastEventAt = now
+        recordMotion(change, null)
+        if (change.kind === 'overlay') kickOcr(now)
+      }
+      const ratio = boxChanged || change.kind === 'flash' || change.kind === 'overlay' ? 0 : (drift?.ratio ?? frame.diff)
+      reason = sampleReason(frame.sampledAt || now, ratio, floor)
+      if (reason !== 'change' && reason !== 'fill') return
+      if (goreHit) return
+    } else {
+      if (!boxChanged && now - watcher.lastEventAt < minGapMs()) return
+      watcher.lastEventAt = now
+      if (!boxChanged && drift === null && change.kind === 'overlay') {
+        recordMotion(change, null)
+        kickOcr(now)
+        return
+      }
     }
     agentState.saving = true
     try {
@@ -8367,14 +9460,15 @@ export function apply(ctx, rawConfig) {
         capture: saved.capture,
       }
       watcher.frames.push(record)
-      if (!boxChanged) recordMotion(change, record)
+      noteSavedSample(record, reason)
+      if (!onlineSampler && !boxChanged) recordMotion(change, record)
       kickOcr(watcher.lastFrameAt)
       if (watcher.frames.length > frameHistory()) watcher.frames.splice(0, watcher.frames.length - frameHistory())
       // The timeline got the event either way; only a cut or a big move is worth
       // interrupting the player for.
-      if (!boxChanged && shouldWakeWithCriteria(change)) scheduleChangeWake({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts, drift: change.drift === true, frame: record.path, sampledAt: record.at })
+      if ((onlineSampler ? meaningful && reason === 'change' && change.kind !== 'overlay' : !boxChanged) && shouldWakeWithCriteria(change)) scheduleChangeWake({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts, drift: change.drift === true, frame: record.path, sampledAt: record.at })
       // 小 VLM 巡场：每一张新存下来的帧都可能值得看一眼，看完只留补充描述。
-      if (visionAmbient() || visionSalient()) {
+      if (reason !== 'fill' && (visionAmbient() || visionSalient())) {
         detach(analyzeSalience({ framePath: record.path, sampledAt: record.at, changeKind: change.kind }), 'vision-salient')
       }
       await pruneFrames(framesDir(), keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
@@ -8485,6 +9579,7 @@ export function apply(ctx, rawConfig) {
   void getAgent().catch(() => {})
 
   ctx.effect(() => () => {
+    resetSilentReview()
     stopWatcher()
     stopNativeWatch()
     const agent = agentState.agent
@@ -8528,7 +9623,7 @@ export function apply(ctx, rawConfig) {
         + 'game_events is the timeline (picture changes, on-screen text, speech, all timestamped): use lastSec for "what just happened", '
         + 'outline:true for a text-only map of a long session (no image tokens), '
         + 'and game_look with frames:N for a grid of the last few moments when one still picture is not enough. '
-        + 'A frames:N sheet comes with one line per cell (cell number, clock, how much changed, what kind of change); '
+        + 'A frames:N sheet comes with one line per cell (cell number, clock, seconds since the first cell, how much changed, what kind of change) and the list gives the whole span, so a burst and a pause are distinguishable; '
         + 'to read one moment closely call game_look with cell:"03" instead of re-reading the whole sheet. '
         + 'A wake reply that is worth showing on the desktop pet starts with ' + PET_MARKER + '; a wake reply with nothing to say is just 「无」. '
         + 'Stay a hint-giver, not a walkthrough: open with what the scene shows and what it implies, ask before escalating, '
@@ -8547,8 +9642,14 @@ export function apply(ctx, rawConfig) {
     output: {
       schema: LOOK_OUTPUT,
       render: (_args, value) => {
+        // The zoom keeps the sheet's timeline: "cell 03, +2.5s into a 9-second
+        // sheet" is what lets a follow-up sentence place the moment in time.
+        const cellWhen = value.cell && typeof value.offsetSec === 'number' && value.offsetSec > 0
+          ? '，相对第一格 ' + formatOffsetSeconds(value.offsetSec)
+            + (Number(value.sheetSpanSec) > 0 ? '（整段 ' + formatSpanSeconds(value.sheetSpanSec) + '）' : '')
+          : ''
         const header = value.cell
-          ? `拼图 cell ${value.cell} 放大 → ${value.path}（${Math.round(value.bytes / 1024)} KiB）`
+          ? `拼图 cell ${value.cell} 放大 → ${value.path}（${Math.round(value.bytes / 1024)} KiB${cellWhen}）`
           : `Captured "${value.window}" → ${value.path} (${value.width}x${value.height}, ${Math.round(value.bytes / 1024)} KiB)`
         const lines = [`${header}. Call read_image on that path to see it.`]
         if (value.cell) {
@@ -8559,6 +9660,9 @@ export function apply(ctx, rawConfig) {
         if (value.sheetFrames) {
           const width = value.cellWidth || (value.cols ? Math.round(1500 / value.cols) : 500)
           lines.push(`这是一张 ${value.sheetFrames} 帧拼图，按时间从旧到新排（${value.cols || 3} 列，每格约 ${width}px 宽）。`)
+          if (typeof value.spanSec === 'number' && value.spanSec > 0) {
+            lines.push(`整段跨度 ${formatSpanSeconds(value.spanSec)}；清单里的 +Xs 是从第一格起算的时间，用来看连续变化还是中间停过。`)
+          }
           if (value.readable === false) {
             lines.push(`⚠ 每格台词只剩约 ${value.glyphPx ?? '?'}px 高，多半读不清：要文字就用 game_look cell:"NN" 放大那一格，不要照着糊图猜。`)
           } else if (typeof value.glyphPx === 'number' && value.glyphPx > 0) {
@@ -8590,7 +9694,9 @@ export function apply(ctx, rawConfig) {
       // Re-sending one cell of an existing sheet is not a capture: the PNG is
       // already on disk, so this also works while 盯屏 is off.
       if (typeof args.cell === 'string' && args.cell.trim() !== '') {
+        const generation = watcher.generation
         const zoom = await zoomCell(args.cell, args.full === true)
+        if (generation === watcher.generation) lastLookAt = Date.now()
         return {
           path: zoom.path,
           window: '拼图 cell ' + zoom.cell,
@@ -8599,6 +9705,8 @@ export function apply(ctx, rawConfig) {
           bytes: zoom.bytes,
           cell: zoom.cell,
           readable: zoom.readable,
+          offsetSec: zoom.offsetSec,
+          sheetSpanSec: zoom.sheetSpanSec,
           recent: recentSummary(10),
         }
       }
@@ -8608,7 +9716,10 @@ export function apply(ctx, rawConfig) {
       // A contact sheet answers "what just happened" with one picture and one
       // read_image call, instead of five.
       if (typeof args.frames === 'number' && args.frames >= 2) {
+        const generation = watcher.generation
         const sheet = await buildSheet(args.frames)
+        if (generation !== watcher.generation) throw new Error('盯屏已切换，请重试。')
+        lastLookAt = Date.now()
         return {
           path: sheet.path,
           window: '最近 ' + sheet.count + ' 帧拼图',
@@ -8624,6 +9735,8 @@ export function apply(ctx, rawConfig) {
           glyphPx: sheet.glyphPx,
           readable: sheet.readable,
           manifest: sheet.manifest,
+          manifestHeader: sheet.manifestHeader,
+          spanSec: sheet.spanSec,
           recent: recentSummary(args.lastSec === undefined ? 15 : args.lastSec),
         }
       }
@@ -8691,6 +9804,7 @@ export function apply(ctx, rawConfig) {
         const clueReceipt = args.forClue === true && !local && canUseObservedMemory()
           ? await clueLookReceipt(saved.path, text) : {}
         if (clueReceipt.textNote) text = text ? text + '\n' + clueReceipt.textNote : clueReceipt.textNote
+        if (sameTarget && generation === watcher.generation) lastLookAt = Date.now()
         return {
           path: saved.path,
           window: saved.capture.title || (target.region ? '(region)' : '(full desktop)'),
@@ -8721,6 +9835,7 @@ export function apply(ctx, rawConfig) {
       if (payload.captureStatus === 'blocked') throw new Error('目标窗口采集失败（' + payload.captureReason + '）。')
       if (!watcher.running || generation !== watcher.generation) throw new Error('盯屏已切换，请重试。')
       await pruneFrames(dir, keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
+      if (sameTarget && generation === watcher.generation) lastLookAt = Date.now()
       return {
         path: payload.path,
         window: payload.window,
@@ -8752,6 +9867,20 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  let probeGaps = []
+  function noteProbe(at) {
+    if (watcher.lastTickAt > 0 && at > watcher.lastTickAt) {
+      probeGaps.push(at - watcher.lastTickAt)
+      if (probeGaps.length > 128) probeGaps.shift()
+    }
+    watcher.lastTickAt = at
+  }
+  function probeCadence() {
+    const comparison = cadenceComparison({ intervalMs: watcher.settings?.intervalMs, agentFps: watcher.settings?.fps })
+    const ordered = [...probeGaps].sort((a, b) => a - b)
+    const medianMs = ordered.length ? ordered[Math.floor(ordered.length / 2)] : null
+    return { medianMs, samples: ordered.length, ...(medianMs === null ? {} : { hz: Math.round(100000 / medianMs) / 100 }), comparison }
+  }
   function watchState() {
     const target = watcher.settings === null ? resolveTarget(config) : watcher.settings
     const lastChangeAge = ageMs(watcher.lastChangeAt)
@@ -8779,6 +9908,8 @@ export function apply(ctx, rawConfig) {
         backend: petBackendKind(),
         said: watcher.petSaid,
         ...(watcher.petError ? { error: watcher.petError } : {}),
+        ...(petBackendKind() === 'off' ? {} : { delivery: petDeliverySummary() }),
+        ...(petBackendKind() === 'standalone' ? { health: petHealthSummary() } : {}),
       },
       banter: {
         mode: banterMode(),
@@ -8799,6 +9930,22 @@ export function apply(ctx, rawConfig) {
    * and the configuration page only prints them. Every step is wrapped: a broken
    * link must show up as that row's failure, not as an exception for the page.
    */
+  let ocrAttempts = 0
+  let watchStartAt = 0
+  let visionBaseline = { ...VISION_STATS_EMPTY }
+  const channelStates = () => ({
+    frames: resultState({ attempted: watcher.samples > 0, hasResult: watcher.frames.length > 0,
+      reason: samplingStatus()?.limited ? 'frame-limit' : watcher.samples === 0 ? 'no-probe' : watcher.frames.length ? '' : 'no-saved-frame' }),
+    ocr: resultState({ attempted: ocrAttempts > 0, hasResult: watcher.textEvents.length > 0,
+      reason: watcher.ocrError || (ocrEngine() === 'off' ? 'disabled' : ocrAttempts === 0 ? 'no-ocr-attempt' : watcher.textEvents.length ? '' : 'no-accepted-text') }),
+    audio: resultState({ attempted: watcher.audioRunning || Boolean(watcher.audioError), hasResult: watcher.audioEvents.length > 0,
+      reason: watcher.audioError || (audioSource() === '' ? 'disabled' : watcher.audioRunning ? '' : 'not-running') }),
+    speech: resultState({ attempted: watcher.asrNextId > 0 || watcher.dshSpeechRecent.length > 0,
+      hasResult: (watcher.queue?.read({ limit: 200 }).events ?? []).some((event) => event.kind === 'speech'),
+      reason: asrEngine() === '' ? 'disabled' : !observedAudioTrusted() ? 'untrusted-source' : watcher.asrNextId === 0 ? 'no-result-receipt' : '' }),
+    vision: resultState({ attempted: watcher.visionStats.calls > visionBaseline.calls, hasResult: watcher.visionStats.ok > visionBaseline.ok,
+      reason: watcher.visionStats.lastError || (watcher.visionStats.skipped ? 'skipped' : '') }),
+  })
   async function collectSelfCheck() {
     const now = Date.now()
     const checks = []
@@ -8838,8 +9985,8 @@ export function apply(ctx, rawConfig) {
         const info = await stat(watcher.lastPath)
         age = now - info.mtimeMs
       } catch { /* file rotated away; the path is still evidence it once worked */ }
-      push('frames', '画面帧', age !== null && age > 120000 ? 'warn' : 'ok',
-        age === null ? '最近一帧存在（读不到时间戳）' : `最近一帧 ${Math.round(age / 1000)} 秒前保存`)
+      push('frames', '画面帧', age === null || age > 120000 ? 'warn' : 'ok',
+        age === null ? '曾保存一帧，但文件目前不可读（可能已轮转）' : `最近一帧 ${Math.round(age / 1000)} 秒前保存`)
     }
 
     // 3. OCR: engine configured, and did text actually come out?
@@ -8941,6 +10088,16 @@ export function apply(ctx, rawConfig) {
         + (semantic.shadow ? ' · 影子运行（只记录）' : ''))
     } else if (semantic.reason === 'no-model') {
       push('semantic', '语义记忆', 'warn', '服务起来了但没有模型：设 semanticModelPath，或换一份带模型的安装。')
+    } else if (semantic.retryInMs > 0) {
+      // A failed start is no longer final, so it must not read as "this match
+      // will not de-dupe" — say that a retry is already scheduled.
+      push('semantic', '语义记忆', 'warn', '服务还没就绪（第 ' + semantic.attempts + ' 次尝试），'
+        + Math.ceil(semantic.retryInMs / 1000) + ' 秒后自动重试'
+        + (semantic.error ? '：' + semantic.error : '') + '。')
+    } else if (semantic.attempts === 0 && semantic.reason === '') {
+      // Nothing has tried yet — the sidecar starts with the next 盯屏. Reporting
+      // that as a failure made an idle session look broken.
+      push('semantic', '语义记忆', 'warn', '还没启动：开盯屏时会预热侧车，第一次去重前也会再试一次。')
     } else {
       push('semantic', '语义记忆', 'fail', '配置已开，服务没就绪（' + fallbackLine(semantic.reason || 'unavailable') + '）'
         + (semantic.error ? '：' + semantic.error : '') + '。这一局不会去重、不会回忆。')
@@ -8987,6 +10144,14 @@ export function apply(ctx, rawConfig) {
     const summary = bad > 0
       ? `${bad} 项不通${warn > 0 ? `，${warn} 项要注意` : ''}`
       : warn > 0 ? `都通了，${warn} 项要注意` : '整条链路正常'
+    const states = channelStates()
+    for (const check of checks) {
+      const state = states[check.id === 'asr' ? 'speech' : check.id]
+      if (state) {
+        check.result = state
+        check.detail = state.label + ' · ' + check.detail
+      }
+    }
     return { at: new Date().toISOString(), running: watcher.running, summary, checks }
   }
   /**
@@ -8996,8 +10161,10 @@ export function apply(ctx, rawConfig) {
    * this sampler, so switching it off effectively parks the companion.
    */
   async function startWatching(overrides = {}) {
+    resetSilentReview()
     stopWatcher()
     stopNativeWatch()
+    cancelWatchSegment('watch-restarted')
     const target = resolveTarget(config, {
       mode: overrides.mode,
       windowTitle: overrides.windowTitle,
@@ -9038,6 +10205,12 @@ export function apply(ctx, rawConfig) {
     watcher.pinnedFrames = new Map()
     watcher.error = ''
     watcher.lastTickAt = 0
+    probeGaps = []
+    const sampling = samplingConfig()
+    onlineSampler = sampling.onlineSampling ? createOnlineSampler({ units: sampling.sampleChangeUnits,
+      maxGapMs: sampling.sampleMaxGapMs, frameLimit: sampling.sampleFrameLimit }) : null
+    samplingLimitLogged = false
+    noiseFloor.reset()
     watcher.textEvents = []
     watcher.lastText = ''
     watcher.notifyAt = 0
@@ -9075,6 +10248,7 @@ export function apply(ctx, rawConfig) {
     watcher.segmentSeq = 0
     watcher.petSpeakBackoffUntil = 0
     watcher.lastPetSpeakAt = 0
+    resetPetDelivery()
     watcher.peakMotion = 0
     resetVaultForSession()
     // A new session starts with no candidate nouns: the previous game's cast must
@@ -9111,11 +10285,16 @@ export function apply(ctx, rawConfig) {
     // Evidence belongs to the session, not the plugin: a new switch-on starts a
     // fresh ring (ids keep counting so an old id can never resolve to a new frame).
     evidence = createEvidenceStore({ capacity: puzzleEvidenceKeep() })
+    clueEvidenceScope = randomUUID()
     watcher.notifyCount = 0
     watcher.notifyWindowStart = 0
     watcher.notifyMisses = 0
     watcher.notifyExhausted = false
     watcher.lastAgentCallAt = 0
+    lastLookAt = 0
+    strictLookState = 'no-data'
+    watchRecord = createWatchRecord()
+    lastRecordedAt = 0
     watcher.ocrBusy = false
     watcher.ocrOwner = null
     // A fresh session starts a fresh timeline; cursors from the previous run
@@ -9153,8 +10332,15 @@ export function apply(ctx, rawConfig) {
     cast.reset()
     factsReadyAt = 0
     watcher.running = true
+    watchStartAt = Date.now()
+    ocrAttempts = 0
+    visionBaseline = { ...watcher.visionStats }
     // Pay the model load now, not inside the first wake.
     warmVisionModel()
+    // The embedding sidecar is not pre-warmed by the vision path: its first
+    // start pays the Python + onnxruntime import, and waiting for the first
+    // dedup call to discover that is how the feature used to die on boot.
+    if (semanticEnabled() && semanticService.disabledReason === '') void ensureSemanticService()
     // The settings this session runs with, written once at the switch: a debrief
     // can then explain behaviour (echo, density, capture) instead of guessing.
     const startedSnapshot = configSnapshot()
@@ -9163,7 +10349,7 @@ export function apply(ctx, rawConfig) {
       t: Date.now(),
       kind: 'config',
       source: 'watch-start',
-      values: startedSnapshot,
+      values: { ...startedSnapshot, ...sampling },
       ...(startedWarning === '' ? {} : { warning: startedWarning }),
     })
     // captureRect keeps its measurement reference across a stop/start: the
@@ -9183,7 +10369,11 @@ export function apply(ctx, rawConfig) {
       noteCapture({ captureStatus: 'error', captureReason: 'wgc_unavailable', sourceMode: 'window' })
     }
     try {
-      if (!wgcBlocked) await startNativeWatch(watcher.settings)
+      if (target.mode === 'screen' && readOption(config, 'screenProbeAgent', true) !== true) {
+        watcher.engine = 'powershell'
+        watcher.fps = 0
+        armSamplerLoop()
+      } else if (!wgcBlocked) await startNativeWatch(watcher.settings)
     } catch (error) {
       watcher.runningAgent = false
       watcher.engine = watcher.settings.mode === 'screen' ? 'powershell' : ''
@@ -9220,7 +10410,12 @@ export function apply(ctx, rawConfig) {
 
   /** The master switch, off side: stop sampling, audio, and speech. */
   async function stopWatching() {
+    resetSilentReview()
+    void appendDecision({ t: Date.now(), kind: 'observation-status', channels: channelStates() })
     void cancelStandaloneStream('watch-stop')
+    // The probe timer stops with the lease; the cached verdict must not outlive
+    // the session and gate the first line of the next one.
+    resetPetAvailability()
     stopPuzzleScan()
     stopNoticeQueue()
     stopSolverSidecar()
@@ -9278,8 +10473,32 @@ export function apply(ctx, rawConfig) {
         const inbound = value.inbound || {}
         const queued = Number(inbound.total) || 0
         const imageNote = `\n附图唤醒：${wakeImageSupport() ? (wakeWithImage() ? '可用' : '已关闭') : '此 Host 不支持'}${value.wakeImages ? ` · 已发 ${value.wakeImages} 条` : ''}`
+        // Delivery verdicts are what turns "the pet said nothing" into an
+        // answer: no line at all (模型回了「无」) versus a line the endpoint
+        // refused. Only non-OK classes are listed; OK needs no explanation.
+        const delivery = value.pet?.delivery || null
+        const deliveryBits = delivery && delivery.counts
+          ? Object.entries(delivery.counts)
+            .filter(([label, count]) => label !== 'OK' && Number(count) > 0)
+            .map(([label, count]) => label + ' ' + count)
+          : []
+        const deliveryNote = delivery
+          ? (deliveryBits.length > 0 ? ' · 投递 ' + deliveryBits.join(' / ') : '')
+            + (Number(delivery.backoffMs) > 0
+              ? ` · 该端点退避 ${Math.ceil(Number(delivery.backoffMs) / 1000)}s（连续第 ${delivery.attempts} 次失败）`
+              : '')
+            + (Number(delivery.held) > 0 ? ' · 有 1 句等桌宠回来' : '')
+          : ''
+        // Availability is cached, so this line never delays the status call; it is
+        // what separates "app closed" from "app refused this line". An unknown or
+        // stale verdict is not reported as offline — the page has nothing to say
+        // until someone actually probed.
+        const health = value.pet?.health || null
+        const healthNote = health && health.online === false && health.stale !== true
+          ? ` · 在线=否（${health.state}，${Math.max(0, Math.round(Number(health.ageMs) / 1000))}s 前）`
+          : ''
         const petNote = value.pet && value.pet.backend !== 'off'
-          ? `\n宠物：${value.pet.backend}${value.pet.said ? ` · 已说 ${value.pet.said} 句` : ''}${value.values?.petAnimations === false ? ' · 动作关' : ''}${value.pet.error ? ` · 失败：${value.pet.error}` : ''}`
+          ? `\n宠物：${value.pet.backend}${value.pet.said ? ` · 已说 ${value.pet.said} 句` : ''}${value.values?.petAnimations === false ? ' · 动作关' : ''}${value.pet.error ? ` · 失败：${value.pet.error}` : ''}${healthNote}${deliveryNote}`
           : ''
         const banterNote = value.banter && value.banter.mode !== 'off'
           ? `\n吐槽：开（${value.banter.mode === 'facts' ? '按玩法事实' : '按台词'}${value.banter.count ? ` · 已说 ${value.banter.count} 次` : ''}）· 触发=${value.banter.trigger === 'events' ? '有戏才说' : '攒够就说'} · ${value.banter.customPrompt ? '自定义指令' : '默认指令'}`
@@ -9308,13 +10527,26 @@ export function apply(ctx, rawConfig) {
         const capture = value.capture || {}
         const targetNote = capture.status && capture.status !== 'idle'
           ? `\n实际采集：${capture.title || capture.proc || capture.mode || '未确认'} · ${capture.status === 'ok' ? '已确认' : '失败'}${capture.reason ? '（' + capture.reason + '）' : ''}` : ''
+        const sampling = value.sampling
+        const coverageNote = !sampling ? '' : sampling.limited ? '\n存帧已达本局上限，后续只记事件。' :
+          `\n积分存帧：${sampling.saved} 张 · 补帧目标 ${sampling.maxGapMs}ms · 最大实测间隔 ${sampling.largestGapMs}ms` +
+          (sampling.sinceLastMs > sampling.maxGapMs ? ` · 距末帧 ${sampling.sinceLastMs}ms，存在采集缺口` : '')
+        const segmentNote = (value.pendingSegment ? `\n逐段交付：等待本段结论（${value.pendingSegment}），请在观看会话使用 game_watch_note。` : '')
+          + (value.watchRecordError ? `\n逐段交付：${value.watchRecordError}；检查记忆目录与磁盘空间后重试。` : '')
+        const channelNote = value.channels ? '\n观测：' + Object.entries({ frames: '画面', ocr: '字幕', audio: '音频', speech: '转写', vision: '视觉描述' })
+          .map(([key, label]) => `${label} ${value.channels[key]?.reason === 'no-result-receipt' ? '无转写回执' : value.channels[key]?.label ?? '未确认'}`).join(' · ') : ''
+        const cadence = value.probeCadence
+        const estimated = value.engine === 'powershell' ? cadence?.comparison?.screen : value.engine ? cadence?.comparison?.agent : null
+        const cadenceNote = !cadence ? '' : cadence.medianMs == null
+          ? `\n采样周期：实测不足${estimated ? `（估算 ${estimated.periodMs}ms）` : ''}`
+          : `\n采样周期：实测中位 ${cadence.medianMs}ms · ${cadence.hz}Hz（${cadence.samples} 个间隔）`
         const warningNote = value.warning ? `\n注意：${value.warning}` : ''
         return [{
           type: 'text',
           text: (value.running
             ? `正在盯屏（${where}${engineLabel ? ' · ' + engineLabel : ''}）：采样 ${value.samples} 次、场景变化 ${value.changes} 次${cutNote}${textLabel}，最近一次变化 ${lastChange}${lastTick}。${latest}${failure}`
             : `未在盯屏（${where}，累计采样 ${value.samples} 次、变化 ${value.changes} 次${cutNote}${textLabel}）。${latest}${failure}`)
-            + ` · build ${value.build}` + targetNote + identityNote + backlog + imageNote + petNote + banterNote + memoryNote + cropNote + overlayNote + warningNote + recentText,
+            + ` · build ${value.build}` + targetNote + cadenceNote + coverageNote + segmentNote + channelNote + (value.lookGate === 'exhausted' ? '\n看图闸门：连续未取图，已暂停新交付；成功取图可恢复。' : value.lookGate === 'hold' ? '\n看图闸门：等待上一轮取图。' : '') + identityNote + backlog + imageNote + petNote + banterNote + memoryNote + cropNote + overlayNote + warningNote + recentText,
         }]
       },
     },
@@ -9343,6 +10575,12 @@ export function apply(ctx, rawConfig) {
         notifies: watcher.notifyCount,
         skipped: watcher.notifySkipped,
         wakeImages: watcher.wakeImages,
+        probeCadence: probeCadence(),
+        channels: channelStates(),
+        ...(requireSegmentAnalysis() && watchRecord.pending()?.delivered ? { pendingSegment: watchRecord.pending().id } : {}),
+        ...(requireSegmentAnalysis() && watchRecordError ? { watchRecordError } : {}),
+        ...(onlineSampler ? { sampling: samplingStatus() } : {}),
+        ...(requireLook() ? { lookGate: lookPermission(Date.now()).release ? 'ready' : strictLookState === 'exhausted' ? 'exhausted' : 'hold' } : {}),
         captureRect: {
           configured: String(readOption(config, 'captureRect', '')).trim(),
           status: captureRectState.status,
@@ -9354,6 +10592,8 @@ export function apply(ctx, rawConfig) {
           backend: petBackendKind(),
           said: watcher.petSaid,
           ...(watcher.petError ? { error: watcher.petError } : {}),
+          ...(petBackendKind() === 'off' ? {} : { delivery: petDeliverySummary() }),
+          ...(petBackendKind() === 'standalone' ? { health: petHealthSummary() } : {}),
         },
         banter: { mode: banterMode(), count: watcher.banterCount },
         inbound: inboxDepth(),
@@ -9713,6 +10953,9 @@ export function apply(ctx, rawConfig) {
       await put('evidence-window.json', JSON.stringify(evidence, null, 1))
       await put('speech-window.json', JSON.stringify(speech, null, 1))
       await put('stats.json', JSON.stringify(stats, null, 2))
+      const recordRows = parseJsonl(await readFile(join(memoryDir(), 'watch-record.jsonl'), 'utf8').catch(() => ''))
+      const segmentIds = new Set(recordRows.filter(row => row.kind === 'facts' && row.from < to && row.to >= from).map(row => row.id))
+      if (segmentIds.size) await put('watch-record.md', watchRecordMarkdown(recordRows.filter(row => segmentIds.has(row.id))))
       const csv = (rows, columns) => [columns.join(','), ...rows.map((row) => columns.map((key) => {
         const value = row[key] === undefined || row[key] === null ? '' : String(row[key])
         return /[",\n]/.test(value) ? '"' + value.replaceAll('"', '""') + '"' : value
@@ -9743,6 +10986,7 @@ export function apply(ctx, rawConfig) {
         '- data/dialogue.csv — 每条回复与触发它的节拍，' + dialogue.length + ' 行',
         '- data/frames.csv + frames/ — 原始帧，复制 ' + framesCopied + ' 张，缺失 ' + framesMissing + ' 张',
         '- data/stats.json — 本次口径统计',
+        ...(segmentIds.size ? ['- data/watch-record.md — 逐段观看事实与模型分析'] : []),
       ].join('\n')
       const statsBlock = [
         '| 项 | 数值 |', '| --- | --- |',
@@ -9770,6 +11014,53 @@ export function apply(ctx, rawConfig) {
       await writeFile(join(outDir, 'README.md'), '# 复盘素材包 · ' + stats.window.start + '–' + stats.window.end + '\n\n由 game_debrief 从插件日志生成，只读不采集。\n\n## 目录\n\n' + files + '\n', 'utf8')
       void appendDecision({ t: Date.now(), kind: 'debrief', path: outDir, from, to, decisions: decisions.length, frames: framesCopied })
       return { ok: true, path: outDir, taskSheet, counts: { decisions: decisions.length, evidence: evidence.length, speech: speech.length, replies: dialogue.length, framesCopied, framesMissing }, window: { from, to, start: stats.window.start, end: stats.window.end } }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'game_watch_note',
+    description: 'Inspect the pending automatic-watch segment or submit its evidence-based conclusion. The next automatic delivery waits until the conclusion is persisted.',
+    parameters: {
+      type: 'object', additionalProperties: false, properties: {
+        id: { type: 'string', description: 'The pending segment id.' },
+        analysis: { type: 'string', description: 'What the segment evidence supports, including any gaps. Omit to inspect.' },
+      },
+    },
+    async execute(args, exec) {
+      const owner = watcher.notifyAgent?.session
+      const requester = exec?.agent?.session
+      const ownerId = owner?.id ?? owner?.header?.id
+      if (ownerId && ownerId !== (requester?.id ?? requester?.header?.id)) throw new Error('仅观看会话可读取或填写本段分析。')
+      const segment = watchRecord.pending()
+      if (args.analysis === undefined) return jsonSafe({ pending: segment?.delivered ? segment.id : null, facts: segment?.delivered ? segment.facts : null })
+      const ok = await watchRecord.conclude(args.id, args.analysis, (entry, text) => writeWatchRecord(entry.directory,
+        { kind: 'analysis', id: entry.id, t: entry.facts.to, writtenAt: Date.now(), text }))
+        .catch((error) => {
+          watchRecordError = '本段结论保存失败：' + String(error?.message ?? error)
+          throw new Error(watchRecordError)
+        })
+      if (!ok) throw new Error('段号不匹配、该段尚未交付，或结论为空；请先查询待分析段。')
+      watchRecordError = ''
+      return { ok, id: args.id }
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          pending: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+          facts: { oneOf: [{ type: 'object', additionalProperties: true }, { type: 'null' }] },
+          ok: { type: 'boolean' },
+          id: { type: 'string' },
+        },
+      },
+      render: (_args, value) => {
+        if (value?.ok === true) return '已记录本段结论（' + String(value.id || '') + '）。'
+        if (typeof value?.pending === 'string' && value.pending !== '') {
+          return '待分析段：' + value.pending + '。看完后用 game_watch_note 提交结论，未提交前不会投递下一段。'
+        }
+        return '当前没有待分析的自动提醒段。'
+      },
     },
   })
 
@@ -9810,6 +11101,8 @@ export function apply(ctx, rawConfig) {
           counts: { type: 'object', additionalProperties: true },
           outline: { type: 'array', items: { type: 'string' } },
           spanSeconds: { type: 'number' },
+          observation: { type: 'object', additionalProperties: true },
+          sampling: { type: 'object', additionalProperties: true },
         },
         required: ['events', 'nextId'],
       },
@@ -9827,7 +11120,7 @@ export function apply(ctx, rawConfig) {
             type: 'text',
             text: value.staleSince
               ? '这些事件已经被淘汰了（缓冲只留最近 500 条），从头给的是还保留的部分。'
-              : `没有新事件（此刻很安静）${value.pending ? `，还有 ${value.pending} 条待读` : ''}。`,
+              : `${value.observation?.label ?? '未确认'}：没有新事件；不能据此断定这一窗口安静。${value.sampling?.limited ? '自动存帧已达上限。' : ''}`,
           }]
         }
         const label = { motion: '画面', ocr: '字幕', speech: '声音', sound: '响声', clue: '线索' }
@@ -9873,6 +11166,8 @@ export function apply(ctx, rawConfig) {
           counts: {},
           outline: outline.lines,
           spanSeconds: Math.round((outline.span.to - outline.span.from) / 1000),
+          observation: resultState({ attempted: watcher.lastTickAt >= Math.max(watchStartAt, Date.now() - seconds * 1000) && watchStartAt > 0, hasResult: read.events.length > 0 }),
+          ...(onlineSampler ? { sampling: samplingStatus() } : {}),
         }
       }
 
@@ -9892,6 +11187,8 @@ export function apply(ctx, rawConfig) {
         quiet: Boolean(read.quiet),
         pending: Number(read.pending) || 0,
         timedOut: Boolean(read.timedOut),
+        observation: resultState({ attempted: watchStartAt > 0 && watcher.lastTickAt >= Math.max(watchStartAt, Date.now() - (args.lastSec || 60) * 1000), hasResult: read.events.length > 0 }),
+        ...(onlineSampler ? { sampling: samplingStatus() } : {}),
         counts,
       }
     },
@@ -10183,7 +11480,7 @@ export function apply(ctx, rawConfig) {
           if (clues.length === 0) return [{ type: 'text', text: '本局线索簿还是空的。看到关键事实后用 game_evidence 取证，再用 action=add 记一条。' }]
           const lines = clues.map((clue) => {
             const when = clue.lastSeen ? new Date(clue.lastSeen).toLocaleTimeString('zh-CN', { hour12: false }) : '--:--:--'
-            return `- [${when}] ${clue.value}${clue.location ? '（' + clue.location + '）' : ''} · 证据 ${(clue.evidence || []).join(',') || '无'}`
+            return `- [${when}] ${clue.reviewStatus === 'invalidated' ? '［已撤下，不作线索］' : ''}${clue.value}${clue.location ? '（' + clue.location + '）' : ''} · 证据 ${(clue.evidence || []).join(',') || '无'}`
           })
           return [{ type: 'text', text: '本局线索簿：\n' + lines.join('\n') }]
         }
@@ -10192,7 +11489,7 @@ export function apply(ctx, rawConfig) {
         const lines = clues.map((clue) => {
           const layer = clue.layer === 'hypothesis' ? '假设' : clue.layer === 'inference' ? '推断' : '观察'
           const links = (clue.linkedPuzzles || []).join(',')
-          return `- ${clue.clueId} ${clue.kind}：${clue.value}${clue.location ? '（' + clue.location + '）' : ''} · ${layer}${links ? ' · 谜题 ' + links : ''} · 证据 ${(clue.evidence || []).join(',') || '无'}`
+          return `- ${clue.clueId} ${clue.kind}：${clue.reviewStatus === 'invalidated' ? '［已撤下，不作线索］' : ''}${clue.value}${clue.location ? '（' + clue.location + '）' : ''} · ${layer}${links ? ' · 谜题 ' + links : ''} · 证据 ${(clue.evidence || []).join(',') || '无'}`
         })
         return [{ type: 'text', text: lines.join('\n') + '\n\n' + (value.digest || '') }]
       },
@@ -10249,6 +11546,9 @@ export function apply(ctx, rawConfig) {
       if (!budget.ok) return { ok: false, action: 'add', reason: budget.reason }
       const evidenceIds = Array.isArray(args.evidence) ? args.evidence.map((id) => String(id)) : []
       const missing = evidenceIds.filter((id) => evidence.get(id) === null)
+      if (evidenceIds.some((id) => clueSourceNoise(evidence.get(id) || {}))) {
+        return { ok: false, action: 'add', reason: '依据包含已确认的网页或界面文字，请改用游戏内证据。' }
+      }
       const layer = typeof args.layer === 'string' ? args.layer : (evidenceIds.length > 0 ? 'observation' : 'hypothesis')
       if (evidenceIds.length === 0 && layer !== 'hypothesis') {
         return {
@@ -10270,6 +11570,7 @@ export function apply(ctx, rawConfig) {
         value: args.value,
         location: args.location,
         evidence: evidenceIds,
+        evidenceScope: watcher.running && evidenceIds.every((id) => evidence.get(id)?.contextId === clueEvidenceScope) ? clueEvidenceScope : undefined,
         layer,
       })
       if (result.clue === null) return { ok: false, action: 'add', reason: '这条线索没有值：value 不能为空。' }
@@ -10407,7 +11708,7 @@ export function apply(ctx, rawConfig) {
         return { ok: false, action, reason: '没有这个谜题：' + (args.puzzleId || '(空)') + '；先用 action=define 建一个。' }
       }
       if (action === 'read') {
-        const byId = new Map(puzzleState.clues.map((clue) => [clue.clueId, clue]))
+        const byId = new Map(puzzleState.clues.filter((clue) => clue.reviewStatus !== 'invalidated').map((clue) => [clue.clueId, clue]))
         const linkedClues = (puzzle.clues || []).map((id) => byId.get(id)).filter(Boolean)
         const evidenceIds = [...new Set(linkedClues.flatMap((clue) => (Array.isArray(clue.evidence) ? clue.evidence : [])))].slice(-40)
         const hint = puzzleScope.hintLevel({
@@ -10979,8 +12280,8 @@ export function apply(ctx, rawConfig) {
     name: 'game_config',
     description:
       'Inspect or change this plugin\'s own configuration. Use action `status` to check that the Host serves the plugin\'s settings namespace '
-      + '(the configuration page needs it) and to read the current capture mode and targets. Use action `set` to persist new values; it has the '
-      + 'same effect as saving the configuration page, and every field is applied live.',
+      + '(the configuration page needs it) and to read the current capture mode and targets. Use action `set` to persist new values. '
+      + 'Online sampling parameters take effect the next time the player starts watching.',
     parameters: CONFIG_PARAMETERS,
     output: {
       schema: CONFIG_OUTPUT,
@@ -11002,8 +12303,13 @@ export function apply(ctx, rawConfig) {
             ? `保留：${retentionMinutes(value.values.retentionPreset)} 分钟档（磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条）· OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`
             : `保留：自定义 · 磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条 · OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`,
           `唤醒：${value.values?.autoNotify ? '开' : '关'} · ${WAKE_PROMPT_PRESETS[value.values?.wakePromptPreset]?.label || (value.values?.useCustomWakePrompt ? '自定义' : '搭子')}提示词${value.values?.wakePromptPreset === 'custom' && value.values?.wakePrompt ? '（' + String(value.values.wakePrompt).slice(0, 24) + '…）' : ''} · 实际 ${String(value.values?.wakePromptEffective ?? '').length} 字 · 间隔 ${Math.round(notifyMinGapMs() / 1000)} 秒${value.values?.shadowMode ? ' · 全局影子运行（不发）' : ''} · 文本唤醒 ${value.values?.textWakeEnabled === false ? '关' : '开'}（阈值 ${value.values?.textWakeMinScore ?? 45}、间隔 ${value.values?.textWakeGapSec ?? 60} 秒、${value.values?.textWakeMaxPer10Min ?? 6} 条/10 分钟）${value.values?.changeDrift === false ? '' : ' · 长基线 ' + (value.values?.changeDriftSec ?? 4) + ' 秒'}${value.values?.wakeMergeWhileBusy === false ? '' : ' · 忙时合并'}`,
+          `静默整理：${value.values?.silentReviewEnabled ? '开（不发言，只记线索和回复复盘）' : '关'}`,
+          `人味：${value.values?.toneEnabled ? '开（' + (value.values?.toneStrength === 'normal' ? '中' : '轻') + '，只给 🐟 气泡加语气字）' : '关'}`,
           `语音进唤醒 ${value.values?.wakeSpeechSec ?? '?'} 秒 / ${value.values?.wakeSpeechLines ?? '?'} 句 · 播报上限 ${value.values?.wakeMaxChars ?? '?'} 字 · OCR band ${value.values?.ocrBandRect ? value.values.ocrBandRect : (value.values?.ocrBandTop ?? '?') + '~' + (value.values?.ocrBandBottom ?? '?')} · 遮罩 ${JSON.stringify(value.values?.maskWindows ?? '')} · 锁窗 ${value.values?.lockWindow ? '开' : '关'} · 热词 ${(value.values?.asrHotwords || '(空)').slice(0, 40)}${value.values?.asrHotwordsByVideo ? '（按视频）' : ''} · 置信度 ≥${value.values?.asrMinConfidence ?? 0.55}`,
           `听觉：情绪打标 ${value.values?.asrTags === false ? '关' : '开'} · 声音事件 ${value.values?.asrSounds === false ? '关' : '开'} · 静音判定 ${value.values?.asrVad ?? 'auto'} · 编造过滤 ${value.values?.asrArtifactFilter === false ? '关' : '开'}`,
+          `唤醒权重：疑问 ${value.values?.textWakeQuestionScore ?? TEXT_WAKE_DEFAULTS.questionScore} / 惊恐 ${value.values?.textWakeSurpriseScore ?? TEXT_WAKE_DEFAULTS.surpriseScore} / 自问自答 ${value.values?.textWakeSelfAskScore ?? TEXT_WAKE_DEFAULTS.selfAskScore} 分 · 插队 ${value.values?.textWakeUrgentBypass === false ? '关' : '开（门槛 ' + (value.values?.textWakeUrgentMinScore ?? TEXT_WAKE_DEFAULTS.urgentMinScore) + ' 分、间隔 ≥' + (value.values?.textWakeUrgentMinGapSec ?? TEXT_WAKE_DEFAULTS.urgentMinGapSec) + ' 秒）'}`,
+          `回声过滤：${value.values?.echoSplitSentences === false ? '整句比对' : '先分句（片段 ≥' + (value.values?.echoMinClauseLength ?? ECHO_CLAUSE_DEFAULTS.minClauseLength) + ' 字、相似度 ≥' + (value.values?.echoMinClauseSimilarity ?? ECHO_CLAUSE_DEFAULTS.minClauseSimilarity) + '）'}`,
+          `惊吓通道：闪屏 ${value.values?.flashWakeEnabled === false ? '关' : '开（间隔 ≥' + (value.values?.flashWakeGapSec ?? 60) + ' 秒、每 10 分钟 ≤' + (value.values?.flashWakeMaxPer10Min ?? 4) + ' 次' + (watcher.flashWake.count > 0 ? '、已用 ' + watcher.flashWake.count : '') + '）'} · 确认惊吓 ${value.values?.scareWakeEnabled === false ? '固定台词' : '模型说（兜底 ' + (value.values?.scareWakeFallbackSec ?? 4) + ' 秒）'}`,
           `小 VLM：${value.values?.visionVlm ? '开 · ' + (value.values?.visionVlmModel || '(未填模型)') + ' · 127.0.0.1:' + (value.values?.visionVlmPort ?? 11434) + ' · 每 10 分钟 ≤' + (value.values?.visionVlmMaxPer10Min ?? 6) + ' 次 · 超时 ' + (value.values?.visionVlmTimeoutMs ?? 12000) + 'ms · 调用 ' + (value.values?.visionCalls ?? 0) + ' / 成功 ' + (value.values?.visionStatsOk ?? 0) + ' / 超时 ' + (value.values?.visionStatsTimeout ?? 0) + ' / 跳过 ' + (value.values?.visionStatsSkipped ?? 0) + (value.values?.visionLastError ? ' · 最近错误 ' + value.values.visionLastError : '') : '关'}`,
           `主动唤醒：${value.values?.visionSalient ? '开 · 只报主体被破坏 · 每 10 分钟 ≤' + (value.values?.visionSalientMaxPer10Min ?? 12) + ' 次 · 间隔 ≥' + (value.values?.visionSalientGapSec ?? 8) + ' 秒 · 事后压 ' + (value.values?.visionSalientHoldSec ?? 6) + ' 秒 · 已叫 ' + salientGate.snapshot(Date.now()).wakes + ' 次、压掉普通唤醒 ' + watcher.salientSuppressed + ' 次' : '关'}`,
           `巡场：${value.values?.visionAmbient ? '开 · 每 ' + (value.values?.visionAmbientSec ?? 30) + ' 秒 · 带图唤醒后静默 ' + (value.values?.visionAmbientAfterWakeSec ?? 6) + ' 秒 · 每 10 分钟 ≤' + (value.values?.visionAmbientMaxPer10Min ?? 20) + ' 次' : '关'} · 最近一次描述 ${watcher.lastCaptionAt > 0 ? ago(watcher.lastCaptionAt) : '无'}`,
@@ -11011,7 +12317,14 @@ export function apply(ctx, rawConfig) {
           `血腥/闪光快通道：${value.values?.goreFastChannel ? '开（低于常规阈值也存帧，不唤醒）' : '关'}`,
           `裁剪来源：${videoBoxSource() === 'model' ? '模型写入 · 每 10 分钟 ≤' + captureRectModelMaxPer10Min() + ' 次 · IoU <' + captureRectModelMinIoU() + ' 才写 · 写完 heuristic 停 ' + captureRectModelHoldSec() + ' 秒 · 已写 ' + videoBoxState.modelWrites.length + ' 次' + (videoBoxState.lastReject ? ' · 上次被退回：' + videoBoxState.lastReject : '') : videoBoxSource() === 'heuristic' ? '自动跟踪播放器' : '关（用 captureRect 手动值或整帧）'}`,
         ]
-        if (value.applied === true) lines.unshift('配置已保存并立即生效。')
+        if (value.values?.frameDisk) {
+          const disk = value.values.frameDisk
+          lines.push(`磁盘水位：${disk.state === 'unknown' ? '可用空间未知' : `可用 ${formatBytes(disk.freeBytes)}`} · 帧池预计 ${formatBytes(disk.estimatedRingBytes)}（按 ${disk.plannedFrameSeconds}s/帧估算）${disk.state === 'low' ? ` · 低水位：扣除整池后不足 ${formatBytes(disk.reserveBytes)}，建议缩小帧池或迁移目录` : ''}`)
+        }
+        const configValues = value.values ?? {}
+        lines.push(`采样：全屏常驻代理 ${configValues.screenProbeAgent ? '开' : '关'} · 积分 ${configValues.onlineSampling ? '开' : '关'}（下次盯屏：积分 ${configValues.sampleChangeUnits}，补帧 ${configValues.sampleMaxGapMs}ms，上限 ${configValues.sampleFrameLimit || '不限'}）`)
+        lines.push(`交付：拼图 ${configValues.sheetColumnsPolicy} · 双图唤醒 ${configValues.wakeSheet ? '开' : '关'} · 看图闸门 ${configValues.requireLook ? '开' : '关'} · 逐段结论 ${configValues.requireSegmentAnalysis ? '开' : '关'}`)
+        if (value.applied === true) lines.unshift('配置已保存。积分参数在下次开启盯屏时生效。')
         if (value.message) lines.push(value.message)
         return [{ type: 'text', text: lines.join('\n') }]
       },
@@ -11027,10 +12340,12 @@ export function apply(ctx, rawConfig) {
         intervalMs: Math.round(numberOption(readOption(config, 'intervalMs', 1500), 500, 60000, 1500)),
         changeThreshold: numberOption(readOption(config, 'changeThreshold', 0.03), 0.001, 1, 0.03),
         minGapMs: minGapMs(),
-        sheetColumnsPolicy: String(readOption(config, 'sheetColumnsPolicy', 'count')) === 'legibility' ? 'legibility' : 'count',
+        sheetColumnsPolicy: readOption(config, 'sheetColumnsPolicy', 'legibility') === 'count' ? 'count' : 'legibility',
         wakeSheet: readOption(config, 'wakeSheet', false) === true,
-        screenProbeAgent: readOption(config, 'screenProbeAgent', false) === true,
+        screenProbeAgent: readOption(config, 'screenProbeAgent', true) === true,
         requireLook: readOption(config, 'requireLook', false) === true,
+        ...samplingConfig(),
+        requireSegmentAnalysis: requireSegmentAnalysis(),
         keepFrames: keepFrames(),
         frameHistory: frameHistory(),
         eventCapacity: eventCapacity(),
@@ -11043,6 +12358,7 @@ export function apply(ctx, rawConfig) {
         changeDrift: changeDrift(),
         changeDriftSec: changeDriftSec(),
         textWakeEnabled: textWakeEnabled(),
+        silentReviewEnabled: silentReviewEnabled(),
         textWakeMinScore: textWakeMinScore(),
         textWakeGapSec: textWakeGapSec(),
         textWakeMaxPer10Min: textWakeMaxPer10Min(),
@@ -11063,6 +12379,8 @@ export function apply(ctx, rawConfig) {
         petDurationMs: petDurationMs(),
         petMaxChars: petMaxChars(),
         petOnlyMarked: petOnlyMarked(),
+        toneEnabled: toneEnabled(),
+        toneStrength: toneStrength(),
         petSpeak: petSpeak(),
         petAnimations: petAnimations(),
         decisionLog: decisionLog(),
@@ -11162,7 +12480,7 @@ export function apply(ctx, rawConfig) {
           namespace: served,
           schemaLoaded,
           schemaSource,
-          values: current(),
+          values: { ...current(), frameDisk: await frameDiskStatus() },
           namespaces: namespaces.slice(0, 60),
           message: served
             ? '配置页可用。'
@@ -11196,6 +12514,11 @@ export function apply(ctx, rawConfig) {
       if (typeof args.wakeSheet === 'boolean') patch.wakeSheet = args.wakeSheet
       if (typeof args.screenProbeAgent === 'boolean') patch.screenProbeAgent = args.screenProbeAgent
       if (typeof args.requireLook === 'boolean') patch.requireLook = args.requireLook
+      if (typeof args.requireSegmentAnalysis === 'boolean') patch.requireSegmentAnalysis = args.requireSegmentAnalysis
+      if (typeof args.onlineSampling === 'boolean') patch.onlineSampling = args.onlineSampling
+      if (typeof args.sampleChangeUnits === 'number') patch.sampleChangeUnits = numberOption(args.sampleChangeUnits, 0.01, 30, 0.3)
+      if (typeof args.sampleMaxGapMs === 'number') patch.sampleMaxGapMs = Math.round(numberOption(args.sampleMaxGapMs, 500, 60000, 6000))
+      if (typeof args.sampleFrameLimit === 'number') patch.sampleFrameLimit = Math.round(numberOption(args.sampleFrameLimit, 0, 1000000, 0))
       if (typeof args.changeDrift === 'boolean') patch.changeDrift = args.changeDrift
       if (typeof args.changeDriftSec === 'number') patch.changeDriftSec = Math.round(numberOption(args.changeDriftSec, 3, 5, 4))
       if (typeof args.keepFrames === 'number') patch.keepFrames = Math.round(numberOption(args.keepFrames, 1, 4500, 60))
@@ -11214,6 +12537,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.muteAfter === 'number') patch.muteAfter = Math.round(numberOption(args.muteAfter, 2, 20, 3))
       if (typeof args.autoNotify === 'boolean') patch.autoNotify = args.autoNotify
       if (typeof args.textWakeEnabled === 'boolean') patch.textWakeEnabled = args.textWakeEnabled
+      if (typeof args.silentReviewEnabled === 'boolean') patch.silentReviewEnabled = args.silentReviewEnabled
       if (typeof args.textWakeMinScore === 'number') patch.textWakeMinScore = Math.round(numberOption(args.textWakeMinScore, 20, 100, TEXT_WAKE_DEFAULTS.minScore))
       if (typeof args.textWakeGapSec === 'number') patch.textWakeGapSec = Math.round(numberOption(args.textWakeGapSec, 15, 600, TEXT_WAKE_DEFAULTS.gapSec))
       if (typeof args.textWakeMaxPer10Min === 'number') patch.textWakeMaxPer10Min = Math.round(numberOption(args.textWakeMaxPer10Min, 0, 30, TEXT_WAKE_DEFAULTS.maxPer10Min))
@@ -11259,6 +12583,8 @@ export function apply(ctx, rawConfig) {
       if (typeof args.petDurationMs === 'number') patch.petDurationMs = Math.round(numberOption(args.petDurationMs, 1000, 60000, 8000))
       if (typeof args.petMaxChars === 'number') patch.petMaxChars = Math.round(numberOption(args.petMaxChars, 16, 28, 28))
       if (typeof args.petOnlyMarked === 'boolean') patch.petOnlyMarked = args.petOnlyMarked
+      if (typeof args.toneEnabled === 'boolean') patch.toneEnabled = args.toneEnabled
+      if (['light', 'normal'].includes(args.toneStrength)) patch.toneStrength = args.toneStrength
       if (typeof args.petSpeak === 'boolean') patch.petSpeak = args.petSpeak
       if (typeof args.petAnimations === 'boolean') patch.petAnimations = args.petAnimations
       if (typeof args.decisionLog === 'boolean') patch.decisionLog = args.decisionLog
@@ -11358,6 +12684,26 @@ export function apply(ctx, rawConfig) {
       if (typeof args.puzzleTotalWritesPer10Min === 'number') patch.puzzleTotalWritesPer10Min = Math.round(numberOption(args.puzzleTotalWritesPer10Min, 1, 200, 20))
       if (typeof args.petInterruptOnAsk === 'boolean') patch.petInterruptOnAsk = args.petInterruptOnAsk
       if (typeof args.petInterruptOnVoice === 'boolean') patch.petInterruptOnVoice = args.petInterruptOnVoice
+      // Tiered text-wake weights and the urgent bypass (2026-12-08).
+      if (typeof args.textWakeQuestionScore === 'number') patch.textWakeQuestionScore = Math.round(numberOption(args.textWakeQuestionScore, 0, 80, TEXT_WAKE_DEFAULTS.questionScore))
+      if (typeof args.textWakeSurpriseScore === 'number') patch.textWakeSurpriseScore = Math.round(numberOption(args.textWakeSurpriseScore, 0, 80, TEXT_WAKE_DEFAULTS.surpriseScore))
+      if (typeof args.textWakeSelfAskScore === 'number') patch.textWakeSelfAskScore = Math.round(numberOption(args.textWakeSelfAskScore, 0, 80, TEXT_WAKE_DEFAULTS.selfAskScore))
+      if (typeof args.textWakeUrgentBypass === 'boolean') patch.textWakeUrgentBypass = args.textWakeUrgentBypass
+      if (typeof args.textWakeUrgentMinGapSec === 'number') patch.textWakeUrgentMinGapSec = Math.round(numberOption(args.textWakeUrgentMinGapSec, 0, 120, TEXT_WAKE_DEFAULTS.urgentMinGapSec))
+      if (typeof args.textWakeUrgentMinScore === 'number') patch.textWakeUrgentMinScore = Math.round(numberOption(args.textWakeUrgentMinScore, 0, 100, TEXT_WAKE_DEFAULTS.urgentMinScore))
+      // Echo filter: compare clause by clause.
+      if (typeof args.echoSplitSentences === 'boolean') patch.echoSplitSentences = args.echoSplitSentences
+      if (typeof args.echoMinClauseLength === 'number') patch.echoMinClauseLength = Math.round(numberOption(args.echoMinClauseLength, 3, 20, ECHO_CLAUSE_DEFAULTS.minClauseLength))
+      if (typeof args.echoMinClauseSimilarity === 'number') patch.echoMinClauseSimilarity = numberOption(args.echoMinClauseSimilarity, 0.5, 1, ECHO_CLAUSE_DEFAULTS.minClauseSimilarity)
+      // Unconfirmed-flash channel and the modelled scare reaction.
+      if (typeof args.flashWakeEnabled === 'boolean') patch.flashWakeEnabled = args.flashWakeEnabled
+      if (typeof args.flashWakeGapSec === 'number') patch.flashWakeGapSec = Math.round(numberOption(args.flashWakeGapSec, 5, 600, 60))
+      if (typeof args.flashWakeMaxPer10Min === 'number') patch.flashWakeMaxPer10Min = Math.round(numberOption(args.flashWakeMaxPer10Min, 0, 60, 4))
+      if (typeof args.scareWakeEnabled === 'boolean') patch.scareWakeEnabled = args.scareWakeEnabled
+      if (typeof args.scareWakeFallbackSec === 'number') patch.scareWakeFallbackSec = Math.round(numberOption(args.scareWakeFallbackSec, 0, 30, 4))
+      // Tone layer (separate feature; settable so the page and the tool agree).
+      if (typeof args.toneEnabled === 'boolean') patch.toneEnabled = args.toneEnabled
+      if (['light', 'normal'].includes(args.toneStrength)) patch.toneStrength = args.toneStrength
       if (Object.keys(patch).length === 0) {
         throw new Error('nothing to set: pass captureMode, windowCaptureBackend, windowTitle, processName, standalonePort, standaloneToken, intervalMs, changeThreshold, minGapMs, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, textWakeEnabled, textWakeMinScore, textWakeGapSec, textWakeMaxPer10Min, textWakeKinds, textWakeStaticSec, textWakeDedupeSec, textWakeShadow, wakeMergeWhileBusy, changeDrift, changeDriftSec, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, shadowMode, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, captureRect, autoVideoBox, videoBoxIntervalSec, visionSalient, visionSalientMaxPer10Min, visionSalientGapSec, visionSalientHoldSec, visionAmbient, visionAmbientSec, visionAmbientAfterWakeSec, visionAmbientMaxPer10Min, goreFastChannel, videoBoxSource, captureRectModelMaxPer10Min, captureRectModelMinIoU, captureRectModelMinArea, captureRectModelMaxArea, captureRectModelAspectMin, captureRectModelAspectMax, captureRectModelHoldSec, captureRectModelAllowClear, captureRectModelHistory, captureRectModelVerifySec, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota, petInterruptOnAsk, petInterruptOnVoice or puzzleTotalWritesPer10Min')
       }
@@ -11842,7 +13188,7 @@ export function apply(ctx, rawConfig) {
             const frameBytes = await averageFrameBytes()
             const plans = {}
             for (const [key, minutes] of Object.entries(RETENTION_PRESETS)) {
-              const plan = retentionPlan(minutes)
+              const plan = retentionPlan(minutes, retentionCadence())
               plans[key] = { ...plan, bytes: estimateDiskBytes(plan, frameBytes) }
             }
             const custom = {
@@ -11856,6 +13202,7 @@ export function apply(ctx, rawConfig) {
               ok: true,
               preset: retentionPreset(),
               frameBytes,
+              frameDisk: await frameDiskStatus(keepFrames(), frameBytes),
               plans,
               custom: { ...custom, bytes: estimateDiskBytes(custom, frameBytes) },
             })
@@ -11931,13 +13278,20 @@ export function apply(ctx, rawConfig) {
         }
         void (async () => {
           try {
+            // Opening/refreshing the panel is the one place that pays for a full
+            // status read (two requests) after re-resolving the saved config, and
+            // the answer is fed back so the page and the delivery path agree.
+            standaloneSettingsCache.invalidate()
             const backend = createPetBackend({
               kind: 'standalone',
               port: standalonePort(),
               token: standaloneToken(),
               timeoutMs: 1500,
+              settingsCache: standaloneSettingsCache,
             })
-            sendJson(200, await backend.status())
+            const result = await backend.status()
+            petHealth.noteResult(result)
+            sendJson(200, result)
           } catch (error) {
             sendJson(500, { state: 'error', ok: false, detail: error instanceof Error ? error.message : String(error) })
           }
@@ -11969,6 +13323,9 @@ export function apply(ctx, rawConfig) {
         }
         void (async () => {
           try {
+            // A test bubble is the player asking "does this config work": resolve
+            // it now and let the health cache learn from the answers below.
+            standaloneSettingsCache.invalidate()
             let backend = createPetBackend({
               kind: 'standalone',
               port: standalonePort(),
@@ -11976,8 +13333,10 @@ export function apply(ctx, rawConfig) {
               generation: standaloneStream.generation,
               streamId: standaloneStream.id,
               timeoutMs: 1500,
+              settingsCache: standaloneSettingsCache,
             })
             const status = await backend.status()
+            petHealth.noteResult(status)
             if (status.state !== 'connected') {
               sendJson(200, { ok: false, state: status.state, error: status.detail || status.state, detail: status.detail || '' })
               return
@@ -11995,6 +13354,7 @@ export function apply(ctx, rawConfig) {
               meta: { source: 'game-companion', kind: 'test' },
             }
             let sent = await backend.say(testPayload)
+            petHealth.noteResult(sent)
             if (!sent.ok && sent.code === 'stale-generation') {
               const nextGeneration = Number(sent.currentGeneration)
               if (Number.isFinite(nextGeneration) && nextGeneration >= 0 && nextGeneration !== standaloneStream.generation) {
@@ -12006,8 +13366,10 @@ export function apply(ctx, rawConfig) {
                   generation: standaloneStream.generation,
                   streamId: standaloneStream.id,
                   timeoutMs: 1500,
+                  settingsCache: standaloneSettingsCache,
                 })
                 sent = await backend.say(testPayload)
+                petHealth.noteResult(sent)
               }
             }
             if (!sent.ok) {
@@ -12047,7 +13409,7 @@ export function apply(ctx, rawConfig) {
   /** What the sampler was started with; a change here needs a fresh start(). */
   const captureSignature = () => {
     const target = resolveTarget(config)
-    return [target.mode, target.backend, target.windowTitle, target.processName, String(target.region || ''), maskWindows().join('+'), lockWindow() ? '1' : '0', autoVideoBox() ? videoBoxIntervalMs() : 0].join('|')
+    return [target.mode, target.backend, target.windowTitle, target.processName, String(target.region || ''), target.mode === 'screen' && readOption(config, 'screenProbeAgent', true) === true, maskWindows().join('+'), lockWindow() ? '1' : '0', autoVideoBox() ? videoBoxIntervalMs() : 0].join('|')
   }
   let appliedCaptureKey = captureSignature()
   /** The crop string the current anchor belongs to; editing it re-anchors. */
@@ -12076,6 +13438,9 @@ export function apply(ctx, rawConfig) {
 
   ctx.on('settings/document-updated', (namespace) => {
     if (namespace !== 'game-companion') return
+    // A saved token/port must win over the settings cache; otherwise the next
+    // lease tick or bubble keeps using the old app config for up to the TTL.
+    standaloneSettingsCache.invalidate()
     const nextPetBackend = petBackendKind()
     if (nextPetBackend !== appliedPetBackend) {
       // Switching away from the standalone app must drop its queued lines now,
@@ -12175,25 +13540,26 @@ export function apply(ctx, rawConfig) {
       // A start() that landed while this probe was in flight owns the counters now.
       if (generation !== watcher.generation) return
       noteCapture({ captureStatus: 'ok', sourceMode: 'screen', sampledAt: Date.now(), w: probe.w, h: probe.h })
-      watcher.lastTickAt = Date.now()
+      noteProbe(Date.now())
       watcher.samples += 1
+      if (watcher.samples === 8) void appendDecision({ t: Date.now(), kind: 'probe-cadence', engine: watcher.engine, ...probeCadence() })
       watcher.error = ''
       const previous = watcher.lastCells
       const previous2 = watcher.cells2
       watcher.cells2 = previous
       watcher.lastCells = probe.cells
-      if (!previous) return
+      if (!previous && !onlineSampler) return
 
-      const ratio = changedRatio(previous, probe.cells)
+      const ratio = previous ? changedRatio(previous, probe.cells) : 0
       watcher.lastRatio = ratio
-      if (ratio < settings.changeThreshold) return
+      if (!onlineSampler && ratio < settings.changeThreshold) return
       // Three criteria instead of one: a hot 3x2 block (a small dialogue box, an
       // item appearing) or a changed area both count, but a subtitle rewrite must
       // stay an overlay — measured on 24x14, two rewritten subtitle rows fill a
       // whole block and would otherwise fire on every line.
       const change = classifySample({
         ratio,
-        rowCounts: rowCountsFromCells(previous, probe.cells, GRID_COLS, GRID_ROWS),
+        rowCounts: previous ? rowCountsFromCells(previous, probe.cells, GRID_COLS, GRID_ROWS) : null,
         cols: GRID_COLS,
         rows: GRID_ROWS,
         back: previous2 === null ? null : changedRatio(previous2, probe.cells),
@@ -12201,17 +13567,29 @@ export function apply(ctx, rawConfig) {
         cellsAfter: probe.cells,
       })
       if (change.kind === 'flash') {
-        // Only a picture change can be undone: a subtitle blinking back out is
-        // simply not worth an event.
         if (watcher.lastMotion !== null && watcher.lastMotion.change !== 'overlay') markFlash()
-        return
+        if (!onlineSampler) return
       }
-      if (Date.now() - watcher.lastEventAt < minGapMs()) return
-      watcher.lastEventAt = Date.now()
-      if (change.kind === 'overlay') {
-        recordMotion(change, null)
-        kickOcr(Date.now())
-        return
+      let reason = null
+      const floor = onlineSampler && previous ? observeNoise(ratio, settings.changeThreshold) : 0
+      const threshold = onlineSampler ? Math.min(settings.changeThreshold, Math.max(0.004, floor)) : settings.changeThreshold
+      const meaningful = ratio >= threshold && (!onlineSampler || ratio > floor) && change.kind !== 'flash'
+      if (onlineSampler) {
+        if (meaningful && Date.now() - watcher.lastEventAt >= minGapMs()) {
+          watcher.lastEventAt = Date.now()
+          recordMotion(change, null)
+          if (change.kind === 'overlay') kickOcr()
+        }
+        reason = sampleReason(watcher.lastTickAt, change.kind === 'overlay' || change.kind === 'flash' ? 0 : ratio, floor)
+        if (reason !== 'change' && reason !== 'fill') return
+      } else {
+        if (Date.now() - watcher.lastEventAt < minGapMs()) return
+        watcher.lastEventAt = Date.now()
+        if (change.kind === 'overlay') {
+          recordMotion(change, null)
+          kickOcr()
+          return
+        }
       }
 
       const frame = await captureFrame({
@@ -12233,16 +13611,16 @@ export function apply(ctx, rawConfig) {
         change: change.kind,
       }
       watcher.frames.push(record)
-      recordMotion(change, record)
+      noteSavedSample(record, reason)
+      if (!onlineSampler) recordMotion(change, record)
       if (watcher.frames.length > frameHistory()) watcher.frames.splice(0, watcher.frames.length - frameHistory())
       kickOcr(watcher.lastFrameAt)
       // The timeline got the event either way; only a cut or a big move is worth
       // interrupting the player for.
-      if (shouldWakeWithCriteria(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts, frame: record.path, sampledAt: record.at }), 'wake')
+      if ((!onlineSampler || (meaningful && reason === 'change' && change.kind !== 'overlay')) && shouldWakeWithCriteria(change)) detach(maybeNotify({ ratio: change.ratio, text: watcher.lastText, kind: change.kind, cuts: watcher.cuts, frame: record.path, sampledAt: record.at }), 'wake')
       await pruneFrames(framesDir(), keepFrames(), { pin: (path) => watcher.pinnedFrames.has(path) })
     } catch (error) {
       if (generation !== watcher.generation) return
-      watcher.lastTickAt = Date.now()
       watcher.error = error instanceof Error ? error.message : String(error)
       // A missing or renamed game window keeps the sampler alive: the user may
       // alt-tab back, or fix the target with another start call.
@@ -12271,7 +13649,6 @@ export function apply(ctx, rawConfig) {
         .then(() => tick())
         .catch((error) => {
           watcher.error = error instanceof Error ? error.message : String(error)
-          watcher.lastTickAt = Date.now()
         })
         .finally(() => {
           if (watcher.running && generation === watcher.generation) armSamplerLoop()

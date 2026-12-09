@@ -260,6 +260,53 @@ namespace DshPet
             return value.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");
         }
 
+        /// <summary>
+        /// Rewrite the RIFF/data lengths from the real byte count.
+        ///
+        /// Streaming WAV writers (the Qwen service does this) leave 0x7FFFFFFF-style
+        /// placeholders in both headers. winmm and `DurationMs` then either stop
+        /// early or reject the file outright, so a downloaded WAV is normalised
+        /// once, before it is cached or played.
+        /// </summary>
+        public static bool NormalizeWavHeader(byte[] audio)
+        {
+            if (audio == null || audio.Length < 44) return false;
+            if (Encoding.ASCII.GetString(audio, 0, 4) != "RIFF") return false;
+            if (Encoding.ASCII.GetString(audio, 8, 4) != "WAVE") return false;
+            long dataStart = -1;
+            long dataBytes = 0;
+            int position = 12;
+            while (position + 8 <= audio.Length)
+            {
+                string id = Encoding.ASCII.GetString(audio, position, 4);
+                long size = BitConverter.ToUInt32(audio, position + 4);
+                long body = position + 8;
+                if (id == "data")
+                {
+                    long remaining = audio.Length - body;
+                    // A placeholder (or a zero) is replaced by what is actually there;
+                    // a plausible value is kept as is.
+                    dataStart = body;
+                    dataBytes = size > 0 && size <= remaining ? size : remaining;
+                    break;
+                }
+                // Chunks are word aligned: an odd payload carries one pad byte.
+                position = (int)(body + size + (size % 2));
+            }
+            if (dataStart < 0 || dataBytes <= 0) return false;
+            WriteUInt32(audio, 4, (uint)(audio.Length - 8));
+            WriteUInt32(audio, (int)(dataStart - 4), (uint)dataBytes);
+            return true;
+        }
+
+        private static void WriteUInt32(byte[] buffer, int offset, uint value)
+        {
+            buffer[offset] = (byte)(value & 0xFF);
+            buffer[offset + 1] = (byte)((value >> 8) & 0xFF);
+            buffer[offset + 2] = (byte)((value >> 16) & 0xFF);
+            buffer[offset + 3] = (byte)((value >> 24) & 0xFF);
+        }
+
         /// <summary>Length of a PCM WAV in milliseconds; 0 when the header is not readable.</summary>
         public static long DurationMs(byte[] audio)
         {
@@ -279,6 +326,14 @@ namespace DshPet
                         string id = new string(reader.ReadChars(4));
                         int size = reader.ReadInt32();
                         long chunkStart = fs.Position;
+                        if (id == "data")
+                        {
+                            // A streaming header may announce more bytes than the
+                            // file holds; the real payload is what remains.
+                            long remaining = fs.Length - chunkStart;
+                            dataSize = size > 0 && size <= remaining ? size : remaining;
+                            break;
+                        }
                         if (size < 0 || size > fs.Length - chunkStart) return 0;
                         if (id == "fmt " && size >= 16)
                         {
@@ -286,11 +341,6 @@ namespace DshPet
                             reader.ReadInt16();          // channels
                             reader.ReadInt32();          // sample rate
                             byteRate = reader.ReadInt32(); // byte rate
-                        }
-                        else if (id == "data")
-                        {
-                            dataSize = size;
-                            break;
                         }
                         // Chunks are word aligned: every chunk starts at an even
                         // offset, so an odd payload carries one pad byte.

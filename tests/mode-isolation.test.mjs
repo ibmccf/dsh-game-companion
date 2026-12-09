@@ -82,7 +82,7 @@ test('game_look keeps the watch default width and raises it only for clues', () 
 test('the wake still sends directly with the extension off', () => {
   const body = functionBody('maybeNotify')
   assert.match(body, /if \(puzzleMode\(\)\) \{[\s\S]*requestNotice\(\{[\s\S]*return[\s\S]*\}/)
-  assert.match(body, /if \(await sendNotice\(text, \{ withImage: true, textWithImage, token, beatId, sourceAt: info\.sampledAt, framePath: info\.frame \}\)\)/)
+  assert.match(body, /if \(await sendNotice\(text, \{ withImage: true, withSilentReview: true, textWithImage, token, beatId, sourceAt: info\.sampledAt, framePath: info\.frame \}\)\)/)
 })
 
 test('the prompt base is never mutated by the appendix', () => {

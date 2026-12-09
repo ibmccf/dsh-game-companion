@@ -771,6 +771,19 @@ namespace DshPet
                     _available = true;
                 }
             }
+            else if (_cfg.CloudMode == "qwen")
+            {
+                _transport = new QwenCloudTransport();
+                if (string.IsNullOrEmpty(_cfg.CloudKey))
+                {
+                    _available = false;
+                    _initialError = "cloud-not-configured";
+                }
+                else
+                {
+                    _available = true;
+                }
+            }
             else if (_cfg.CloudMode == "http")
             {
                 _transport = new HttpCloudTransport();
@@ -798,7 +811,11 @@ namespace DshPet
 
         public string VoiceName
         {
-            get { return _cfg.CloudVoice; }
+            get
+            {
+                if (!string.IsNullOrEmpty(_cfg.CloudVoice)) return _cfg.CloudVoice;
+                return _cfg.CloudMode == "qwen" ? QwenTts.DefaultVoice : "";
+            }
         }
 
         public string LastError
@@ -993,6 +1010,42 @@ namespace DshPet
                 if (duration <= 0) duration = Math.Max(600, (text == null ? 0 : text.Length) * 90);
 
                 Log.Info("speech", "azure style=" + mappedStyle + " ready=" + ready.ToString(CultureInfo.InvariantCulture) +
+                                   "ms dur=" + duration.ToString(CultureInfo.InvariantCulture) + "ms");
+                done(true, null, ready, audio);
+            });
+        }
+
+        public void Stop()
+        {
+            AzureTts.StopPlayback();
+        }
+    }
+
+    internal sealed class QwenCloudTransport : ICloudTtsTransport
+    {
+        public void Synthesize(string text, string style, SpeechConfig cfg, Action<bool, string, long, byte[]> done)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                long start = Clock.UtcMs();
+                string model = string.IsNullOrEmpty(cfg.CloudModel) ? QwenTts.DefaultModel : cfg.CloudModel;
+                string voice = string.IsNullOrEmpty(cfg.CloudVoice) ? QwenTts.DefaultVoice : cfg.CloudVoice;
+                string instruction = QwenTts.InstructionFor(style);
+                string endpoint = string.IsNullOrEmpty(cfg.CloudEndpoint) ? QwenTts.DefaultEndpoint : cfg.CloudEndpoint;
+                byte[] audio;
+                string error;
+                bool ok = QwenTts.Synthesize(text, model, voice, instruction, endpoint,
+                    cfg.CloudKey, cfg.Volume, cfg.CloudTimeoutMs, out audio, out error);
+                long ready = Clock.UtcMs() - start;
+                if (!ok)
+                {
+                    done(false, error, ready, null);
+                    return;
+                }
+                long duration = AzureTts.DurationMs(audio);
+                if (duration <= 0) duration = Math.Max(600, (text == null ? 0 : text.Length) * 90);
+                Log.Info("speech", "qwen model=" + model + " voice=" + voice +
+                                   " ready=" + ready.ToString(CultureInfo.InvariantCulture) +
                                    "ms dur=" + duration.ToString(CultureInfo.InvariantCulture) + "ms");
                 done(true, null, ready, audio);
             });

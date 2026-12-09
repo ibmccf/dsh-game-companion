@@ -10,7 +10,11 @@ test('standalone short numbers from browsers require a verified player crop befo
   assert.equal(shortNumberNoticeAllowed('11', { region: 'clue', processName: 'msedge', insideVideo: true }), true)
   assert.equal(shortNumberNoticeAllowed('11', { region: 'titlebar', insideVideo: true }), false)
   assert.equal(shortNumberNoticeAllowed('11', { region: 'full', processName: 'Game.exe' }), true)
-  assert.equal(shortNumberNoticeAllowed('2413', { region: 'full', processName: 'msedge' }), true)
+  const browser = { region: 'clue', processName: 'msedge', includeThreeDigits: true }
+  assert.equal(shortNumberNoticeAllowed('117', browser), false)
+  assert.equal(shortNumberNoticeAllowed('117', { ...browser, insideVideo: true }), true)
+  assert.equal(shortNumberNoticeAllowed('门牌 117', browser), true)
+  assert.equal(shortNumberNoticeAllowed('2413', browser), true)
   assert.equal(shortNumberNoticeAllowed('1 / 2', { region: 'full', processName: 'msedge' }), true)
 })
 
