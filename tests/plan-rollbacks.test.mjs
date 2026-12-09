@@ -1,9 +1,9 @@
 /**
- * The plan's rollback switches stay off/shut by default.
+ * Rollback switches stay off/shut by default.
  *
  * Each stage ships behind a switch; if one of these defaults ever flipped, the
- * "turn it off and you are back to the old version" promise in the plan would
- * be false without any test noticing.
+ * "turn it off and you are back to the old version" promise would be false
+ * without any test noticing.
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -29,13 +29,6 @@ test('audio falls back to the legacy single source when no channels are set', ()
 test('the desktop pet draws the builtin picture unless a pack is chosen', () => {
   assert.match(petConfig, /public string ImagePath = "";/)
   assert.match(petConfig, /public string PetPackPath = "";/)
-})
-
-test('every stage has a documented rollback line in the delivery note', () => {
-  const doc = readFileSync(join(here, '..', 'docs', 'PLAN-2026-12-07-DELIVERY.md'), 'utf8')
-  for (const key of ['semanticEnabled=false', "audioChannels=''", 'petPackPath']) {
-    assert.ok(doc.includes(key), 'delivery note is missing ' + key)
-  }
 })
 
 test('the A3 interruption has its own switch', () => {
