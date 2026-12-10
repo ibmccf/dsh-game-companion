@@ -35,7 +35,8 @@ test('the capture agent reports the real window title at start and on status', (
 
 test('memory space uses the real title only in window mode and resets on change', () => {
   assert.match(source, /memoryByVideoTitle\(\) && \(watcher\.settings\?\.mode === 'window'/)
-  assert.match(source, /memorySpaceFromVideoTitle\(agentState\.title\)/)
+  assert.match(source, /videoPartitionFromTitle\(agentState\.title\)/)
+  assert.match(source, /videoPartitionFrozen/)
   assert.doesNotMatch(source, /refreshWindowTitle\(/)
   assert.match(source, /kind: 'memory-switch'/)
   assert.match(source, /resetMemoryScopedState\(oldTitle, state\.title, 'verified-target'\)/)

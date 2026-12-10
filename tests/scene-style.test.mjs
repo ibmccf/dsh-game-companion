@@ -6,12 +6,12 @@ import test from 'node:test'
 import { classifyScene, isCreditsText, isMenuText } from '../lib/scene-style.js'
 
 test('credits and menus silence both wake and banter', () => {
-  for (const text of ['字幕志愿者 杨茜茜', '谢谢观看', '制作名单', '保存游戏', '设置选项']) {
+  for (const text of ['字幕志愿者 示例甲', '谢谢观看', '制作名单', '保存游戏', '设置选项']) {
     const scene = classifyScene({ text })
     assert.equal(scene.suppressWake, true, text)
     assert.equal(scene.allowBanter, false, text)
   }
-  assert.equal(isCreditsText('字幕志愿者 杨茜茜'), true)
+  assert.equal(isCreditsText('字幕志愿者 示例甲'), true)
   assert.equal(isMenuText('保存游戏'), true)
 })
 

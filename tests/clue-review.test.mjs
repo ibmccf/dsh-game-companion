@@ -16,16 +16,16 @@ const quarantine = { action: 'quarantine', clueId: 'c_001', evidenceIds: ['ev_00
 const correct = { action: 'correct', clueId: 'c_001', evidenceIds: ['ev_002', 'ev_003'], value: '2413' }
 
 test('source classification distinguishes external UI from potential in-game text', () => {
-  assert.equal(clueSourceNoise(ocr('ev_001', 'https://www.bilibili.com/video/BV1ab411c7mD')), 'video-url')
-  assert.equal(clueSourceNoise(ocr('ev_001', 'BV1ab411c7mD', { processName: 'chrome.exe' })), 'video-id')
+  assert.equal(clueSourceNoise(ocr('ev_001', 'https://www.bilibili.com/video/BV1TESTTEST1')), 'video-url')
+  assert.equal(clueSourceNoise(ocr('ev_001', 'BV1TESTTEST1', { processName: 'chrome.exe' })), 'video-id')
   assert.equal(clueSourceNoise(ocr('ev_001', 'Search or type a URL', { processName: 'msedge.exe' })), 'browser-chrome')
   assert.equal(clueSourceNoise(ocr('ev_001', 'Door 2418', { region: 'address-bar' })), 'address-bar')
   assert.equal(clueSourceNoise(ocr('ev_001', 'Door 2418', { provenance: { insideVideo: false } })), 'outside-video')
   assert.equal(clueSourceNoise(ocr('ev_001', 'Door 2418', { region: 'full', processName: 'chrome.exe' })), '')
-  assert.equal(clueSourceNoise(ocr('ev_001', 'BV1ab411c7mD')), '')
-  assert.equal(clueSourceNoise(ocr('ev_001', 'BV1ab411c7mD', { processName: 'chrome.exe', insideVideo: true })), '')
+  assert.equal(clueSourceNoise(ocr('ev_001', 'BV1TESTTEST1')), '')
+  assert.equal(clueSourceNoise(ocr('ev_001', 'BV1TESTTEST1', { processName: 'chrome.exe', insideVideo: true })), '')
   assert.equal(clueSourceNoise(ocr('ev_001', 'Door 2418', { source: 'asr', region: 'address-bar' })), '')
-  assert.equal(clueEligibility('https://www.bilibili.com/video/BV1ab411c7mD').reason, 'video-url')
+  assert.equal(clueEligibility('https://www.bilibili.com/video/BV1TESTTEST1').reason, 'video-url')
 })
 
 test('quarantine requires every original source and protects puzzle links', () => {

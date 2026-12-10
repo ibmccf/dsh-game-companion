@@ -76,27 +76,16 @@ EVENT_ZH = {
     "speech_noise": "含噪人声",
 }
 
-# Text a transcriber invents when there is no speech. Kept tight on purpose:
-# every entry here was seen in the wild or is a documented Whisper artifact.
-#
-# The four entries marked "12-05" come from the 2026-12-05 review session: this
-# list missed all 38 fabricated credit lines that session produced, because the
-# patterns covered "字幕由/字幕组/感谢观看" while the video actually carried
-# "字幕志愿者 <name>" and "谢谢观看". Each was checked against the whole session's
-# 339 transcripts before being added: the first two cover the 38 with 0 false
-# positives, the other two are watermark variants from the same video.
+# Common fabricated captions and watermark phrases. Keep patterns narrow so
+# ordinary speech using similar vocabulary still survives.
 ARTIFACT_PATTERNS = [
     re.compile(r"字幕由", re.I),
     re.compile(r"字幕组", re.I),
     re.compile(r"字幕[:：]\s*$", re.I),
     re.compile(r"感谢(观看|收看|聆听)", re.I),
-    # 12-05: "字幕志愿者 杨茜茜" / "中文字幕志愿者 李宗盛" — 35 of the 38.
     re.compile(r"字幕志愿者", re.I),
-    # 12-05: "谢谢观看" — the other 3. "感谢观看" above does not match it.
     re.compile(r"谢谢(观看|收看)", re.I),
-    # 12-05: "中文字幕——YK", a credit-line variant from the same video.
     re.compile(r"中文字幕[—–\-]", re.I),
-    # 12-05: "未经许可,不得翻唱或使用" — the video's own reuse notice.
     re.compile(r"未经许可.{0,4}不得", re.I),
     re.compile(r"请?不吝.{0,6}(点赞|订阅|转发|打赏)", re.I),
     re.compile(r"点赞.{0,4}(订阅|关注).{0,4}(转发|打赏)?", re.I),

@@ -7,28 +7,34 @@ binding is not an option. This service keeps the heavy OCR stack (onnxruntime,
 opencv, PP-OCR models) in a Python venv the plugin owns, and speaks a tiny local
 HTTP protocol:
 
-  GET  /health                     -> {"ok": true, "engine": "rapidocr", ...}
+  GET  /health                     -> {"ok", "engine", "quality", "instance", "loadMs", "pid", "error"?}
   POST /ocr   (raw PNG/JPEG body)  -> {"lines": [{"text", "y", "score"}], "ms", "w", "h"}
   POST /ocr-batch (JSON)           -> {"lines": [{"text", "y", "score", "i"}], "ms", "n"}
   POST /sheet (JSON)               -> PNG: labelled contact sheet of several moments
   POST /zoom  (JSON)               -> PNG: one moment, cropped and enlarged
-  POST /shutdown                   -> {"ok": true}
+  POST /shutdown                   -> {"ok": true} (matching x-dsh-ocr-shutdown-token header)
 
 `/sheet` takes {images, cols, labels, maxEdge}; `/zoom` takes {image, rect, maxEdge}.
 Both are pure image work — no OCR model is involved, so they answer even when the
 engine is slow to warm up.
 
-Only 127.0.0.1 is bound. Models ship inside the rapidocr wheel, so no network is
-needed at runtime.
+Binds to 127.0.0.1 by default. Standard uses the RapidOCR defaults. High uses
+local PP-OCRv6 Small detection and Medium recognition on ONNX Runtime CPU; run
+setup_high_model.py separately to provision the Medium recognizer.
 """
 
 import argparse
+import hmac
 import json
 import logging
 import os
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from setup_high_model import MODEL_PATH, MODEL_SHA256, sha256
 
 os.environ.setdefault("PYTHONUTF8", "1")
 
@@ -36,24 +42,80 @@ os.environ.setdefault("PYTHONUTF8", "1")
 logging.getLogger("RapidOCR").setLevel(logging.ERROR)
 logging.getLogger("RapidOCR").propagate = False
 
-_ERRORS = []
+
+def verify_model(path, expected_sha256, recovery):
+    if not path.is_file() or sha256(path) != expected_sha256:
+        raise RuntimeError(f"Missing or invalid OCR model: {path}. {recovery}")
+    return str(path)
 
 
-def load_engine():
-    """Import and warm the engine once. Returns (engine, load_ms)."""
-    started = time.time()
+def load_high_engine(RapidOCR):
+    rec_path = verify_model(
+        MODEL_PATH, MODEL_SHA256, "Run ocr/setup_high_model.py with the OCR Python interpreter.",
+    )
+    import cv2
+    import numpy as np
+    import rapidocr
+    from rapidocr import EngineType, ModelType, OCRVersion
+
+    # Use the same detector and classifier shipped by RapidOCR 3.10's wheel.
+    # An explicit model_path tells RapidOCR not to resolve or download a model.
+    bundled = Path(rapidocr.__file__).resolve().parent / "models"
+    install = "Install the RapidOCR 3.10.0 wheel in the OCR venv."
+    params = {
+        "Det.engine_type": EngineType.ONNXRUNTIME,
+        "Det.ocr_version": OCRVersion.PPOCRV6,
+        "Det.model_type": ModelType.SMALL,
+        "Det.model_path": verify_model(
+            bundled / "PP-OCRv6_det_small.onnx",
+            "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f", install,
+        ),
+        "Cls.engine_type": EngineType.ONNXRUNTIME,
+        "Cls.ocr_version": OCRVersion.PPOCRV4,
+        "Cls.model_type": ModelType.MOBILE,
+        "Cls.model_path": verify_model(
+            bundled / "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+            "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c", install,
+        ),
+        "Rec.engine_type": EngineType.ONNXRUNTIME,
+        "Rec.ocr_version": OCRVersion.PPOCRV6,
+        "Rec.model_type": ModelType.MEDIUM,
+        "Rec.model_path": rec_path,
+        "Global.log_level": "error",
+    }
+    params.update({f"EngineConfig.onnxruntime.use_{provider}": False
+                   for provider in ("cuda", "dml", "cann", "coreml")})
+    engine = RapidOCR(params=params)
+    # RapidOCR 3.10's stages are lazy: a blank image only loads detection.
+    # Exercise the whole pipeline before reporting high-quality readiness.
+    image = np.full((96, 320, 3), 255, dtype=np.uint8)
+    cv2.putText(image, "OCR TEST", (20, 64), cv2.FONT_HERSHEY_SIMPLEX, 1.7, (0, 0, 0), 3, cv2.LINE_AA)
+    recognized = "".join(engine(image).txts or ())
+    if "".join(recognized.split()) != "OCRTEST":
+        raise RuntimeError("High-quality RapidOCR failed its startup recognition check")
+    return engine
+
+
+def load_engine(quality="standard"):
+    """Import and warm the selected engine once. Returns (engine, load_ms)."""
+    started = time.monotonic()
     try:
         from rapidocr import RapidOCR
     except Exception as exc:  # noqa: BLE001 - surfaced to the plugin as text
         raise RuntimeError(f"rapidocr is not importable in this venv: {exc}") from exc
-    engine = RapidOCR()
-    # Warm one tiny image so the first real request does not pay model init.
-    try:
-        import numpy as np
-        engine(np.zeros((32, 96, 3), dtype=np.uint8))
-    except Exception:  # noqa: BLE001 - warmup is best effort
-        pass
-    return engine, int((time.time() - started) * 1000)
+    if quality == "high":
+        engine = load_high_engine(RapidOCR)
+    elif quality == "standard":
+        engine = RapidOCR()
+        # Preserve the existing default engine and best-effort warmup.
+        try:
+            import numpy as np
+            engine(np.zeros((32, 96, 3), dtype=np.uint8))
+        except Exception:  # noqa: BLE001 - warmup is best effort for standard
+            pass
+    else:
+        raise ValueError(f"Unknown OCR quality: {quality}")
+    return engine, int((time.monotonic() - started) * 1000)
 
 
 def decode_image(data):
@@ -264,8 +326,10 @@ def enhance_image(image, enhance=None):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "dsh-game-companion-ocr/1.0"
-    engine = None
-    load_ms = None
+
+    @property
+    def engine(self):
+        return self.server.engine_state[0]
 
     def log_message(self, fmt, *args):  # noqa: A003 - silence per-request logging
         pass
@@ -310,11 +374,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802 - http.server API
         if self.path.split("?")[0] == "/health":
+            # A single snapshot keeps ok, load time and error consistent if
+            # the loader finishes just as this handler runs.
+            engine, load_ms, error = self.server.engine_state
             self._json(200, {
-                "ok": self.engine is not None,
+                "ok": engine is not None,
                 "engine": "rapidocr",
-                "loadMs": self.load_ms,
+                "quality": self.server.quality,
+                "instance": self.server.instance,
+                "loadMs": load_ms,
                 "pid": os.getpid(),
+                **({"error": error} if error is not None else {}),
             })
             return
         self._json(404, {"error": "unknown path"})
@@ -322,11 +392,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802 - http.server API
         path = self.path.split("?")[0]
         if path == "/shutdown":
+            token = self.server.shutdown_token
+            supplied = self.headers.get("x-dsh-ocr-shutdown-token", "")
+            if not token or not hmac.compare_digest(token.encode(), supplied.encode()):
+                self._json(403, {"error": "shutdown is not authorized"})
+                return
             self._json(200, {"ok": True})
-            # Shut down after the response is flushed.
-            import threading
-            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            self.server.shutdown()  # request thread, not the server thread
             return
+        if path in ("/ocr", "/ocr-region", "/ocr-batch"):
+            engine, _, error = self.server.engine_state
+            if engine is None:
+                self._json(503, {"error": error or "RapidOCR is starting"})
+                return
         if path == "/zoom":
             try:
                 import base64
@@ -487,25 +565,36 @@ def main():
     parser = argparse.ArgumentParser(description="RapidOCR sidecar for 肥鱼实况")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--quality", choices=("standard", "high"), default="standard")
+    parser.add_argument("--instance", help="Opaque instance identifier returned by /health")
     args = parser.parse_args()
 
-    try:
-        engine, load_ms = load_engine()
-    except Exception as exc:  # noqa: BLE001
-        print(f"[ocr] engine load failed: {exc}", flush=True)
-        return 2
+    with ThreadingHTTPServer((args.host, args.port), Handler) as server:
+        server.quality = args.quality
+        server.instance = args.instance
+        server.shutdown_token = os.environ.get("DSH_OCR_SHUTDOWN_TOKEN")
+        server.engine_state = (None, None, None)
 
-    Handler.engine = engine
-    Handler.load_ms = load_ms
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"[ocr] rapidocr ready on http://{args.host}:{args.port} (load {load_ms} ms)", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
-    return 0
+        def initialize():
+            try:
+                engine, load_ms = load_engine(args.quality)
+            except Exception as exc:  # noqa: BLE001 - expose startup failure through /health
+                error = f"{args.quality} OCR engine load failed: {exc}"
+                server.engine_state = (None, None, error)
+                print(f"[ocr] {error}", file=sys.stderr, flush=True)
+                return
+            server.engine_state = (engine, load_ms, None)
+            print(f"[ocr] rapidocr ready on http://{args.host}:{server.server_port} "
+                  f"(quality {args.quality}, load {load_ms} ms)", flush=True)
+
+        # Keep /health and image-only endpoints available while loading and
+        # after failure; the host can read the error before stopping us.
+        threading.Thread(target=initialize, daemon=True).start()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        return 2 if server.engine_state[2] is not None else 0
 
 
 if __name__ == "__main__":

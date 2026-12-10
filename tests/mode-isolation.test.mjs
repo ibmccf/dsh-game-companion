@@ -91,8 +91,8 @@ test('the prompt base is never mutated by the appendix', () => {
 })
 
 test('both markers are accepted, but only the fish marker with the extension off', () => {
-  assert.match(source, /splitMarker\(value\)/)
-  assert.match(source, /split\.marker === 'fish' \|\| \(puzzleMode\(\) && split\.marker === 'puzzle'\)/)
+  assert.match(source, /const marked = splitMarker\(value\)/)
+  assert.match(source, /marked\.marker === 'fish' \|\| \(puzzleMode\(\) && marked\.marker === 'puzzle'\)/)
 })
 
 test('look widths match the historical values', () => {

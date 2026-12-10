@@ -7,7 +7,9 @@
 #   asr/models   faster-whisper-large-v3-turbo weights (~1.5 GB)
 ocr/venv/
 ocr/venv2/
+ocr/models/
 asr/venv/
+asr/qwen-venv/
 asr/models/
 asr/config-test.json
 asr/*.wav
@@ -55,7 +57,26 @@ desktop.ini
 .env.*
 *.local.json
 
-# Build output and selftest scratch (recreated by build.ps1 / selftest.ps1)
+# Build output and selftest scratch (recreated by build scripts)
+audio/window-audio-helper/
+
+# Local research, plans, session material and replay inputs
+.scratch/
+复盘与计划/
+review-*/
+*.jsonl
+*.jsonl.zstd
+*.jsonl.zst
+docs/PLAN-*.md
+docs/*IMPLEMENTATION_PLAN.md
+docs/ASR-REMEDIATION-RECORD.md
+docs/REFERENCE-watch-along.md
+docs/OPTIMIZATION.md
+docs/CHANGELOG-2026-12-*.md
+docs/复盘提示词.md
+lib/native/wgc/evidence/
+tools/replay-*.mjs
+
 pet-app/dist/
 pet-app/.selftest-data/
 .selftest-data/

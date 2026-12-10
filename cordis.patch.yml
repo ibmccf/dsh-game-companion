@@ -28,14 +28,15 @@
         intervalMs: 1500
         fps: 8
         autoCrop: true
+        # deepseek-flash is opt-in cloud subtitle OCR; only cropped subtitle regions.
         ocrEngine: rapidocr
         ocrLanguage: ''
         ocrServicePort: 8765
         audioSource: ''
         audioServicePort: 8766
-        # '' off | faster-whisper (local GPU/CPU) | http-api (OpenAI-compatible)
-        # | dsh-speech (the Host's own SenseVoice from the voice-input bundle;
-        #   no Python/GPU needed, but no hotwords/confidence and no translation).
+        # '' off | faster-whisper (local GPU/CPU) | qwen3-asr (local Qwen3-ASR-0.6B)
+        # | http-api (OpenAI-compatible) | dsh-speech (the Host's own SenseVoice)
+        # | deepseek-asr (official cloud ASR; existing DSH API key; billed by duration).
         asrEngine: faster-whisper
         asrModel: ''
         asrDevice: cuda
@@ -99,6 +100,12 @@
         # adds characters, never touches puzzle lines, facts, or serious scenes.
         toneEnabled: false
         toneStrength: light
+        # Two "leave the line alone" guards for the tone layer. Both default on.
+        # The first skips lines with 「」『』, a colon or a digit (clue/label shape);
+        # the second skips lines about death, blood or farewells. Story games whose
+        # dialogue is all quotes can turn the first one off.
+        toneGuardSpans: true
+        toneGuardSerious: true
         petSpeak: true
         petAnimations: true
         # Append-only decision log for debriefs (logs/decisions-YYYY-MM-DD.jsonl).

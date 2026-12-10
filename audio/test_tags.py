@@ -75,19 +75,14 @@ class ArtifactFilter(unittest.TestCase):
         ]:
             self.assertTrue(is_artifact(line, 3.0), line)
 
-    def test_caption_credits_from_the_12_05_session_are_fabricated(self):
-        # The 2026-12-05 session produced 38 fabricated credit lines and this
-        # filter caught none of them: the list knew "字幕由/感谢观看" while the
-        # video carried "字幕志愿者 <name>" and "谢谢观看". These are the exact
-        # strings from that session, including the one that suppressed a real
-        # scare at 22:47:53.
+    def test_caption_credit_variants_are_fabricated_text(self):
         for line in [
-            "字幕志愿者 杨茜茜",
-            "中文字幕志愿者 李宗盛",
-            "字幕志愿者 杨栋梁",
+            "字幕志愿者 示例甲",
+            "中文字幕志愿者 示例乙",
+            "字幕志愿者 示例丙",
             "谢谢观看",
-            "中文字幕——YK",
-            "未经许可,不得翻唱或使用",
+            "中文字幕——EXAMPLE",
+            "未经许可，不得转载本片段",
         ]:
             self.assertTrue(is_artifact(line, 1.0), line)
 

@@ -56,7 +56,7 @@ test('every setting row is reachable from the page directory (and so actually re
 })
 
 test('config, tool and page carry the switch with an off default', () => {
-  for (const key of ['toneEnabled', 'toneStrength']) {
+  for (const key of ['toneEnabled', 'toneStrength', 'toneGuardSpans', 'toneGuardSerious']) {
     assert.match(source, new RegExp(key + ': z\\.'), 'schema ' + key)
     assert.match(source, new RegExp('args\\.' + key), 'game_config ' + key)
     assert.match(source, new RegExp('(?:\\.\\.\\.|\\s)' + key + ':', 's'), 'snapshot ' + key)
@@ -64,7 +64,15 @@ test('config, tool and page carry the switch with an off default', () => {
   }
   assert.match(source, /toneEnabled: z\.boolean\(\)\.default\(false\)/)
   assert.match(source, /toneStrength: z\.string\(\)\.default\('light'\)/)
+  assert.match(source, /toneGuardSpans: z\.boolean\(\)\.default\(true\)/)
+  assert.match(source, /toneGuardSerious: z\.boolean\(\)\.default\(true\)/)
   assert.match(patch, /toneEnabled: false/)
   assert.match(patch, /toneStrength: light/)
+  assert.match(patch, /toneGuardSpans: true/)
+  assert.match(patch, /toneGuardSerious: true/)
   assert.match(client, /给气泡加一点人味/)
+  // 两个新开关真的接到 toneLine 上，而不是只存在于配置里。
+  assert.match(source, /toneLine\(value, \{ strength: toneStrength\(\), seed: seedFromBeat\([\s\S]{0,160}?guardSpans: toneGuardSpans\(\), guardSerious: toneGuardSerious\(\) \}\)/)
+  assert.match(source, /const toneGuardSpans = \(\) => readOption\(config, 'toneGuardSpans', true\) !== false/)
+  assert.match(source, /const toneGuardSerious = \(\) => readOption\(config, 'toneGuardSerious', true\) !== false/)
 })

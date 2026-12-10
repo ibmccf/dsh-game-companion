@@ -28,9 +28,10 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def call(base, path, payload=None, method=None):
+def call(base, path, payload=None, method=None, headers=None):
     data = None if payload is None else json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(base + path, data=data, method=method or ("POST" if data else "GET"))
+    request = urllib.request.Request(base + path, data=data, method=method or ("POST" if data else "GET"),
+                                     headers=headers or {})
     if data is not None:
         request.add_header("content-type", "application/json")
     try:
@@ -73,7 +74,7 @@ def main():
         checks = []
 
         _, health = call(base, "/health")
-        checks.append(("health lists channels", isinstance(health.get("channels"), list)))
+        checks.append(("health advertises channel-aware protocol", health.get("audioProtocol") == 2 and isinstance(health.get("channels"), list)))
 
         _, channels = call(base, "/channels")
         checks.append(("no channel is running yet", channels.get("channels") == []))
@@ -81,10 +82,15 @@ def main():
         status, started = call(base, "/channels/start", {"channels": [{"channel": "nope", "source": "loopback"}]})
         checks.append(("unknown channel is rejected", started.get("results", [{}])[0].get("ok") is False))
 
-        status, failed = call(base, "/channels/start", {"channels": [{"channel": "game", "source": "input:9999"}]})
+        status, failed = call(base, "/channels/start", {"channels": [{"channel": "game", "source": "9999", "enabled": True}]})
         result = (failed.get("results") or [{}])[0]
-        checks.append(("a missing device fails without crashing", result.get("ok") is False and bool(result.get("error"))))
-        checks.append(("process still alive after a bad device", child.poll() is None))
+        checks.append(("game rejects endpoint selectors without crashing", result.get("ok") is False and bool(result.get("error"))))
+        _, failed = call(base, "/channels/start", {"channel": "game", "source": "window", "enabled": True,
+                                                   "hwnd": "0x123", "pid": 456, "dll": "ignored.dll"})
+        result = (failed.get("results") or [{}])[0]
+        checks.append(("game fails closed without a Host-configured helper",
+                       result.get("phase") == "error" and "not configured by the Host" in result.get("error", "")))
+        checks.append(("process still alive after a rejected game start", child.poll() is None))
 
         _, events = call(base, "/events")
         checks.append(("events keeps the cursor and nextId", "nextId" in events and isinstance(events.get("events"), list)))
@@ -95,17 +101,33 @@ def main():
         _, after = call(base, "/channels")
         checks.append(("failed channel is not left running", all(not item["running"] for item in after.get("channels", []))))
 
-        # Synthetic channels: the whole channel machinery with no capture device.
+        # Source identity is rechecked before opening, per configured channel.
+        _, mismatch = call(base, "/channels/start", {"channels": [
+            {"channel": "player", "source": "synthetic", "deviceName": "other endpoint"},
+            {"channel": "desktop", "source": "synthetic", "enabled": False},
+        ]})
+        rejected, disabled = mismatch["results"]
+        checks.append(("name mismatch and disabled items have independent results",
+                       not rejected["ok"] and "device changed" in rejected["error"] and
+                       disabled == {"ok": True, "channel": "desktop", "enabled": False}))
+
+        # Synthetic channels: use real capture threads and deferred ASR, no devices.
+        call(base, "/asr/start", {"engine": "dsh-speech", "vadEngine": "energy"})
         _, started_syn = call(base, "/channels/start", {"channels": [
             {"channel": "game", "source": "synthetic"},
-            {"channel": "desktop", "source": "synthetic"},
+            {"channel": "desktop", "source": "synthetic", "deviceName": " synthetic "},
+            {"channel": "player", "source": "synthetic"},
         ]})
         time.sleep(2.2)
         _, running = call(base, "/channels")
         state_by_name = {item["channel"]: item for item in running.get("channels", [])}
-        checks.append(("two synthetic channels run at once",
-                       state_by_name.get("game", {}).get("running") is True and
-                       state_by_name.get("desktop", {}).get("running") is True))
+        checks.append(("three synthetic channels run at once",
+                       started_syn["ok"] and all(state_by_name[name]["running"] and
+                                                 state_by_name[name]["device"]["name"] == "synthetic"
+                                                 for name in ("game", "desktop", "player"))))
+        checks.append(("each active channel exposes its own level", all(
+            isinstance(state_by_name[name].get("level", {}).get("db"), (int, float)) for name in ("game", "desktop", "player")
+        )))
         _, ev = call(base, "/events?since=0")
         events = ev.get("events", [])
         checks.append(("synthetic events carry their channel",
@@ -114,27 +136,36 @@ def main():
         checks.append(("event ids are unique and increasing",
                        ids == sorted(ids) and len(set(ids)) == len(ids)))
         labels = {item.get("channel") for item in events}
-        checks.append(("both channels produced events", {"game", "desktop"}.issubset(labels)))
+        checks.append(("all channels produced labeled events", labels == {"game", "desktop", "player"}))
+        _, deferred = call(base, "/asr/segments?since=0")
+        rows = deferred["segments"]
+        checks.append(("all synthetic lanes feed deferred ASR with capture timestamps",
+                       {row["channel"] for row in rows} == labels and
+                       all(row["t"] == row["captureStartMs"] < row["captureEndMs"] for row in rows)))
+        cursor = max(row["id"] for row in rows) if rows else 0
         call(base, "/channels/stop", {"channels": ["desktop"]})
         _, after_stop = call(base, "/channels")
         left = {item["channel"]: item["running"] for item in after_stop.get("channels", [])}
         checks.append(("stopping one channel leaves the other running",
                        left.get("game") is True and left.get("desktop") is False))
-        call(base, "/channels/stop", {"channels": []})
+        call(base, "/channels/stop", {})
+        _, cleared = call(base, "/asr/segments?since=0")
+        checks.append(("stop discards queued and buffered results of stopped channels", not cleared["segments"]))
 
-        # The Host still starts capture through the legacy /start by default, so
-        # that path deserves the same synthetic run as the channel API.
+        # Legacy /start remains available and shares the monotonic cursor.
         _, legacy_started = call(base, "/start", {"device": "synthetic", "soundTags": False})
-        time.sleep(1.6)
+        time.sleep(2.2)
         _, legacy_events = call(base, "/events?since=0")
         legacy_list = legacy_events.get("events", [])
         checks.append(("legacy path runs with the synthetic source",
                        legacy_started.get("ok") is True and legacy_events.get("running") is True))
-        # The channel registry keeps its stopped channels' events, so the merged
-        # list also holds earlier desktop rows; what matters is that this run
-        # published game lines of its own.
-        checks.append(("legacy events are published with the game channel",
-                       any(item.get("channel") == "game" for item in legacy_list)))
+        checks.append(("legacy events are published only as game, with fresh global ids",
+                       legacy_list and all(item["channel"] == "game" and item["id"] > max(ids)
+                                           for item in legacy_list)))
+        _, resumed = call(base, "/asr/segments?since=%d" % cursor)
+        checks.append(("ASR cursor advances over capture generations",
+                       resumed["segments"] and all(row["channel"] == "game" and row["id"] > cursor
+                                                   for row in resumed["segments"])))
         _, stopped = call(base, "/stop", {})
         time.sleep(0.3)
         _, after_legacy_stop = call(base, "/health")

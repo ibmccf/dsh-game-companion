@@ -1,8 +1,71 @@
-# 三通道音频（阶段 A）
+# 三通道音频
 
-> 默认关闭；`audioChannels` 留空时行为与旧版一致
+## 当前配置（P0–P3）
 
-## 1. 批次与落点
+在 **肥鱼实况 → 声音与转写 → 音频通道** 选择音源、启用需要的通道，再点 **保存**。盯屏关闭时不会启动音频采集。「关闭所有音频通道」先修改表单，保存后应用；如果只需立即停止采集，可直接关闭侧栏的盯屏。
+
+| 通道 | 设备与启用方式 | 可用范围 |
+|---|---|---|
+| 游戏 `game` | 选「跟随盯屏窗口」并启用、确认；或把游戏独立输出到虚拟线缆，在此选择对应的具体录音设备、启用并确认。窗口音源须匹配到实际盯屏窗口；具体设备缺失或同名时须重新选择。不支持系统回环或系统默认输入，也不会自动匹配虚拟设备或退回桌面混音。 | 只有经确认并实际采集到的游戏音频可以作为剧情素材；仍要通过回声、置信度等证据筛选。 |
+| 桌面 `desktop` | 默认候选设备为系统回环，也可选具体输出。首次保存通道设置前，未配置的新安装不采音。 | 电平、标签和转写用于诊断，不进入剧情事实、线索或惊吓判断。 |
+| 玩家 `player` | 默认关闭；手动启用后可用系统默认输入或具体麦克风。 | 用于玩家交互，不作为剧情来源。没有回声消除；可录到对话、游戏外放和桌宠朗读。 |
+
+**远端的话音片段默认不发送。** 使用 DeepSeek 云端 ASR 或 `http-api`（包括本机 HTTP 地址），还要逐路勾选「允许此通道发送语音到远端 ASR」。该授权适用于当前所选的远端引擎/地址，更换服务前需重新核对。更换音源或关闭该路会清除授权；游戏路线还会清除已确认状态。切换 ASR 引擎后重新开启盯屏，撤回授权并保存后不再提交该路的新片段。云端 ASR 的音频授权不同于 DSH 会话发送文字/图片或字幕 OCR 的设置。
+
+**旧配置。** 未配置 `audioChannels` 时，旧 `audioSource` 的桌面回环/能解析为现有输出设备的选择只作为未验证的桌面诊断，不作剧情、也不授权上传；旧麦克风不自动启动。旧 `trustAudioSource` 不能把任何音源升级为可信游戏音频。编辑并保存任一音频通道，或关闭全部并保存，即改用显式多路配置；保存其他表单项目不会触发迁移。
+
+**配置字段。** `audioChannels` 仍是序列化 JSON 字符串，而不是 profile 中的原生数组。每项有 `channel`、`source`、`enabled`，可含 `deviceName`、`confirmed`、`allowCloud` 和原有的去重权重 `weight`。`source: "window"` 仅适用于 `game`，须 `enabled: true` 及 `confirmed: true`，不填写 `deviceName` 或 PID。数字设备索引用字符串；具体设备还需保存 `deviceName`，在正确的输入/输出分类内唯一匹配。游戏通道关闭时可不填音源；全部关闭也可用显式 `[]`。窗口音源示例（未授权远端）：
+
+```json
+[
+  {"channel":"game","source":"window","enabled":true,"confirmed":true,"allowCloud":false},
+  {"channel":"desktop","source":"loopback","enabled":true,"allowCloud":false},
+  {"channel":"player","source":"default","enabled":false,"allowCloud":false}
+]
+```
+
+具体设备的游戏条目则形如 `{"channel":"game","source":"7","deviceName":"Game Cable","enabled":true,"confirmed":true,"allowCloud":false}`；索引和名称以本机设备列表为准。
+
+配置页的「已保存配置的路由」是计划，不是运行状态；「当前采集路由」及每路电平来自 Host 的实际采集，等待目标、缺组件或启动失败时会显示对应状态。不能单凭电平证明隔离。`game_speech status` 显示转写与各路队列丢弃计数；`game_events` 默认保留所有带来源的事件，按采集时间展示。可选 `foldAudioDuplicates: true` 只在本次读取折叠桌面/游戏的相似转写，不修改记录，也不合并玩家语音。
+
+### Windows / 跟随盯屏窗口（P3）
+
+1. 在 **画面与字幕 → 采集范围** 选「窗口区域」或「指定窗口（WGC）」，配置 **窗口目标**。全屏模式可以保存窗口音源，但不会采到游戏声音。仅填写标题或进程名还不够：盯屏必须实际匹配到目标窗口并由 Host 验证。
+2. 在 **声音与转写 → 游戏音频** 选择「跟随盯屏窗口」，启用并确认；想使用远端 ASR 时再授权该路。确认和远端授权适用于盯屏匹配到的目标，切换目标前请重新核对。保存后打开盯屏；若修改了采集范围或窗口目标，保存并重新开启盯屏。
+3. Windows 的 WASAPI 进程回环捕获的是**目标窗口所属进程及其子进程**，不是窗口内某个矩形或指定标签页；共享进程树的其他窗口、标签页也可能混入，同一浏览器不保证单标签页隔离。如果不能确认进程树中的声音适合作为目标游戏音频，请关闭游戏通道，或手动配置独立设备。没有自动回退。
+
+**手动安装本地助手。** 需要 Windows 支持 WASAPI 进程回环及可在 Host 环境运行的 `dotnet`（.NET 8 运行时；自行构建时用 .NET 8 SDK）。可从插件源码目录执行：
+
+```powershell
+npm run build:window-audio
+# 没有 npm 时，可直接执行等效命令：
+# dotnet publish .\tools\window-audio-probe -c Release --no-self-contained -p:UseAppHost=false -o .\audio\window-audio-helper
+# 或只在源码树构建（Release）
+dotnet build -c Release .\tools\window-audio-probe
+```
+
+第一个命令将助手构建到插件运行目录 `audio/window-audio-helper/`；第二个命令在源码树产生 `tools/window-audio-probe/bin/Release/net8.0/WindowAudioProbe.dll`。Host 优先查找插件的固定路径 `audio/window-audio-helper/WindowAudioProbe.dll`，本地源码运行还可使用上述 `tools/` 输出。若助手位于其他目录，**在启动 Host 前**设置它继承的 `DSH_GAME_COMPANION_WINDOW_AUDIO_HELPER` 为 DLL 的绝对路径，例如：
+
+```powershell
+$env:DSH_GAME_COMPANION_WINDOW_AUDIO_HELPER = 'C:\tools\window-audio\WindowAudioProbe.dll'
+# 从当前环境启动 DSH Host；已运行的 Host 需重启才能读取此环境变量。
+```
+
+环境变量覆盖固定查找路径；指定路径无效不会改用其他副本。移动助手时保留同目录构建产物（含 `.runtimeconfig.json` 和 `.deps.json`）。插件不自动构建、安装或下载助手；不依赖 OBS 或虚拟声卡。
+
+**验证窗口路由。** 可参照[探针复测步骤](<../tools/window-audio-probe/README.md#三组复测>)，在已配置的窗口路线中观察游戏与桌面电平，并另验目标关闭或组件缺失时游戏路停止、桌面路不接管，以及关闭盯屏后采集停止。
+
+### Windows / 虚拟线缆接线验证
+
+1. 只给目标游戏选虚拟线缆播放端（VB-CABLE 为 `CABLE Input`）；桌宠及其他应用保持走实体扬声器或耳机。不要把虚拟线缆设为系统默认输出。
+2. 设置里把 `game` 指向虚拟线缆录音端（`CABLE Output`）。把同一录音端监听到实际耳机或扬声器，再把 `desktop` 指向该实体设备的回环；否则桌面混音和玩家听到的声音可能都少了游戏。
+3. 戴耳机分别用游戏、桌宠、物理麦克风播放/说三句不同的话。时间线应显示：游戏句 → 游戏和桌面；桌宠句 → 仅桌面；玩家句 → 仅玩家。随后停掉游戏专用设备，确认桌面仍工作且不接管游戏路。关闭盯屏，确认电平和新事件停止。
+
+没有麦克风 AEC；使用虚拟线缆时，真实声卡串路、监听和延时仍需按此清单验收。
+
+## 阶段 A 历史记录（以下行为非当前配置说明）
+
+### 1. 批次与落点
 
 | 批次 | 做了什么 | 落点 |
 |---|---|---|

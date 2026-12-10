@@ -5,14 +5,15 @@ The plugin talks to the sidecar, the sidecar talks to a backend. Swapping engine
 is a configuration change, not a code change:
 
   engine "faster-whisper"  -> local CTranslate2 model (default)
-  engine "qwen3-asr"       -> local Qwen3-ASR (reserved, weights not installed yet)
+  engine "qwen3-asr"       -> local Qwen3-ASR-0.6B (PyTorch)
   engine "http-api"        -> any OpenAI-compatible /v1/audio/transcriptions endpoint
   engine "dsh-speech"      -> deferred: the sidecar only cuts and tags the utterance,
                               the plugin host transcribes it with the Host's own
                               SenseVoice service (see asr_runtime.AsrRuntime)
+  engine "deepseek-asr"   -> deferred: the plugin host calls the official DeepSeek ASR API
 
 Every backend implements `transcribe(pcm_float32_16k) -> {"text", "language", "ms"}`.
-"dsh-speech" has no Python backend on purpose: its WAV is handed to the Host, and
+Deferred engines have no Python backend on purpose: their WAV is handed to the Host, and
 `create_backend()` refuses it so a misconfiguration fails loudly instead of
 silently transcribing with the wrong engine.
 The speech gate below is backend-independent: `SileroGate` decides what counts as
@@ -85,11 +86,16 @@ class SileroGate:
         self.vad.reset()
 
     def feed(self, pcm):
-        """Feed 16 kHz mono float32; return completed utterances as arrays."""
+        """Compatibility API returning samples without their stream positions."""
+        return [samples for _, samples in self.feed_positioned(pcm)]
+
+    def feed_positioned(self, pcm):
+        """Return (stream sample offset, PCM) for each completed utterance."""
         self.vad.accept_waveform(np.asarray(pcm, dtype=np.float32))
         done = []
         while not self.vad.empty():
-            done.append(np.asarray(self.vad.front.samples, dtype=np.float32))
+            segment = self.vad.front
+            done.append((int(segment.start), np.array(segment.samples, dtype=np.float32, copy=True)))
             self.vad.pop()
         return done
 
@@ -112,19 +118,28 @@ class Segmenter:
         self.current = []
         self.silence_run = 0
         self.active = False
+        self.offset = 0
+        self.start = 0
+        self.tail = np.empty(0, dtype=np.float32)
 
     def feed(self, pcm):
-        """Feed 16 kHz mono float32; return completed utterances as arrays."""
-        block_frames = max(1, int(0.02 * SAMPLE_RATE))  # 20 ms hops
+        """Compatibility API returning samples without their stream positions."""
+        return [samples for _, samples in self.feed_positioned(pcm)]
+
+    def feed_positioned(self, pcm):
+        """Return (stream sample offset, PCM), retaining partial 20 ms hops."""
+        block_frames = int(0.02 * SAMPLE_RATE)
+        pcm = np.concatenate([self.tail, pcm]) if self.tail.size else pcm
+        end = len(pcm) - len(pcm) % block_frames
         done = []
-        for offset in range(0, len(pcm), block_frames):
+        for offset in range(0, end, block_frames):
             hop = pcm[offset:offset + block_frames]
-            if len(hop) < block_frames // 2:
-                break
             rms = float(np.sqrt(np.mean(hop.astype(np.float32) ** 2)) + 1e-9)
             db = 20.0 * np.log10(rms)
             speech = db >= self.threshold_db
             if speech:
+                if not self.active:
+                    self.start = self.offset + offset
                 self.active = True
                 self.silence_run = 0
                 self.current.append(hop.astype(np.float32))
@@ -136,6 +151,8 @@ class Segmenter:
                         done.append(self._flush())
             if self.active and len(self.current) >= self.max_frames:
                 done.append(self._flush())
+        self.offset += end
+        self.tail = pcm[end:].copy()
         return [segment for segment in done if segment is not None]
 
     def _flush(self):
@@ -146,7 +163,7 @@ class Segmenter:
         self.silence_run = 0
         if segment is None or frames < self.min_frames:
             return None
-        return segment
+        return self.start, segment
 
 
 class FasterWhisperBackend:
@@ -207,6 +224,54 @@ class FasterWhisperBackend:
             "language": getattr(info, "language", "") or "",
             "confidence": round(max(0.0, min(1.0, confidence)), 4),
             "ms": int((time.time() - started) * 1000),
+        }
+
+
+class Qwen3AsrBackend:
+    """Local, utterance-based Qwen3-ASR via the official Transformers wrapper."""
+
+    name = "qwen3-asr"
+    languages = {"zh": "Chinese", "en": "English", "yue": "Cantonese", "ja": "Japanese", "ko": "Korean"}
+
+    def __init__(self, model, device="cpu", language=None, hotwords=None):
+        if device not in ("cpu", "cuda"):
+            raise ValueError("Qwen3-ASR device must be cpu or cuda")
+        if not os.path.isfile(os.path.join(model, "config.json")):
+            raise FileNotFoundError(f"Qwen3-ASR model not found: {model}; see docs/INSTALL.md")
+        started = time.perf_counter()
+        try:
+            import torch
+            from qwen_asr import Qwen3ASRModel
+        except (ImportError, OSError) as exc:
+            raise RuntimeError(f"Qwen3-ASR Python dependencies unavailable; see docs/INSTALL.md ({exc})") from exc
+        if device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("Qwen3-ASR CUDA unavailable: install CUDA-enabled PyTorch or select CPU")
+        # Keep background CPU inference from using every core while the game runs.
+        if device == "cpu":
+            torch.set_num_threads(min(4, torch.get_num_threads()))
+        self.model = Qwen3ASRModel.from_pretrained(
+            model,
+            dtype=torch.float16 if device == "cuda" else torch.float32,
+            device_map="cuda:0" if device == "cuda" else "cpu",
+            local_files_only=True,
+            max_inference_batch_size=1,
+            max_new_tokens=256,
+        )
+        raw_language = (language or "").strip()
+        self.language = None if raw_language.lower() in ("", "auto") else self.languages.get(raw_language.lower(), raw_language)
+        self.context = "、".join(hotwords or [])
+        self.load_ms = int((time.perf_counter() - started) * 1000)
+
+    def transcribe(self, pcm):
+        started = time.perf_counter()
+        result, = self.model.transcribe(
+            audio=(pcm, SAMPLE_RATE), language=self.language, context=self.context,
+        )
+        # The Qwen wrapper reports text and language, not a confidence score.
+        return {
+            "text": (result.text or "").strip(),
+            "language": result.language or "",
+            "ms": int((time.perf_counter() - started) * 1000),
         }
 
 
@@ -337,13 +402,17 @@ def create_backend(config):
             api_key_env=(config.get("apiKeyEnv") or "").strip(),
         )
     if engine == "qwen3-asr":
-        raise ValueError(
-            "qwen3-asr backend is reserved but its weights are not installed; "
-            "install PyTorch + qwen-asr and implement Qwen3AsrBackend, or pick faster-whisper/http-api"
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        model = str(config.get("model") or "").strip()
+        return Qwen3AsrBackend(
+            model=model or os.path.join(root, "asr", "models", "Qwen3-ASR-0.6B"),
+            device=str(config.get("device") or "cpu").strip().lower(),
+            language=language,
+            hotwords=hotwords,
         )
-    if engine == "dsh-speech":
+    if engine in ("dsh-speech", "deepseek-asr"):
         raise ValueError(
-            "dsh-speech is transcribed by the plugin host (DSH SenseVoice), not by this sidecar; "
+            f"{engine} is transcribed by the plugin host, not by this sidecar; "
             "the sidecar should only cut and tag utterances for it"
         )
     raise ValueError(f"unknown ASR engine: {engine}")

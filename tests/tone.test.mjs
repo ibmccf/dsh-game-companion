@@ -92,6 +92,31 @@ test('lines about death, grief or blood are never given a playful particle', () 
   }
 })
 
+test('the two guards can be released one at a time, and stay on by default', () => {
+  // 引号/数字这一道：默认挡，guardSpans:false 放行（代码块和链接永远挡）。
+  const quoted = '她说「我们一起走吧」'
+  assert.equal(canTakeParticle('「我们一起走吧」'), false, '默认整句不动')
+  assert.equal(canTakeParticle('「我们一起走吧」', { guardSpans: false }), true, '关掉后可以挂')
+  assert.equal(canTakeParticle('看这个 https://example.com', { guardSpans: false }), false, '链接永远是硬禁区')
+  assert.equal(canTakeParticle('用 `toneLine` 试试', { guardSpans: false }), false, '行内代码永远是硬禁区')
+
+  let released = 0
+  for (let seed = 0; seed < 80; seed += 1) {
+    if (toneLine(quoted, { seed, strength: 'normal', limit: 120, guardSpans: false }) !== quoted) released += 1
+    assert.equal(toneLine(quoted, { seed, strength: 'normal', limit: 120 }), quoted, '默认 guardSpans 保持整句不动')
+  }
+  assert.ok(released > 0, 'guardSpans:false 时至少有一个 seed 能挂上尾巴')
+
+  // 沉重词这一道：默认挡，guardSerious:false 放行。
+  const serious = '他说对不起，然后就走了'
+  let seriousReleased = 0
+  for (let seed = 0; seed < 80; seed += 1) {
+    if (toneLine(serious, { seed, strength: 'normal', limit: 120, guardSerious: false }) !== serious) seriousReleased += 1
+    assert.equal(toneLine(serious, { seed, strength: 'normal', limit: 120 }), serious, '默认 guardSerious 保持整句不动')
+  }
+  assert.ok(seriousReleased > 0, 'guardSerious:false 时至少有一个 seed 能挂上尾巴')
+})
+
 test('splitSentences keeps every separator in place', () => {
   assert.deepEqual(splitSentences('先这样。再等等！'), [{ body: '先这样', sep: '。' }, { body: '再等等', sep: '！' }])
   assert.deepEqual(splitSentences('没有标点'), [{ body: '没有标点', sep: '' }])

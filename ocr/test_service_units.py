@@ -41,7 +41,8 @@ def test_grid_layout():
     sheet = service.compose_grid(images)
     assert sheet.shape[0] == 180 and sheet.shape[1] == 480, sheet.shape  # 2 rows x 3 cols
     assert int(sheet[0, 0, 0]) == 0
-    assert int(sheet[0, 160, 0]) == 10
+    assert int(sheet[0, 160, 0]) == 200  # vertical seam at the cell boundary
+    assert int(sheet[0, 161, 0]) == 10
     print("grid layout OK")
 
 

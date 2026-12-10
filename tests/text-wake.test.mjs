@@ -1,12 +1,4 @@
-/**
- * Text/line-driven wake scoring.
- *
- * Every positive case below is a line this plugin actually read during the
- * 2026-12-07 《星期一》 session; the negative cases are the bilibili chrome and
- * the fragments that were in the same OCR stream. The 89-second confession in
- * that run produced exactly one picture wake and no text wake, which is the bug
- * this module exists to close.
- */
+/** Text-driven wake scoring for dialogue, clues, player chrome and noise. */
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -25,13 +17,13 @@ import { chooseNotice, noticePriority, textWakeAllowed } from '../lib/overlay.js
 
 const THRESHOLD = TEXT_WAKE_DEFAULTS.minScore
 
-test('story lines from the missing 89 seconds clear the default threshold', () => {
+test('substantive story dialogue clears the default threshold', () => {
   const lines = [
-    '把遗书印在镜子里看着下面的钥匙',
-    '是的 我只是、我只是太寂寞了一直都是一个人我很孤单',
-    '肚子里有了孩子但是我被男朋友抛弃了',
-    '因此我遗弃了他 上吊死了 我对不起我的父母',
-    '那总算有人发现我了 我想向你道谢 然后和这个世界告别',
+    '钥匙在镜子后面，密码却写在夹层里的旧日记上。',
+    '其实我一个人守着灯塔太久了，难免有些孤单和寂寞。',
+    '孩子出生那晚，我才知道她以前一直瞒着我这个秘密。',
+    '对不起，我以前不敢承认真相，害得你一直痛苦。',
+    '我想向带我回来的朋友道谢，再和旧城的家人告别。',
   ]
   for (const line of lines) {
     const { score, skip } = scoreTextWake({ text: line, source: 'asr', emotion: 'sad' })
@@ -49,13 +41,13 @@ test('the cipher row from the letter table is a clue, not prose', () => {
 test('chrome, fragments and counters never wake anybody', () => {
   const bad = [
     'bilibili',
-    'Pilokio的个人空间',
+    '示例创作者的个人空间',
     '验证你的身份',
-    'https://www.bilibili.com/video/BV1nt3jzb',
+    'https://example.invalid/watch/demo',
     '已关闭弹幕',
-    '日记11',
-    '要阅读哪本日记本？',
-    '我爱你',
+    '日记07',
+    '要阅读哪份日记？',
+    '别担心',
     '对不起',
     '结束',
     '继续',
@@ -107,14 +99,14 @@ test('merging keeps the newest lines and drops adjacent repeats', () => {
 
 test('the composed prompt is a data prefix, not a contract rewrite', () => {
   const { text, lines } = composeTextWake({
-    lines: [{ text: '我把他给杀了', at: 1000 }, { text: '那么再见了', at: 2000 }],
-    clock: (at) => (at === 1000 ? '16:45:36' : '16:46:09'),
+    lines: [{ text: '我找到铜铃了', at: 1000 }, { text: '风停后再出门', at: 2000 }],
+    clock: (at) => (at === 1000 ? '00:00:01' : '00:00:02'),
     source: 'asr',
   })
   assert.equal(lines, 2)
-  assert.ok(text.startsWith('[字幕新信息] 16:45:36–16:46:09'))
-  assert.ok(text.includes('我把他给杀了'))
-  assert.ok(text.includes('再见了'))
+  assert.ok(text.startsWith('[字幕新信息] 00:00:01–00:00:02'))
+  assert.ok(text.includes('我找到铜铃了'))
+  assert.ok(text.includes('风停后再出门'))
   assert.ok(text.includes('只回一句'))
 })
 
@@ -140,6 +132,6 @@ test('a text wake ranks as a wake in the notice ladder', () => {
 
 test('effectiveChars counts content, not punctuation', () => {
   assert.equal(effectiveChars('……！！'), 0)
-  assert.equal(effectiveChars('星期一，再见。'), 5)
+  assert.equal(effectiveChars('给港口，开灯。'), 5)
   assert.equal(storyHits('对他道谢，然后告别'), 2)
 })

@@ -314,3 +314,11 @@ test('the dsh-pet key keeps the sanitized base endpoint', () => {
     'dsh-pet@http://127.0.0.1:62143',
   )
 })
+
+test('the in-process fish-withu pet gets one stable local bucket', () => {
+  // No URL and no port: the pet is a service in this process, so an empty or
+  // leftover endpoint must not split its backoff bucket into 'unknown'.
+  assert.equal(deliveryEndpointKey({ kind: 'fish-withu' }), 'fish-withu@local')
+  assert.equal(deliveryEndpointKey({ kind: 'fish-withu', endpoint: 'http://127.0.0.1:1' }), 'fish-withu@local')
+  assert.equal(deliveryEndpointKey({ kind: 'Fish-WithU' }), 'fish-withu@local')
+})

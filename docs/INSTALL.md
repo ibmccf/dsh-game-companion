@@ -48,7 +48,29 @@ ocr\venv\Scripts\python.exe ocr\test_ocr.py
 配置页里 `ocrEngine` 选 `rapidocr`（默认端口 8765）。不想装 Python 的话，把 `ocrEngine` 换成
 `windows`，走系统自带 OCR，零安装、识别率略低。
 
-## 2. 语音转写 sidecar
+### 高精度 OCR（可选）
+
+在插件目录运行以下命令，下载并核对 RapidAI 发布的 PP-OCRv6 Medium ONNX 识别权重（约 77 MB）。下载后推理完全在本机 CPU，不与 ASR 抢显存。
+
+```powershell
+ocr\venv\Scripts\python.exe ocr\setup_high_model.py
+```
+
+在 **肥鱼实况 → 字幕识别** 选择 **RapidOCR → OCR 识别精度 → 高精度 OCR**，保存并重新开关盯屏。标准档保留原有 Small 检测 + Small 识别；高精度档沿用 Small 检测，仅切换 Medium 识别。加载失败会在环境自检显示，不会悄悄降成标准档。
+
+### Xiaomi-OCR-0（可选，实时字幕）
+
+在目标电脑安装并启动 [Ollama](https://ollama.com/download)（建议 0.35.0 或更新版本），在普通 PowerShell 预下载约 1.8 GB 的[实验 BF16 模型](https://ollama.com/longwayxu/xiaomi-ocr-0:bf16)：
+
+```powershell
+ollama pull longwayxu/xiaomi-ocr-0:bf16
+```
+
+在 **肥鱼实况 → 画面与字幕 → 字幕识别 → 识别引擎** 选择 **Xiaomi OCR（本机 Ollama）**。插件只连接 `127.0.0.1`，端口默认 `11434`；不自动下载权重，也不往远程服务上传字幕截图。保存后重新开关盯屏；在「环境自检」检查 Ollama 和模型是否可用。推理实际使用 CPU、GPU 或混合卸载由 Ollama 决定，可在推理后用 `ollama ps` 查看。
+
+自动识别用已有的字幕带裁剪，一次只处理一张新图，不积压旧帧；繁忙时可能漏过很短的字幕。尝试从 8 GB 显存的电脑上单独跑起，再测与游戏、CUDA ASR 同时运行的显存和延迟。输出是生成式文本，只作字幕/对话上下文，不自动校正 ASR 或写入线索；解谜区域 OCR 和 HUD 仍用 RapidOCR。[小米 Ollama 兼容说明](https://github.com/xiaomi-research/Xiaomi-OCR-0/blob/main/OLLAMA.md)
+
+## 2. 语音转写 sidecar（faster-whisper）
 
 ```powershell
 python -m venv asr/venv
@@ -71,6 +93,42 @@ huggingface-cli download mobiuslabsgmbh/faster-whisper-large-v3-turbo --local-di
 ```
 
 也可以用任意同格式的小模型，把 `asrModel` 指向那个目录即可。
+
+### 可选：本地 Qwen3-ASR-0.6B
+
+这是一项额外的转写引擎，不替换 Whisper。建议用 Windows x64 CPython 3.12、新建独立环境，不要把 PyTorch 装进 Whisper 的 venv。下面以 CPU 和当前用户的本地应用数据目录为例；仅权重约 1.88 GB，建议目标盘预留至少 6 GB。若要用 CUDA，请按 [PyTorch 安装页](https://pytorch.org/get-started/locally/) 安装与你的驱动匹配的 CUDA 版 PyTorch，替换下面的 CPU 安装命令。
+
+先安装 [Windows x64 CPython 3.12](https://www.python.org/downloads/release/python-31210/)（`py -3.12 --version` 应能找到它），再从普通 PowerShell 在插件目录执行：
+
+```powershell
+$root = Join-Path $env:LOCALAPPDATA 'dsh-qwen-asr'
+$tmp = New-Item -ItemType Directory -Path "$root\tmp" -Force
+$env:TEMP = $tmp.FullName
+$env:TMP = $tmp.FullName
+py -3.12 -m venv "$root\venv"
+$python = "$root\venv\Scripts\python.exe"
+& $python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
+& $python -m pip install --no-cache-dir -r docs/requirements-qwen-asr.txt
+$env:HF_HOME = "$root\hf-cache"
+& "$root\venv\Scripts\hf.exe" download Qwen/Qwen3-ASR-0.6B --local-dir "$root\Qwen3-ASR-0.6B"
+```
+
+在 **肥鱼实况 → 语音转写 → 转写引擎** 选择 **本地 Qwen3-ASR-0.6B**，运行设备先选 CPU，填写上面的 Python 可执行文件和模型目录，保存后重新开关盯屏。也可把运行时和模型放到插件内的 `asr/qwen-venv` 和 `asr/models/Qwen3-ASR-0.6B`，此时两个路径可留空。在「自检」或 `game_speech status` 查看模型加载及转写状态。模型预先下载，转写不联网；热词作为提示传入，不输出逐句置信度。
+
+#### 给已安装的 Qwen 启用 NVIDIA CUDA
+
+无需重新下载权重，也无需修改 faster-whisper。以下以支持 CUDA 12.8 的 NVIDIA 驱动为例；Windows CUDA 版 PyTorch 下载约 3.46 GB，安装时还需额外磁盘空间。使用普通 PowerShell：
+
+```powershell
+$root = Join-Path $env:LOCALAPPDATA 'dsh-qwen-asr'
+$env:TEMP = "$root\tmp"
+$env:TMP = $env:TEMP
+$python = "$root\venv\Scripts\python.exe"
+& $python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu128 'torch==2.8.0+cu128'
+& $python -c "import torch; assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0)); print(torch.ones(1, device='cuda').item())"
+```
+
+验证成功后，把 **Qwen 运行设备** 改成 **CUDA**，保存并重新开关盯屏。CUDA 版 PyTorch 也可以跑 CPU；如果模型加载时显存不足，关闭占显存的应用重试，或直接把设置改回 CPU，不用重装 PyTorch。
 
 ### 听觉标签（可选，推荐）
 

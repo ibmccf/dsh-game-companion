@@ -1,5 +1,5 @@
 /**
- * The 2026-12-08 tiered wavelength: a question, a startled line and a self-ask
+ * In tiered scoring, a question, a startled line and a self-ask
  * must each be able to wake the companion on their own, and the three must be
  * able to jump the normal wake gap.
  */
@@ -57,7 +57,7 @@ test('classify separates the three beats', () => {
 })
 
 test('chrome and menus still score nothing', () => {
-  const url = scoreTextWake({ ...base, text: 'https://www.bilibili.com/video/BV117efzyEaA/' })
+  const url = scoreTextWake({ ...base, text: 'https://example.invalid/watch/fixture/' })
   assert.equal(url.score, 0)
   assert.notEqual(url.skip, '', 'a url must be filtered, not scored')
   assert.equal(scoreTextWake({ ...base, text: 'START' }).score, 0)

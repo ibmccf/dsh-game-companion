@@ -4,10 +4,10 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { DEBRIEF_TEMPLATE as sheet } from '../lib/debrief.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const source = readFileSync(join(here, '..', 'index.js'), 'utf8')
-const sheet = readFileSync(join(here, '..', 'docs', '复盘提示词.md'), 'utf8')
 
 test('the plugin exposes game_debrief and reads the data layer', () => {
   assert.match(source, /name: 'game_debrief'/)

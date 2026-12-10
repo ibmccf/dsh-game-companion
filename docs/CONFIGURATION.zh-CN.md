@@ -97,19 +97,19 @@
 
 | 键 | UI 名称 | 默认 / 有效值 | 用途与建议 |
 |---|---|---|---|
-| `audioSource` | 音频输入 | 空（关闭）；loopback 或设备 | WASAPI loopback 抓系统播放声；也可选麦克风。刷新设备后重新选择。ASR 未开时音源不会产生文本。 |
+| `audioSource` | 旧版字段，配置页不再编辑 | 空；旧回环或设备 | 没有 `audioChannels` 时，旧回环或匹配到输出设备的选择仅作诊断，不是游戏音频，不允许远端 ASR；旧麦克风不自动开启。 |
 | `audioServicePort` | 音频侧车端口（隐藏键） | `8766` | 本机采集服务端口，仅在冲突时修改。端口范围为 `1024–65535`。 |
-| `trustAudioSource` | 使用此音源作为素材 | `false` | 关闭时音频仅作诊断/上下文，不单独作剧情事实、可信线索或惊吓证据。确认只录到目标声音再开。 |
-| `audioChannels` | 多通道（实验） | 空（旧单路模式）；JSON 数组 | 可定义 `game`、`desktop`、`player` 通道及 `source`、`enabled`、`weight`。例如 `[{"channel":"game","source":"loopback","weight":1},{"channel":"desktop","source":"loopback","weight":0.4}]`。player 麦克风默认关闭；没有虚拟声卡时 game 可能与 desktop 同源。 |
+| `trustAudioSource` | 旧版字段，配置页不再编辑 | `false` | 不能代替隔离设备和游戏通道的确认权限。 |
+| `audioChannels` | 音频通道 / 游戏音频 / 桌面音频 / 玩家麦克风 | 序列化 JSON 字符串；空表示未配置；`[]` 显式全关 | 每项有 `channel`、`source`、`enabled`，可含 `deviceName`、`confirmed`、`allowCloud`、`weight`。游戏必须选具体输入并确认；桌面默认候选是系统回环；玩家麦克风默认关闭；默认不允许远端 ASR。[示例及迁移说明](AUDIO-CHANNELS.md#当前配置p0p2) |
 | `asrPrerollMs` | 切句前预录（隐藏键） | `0` ms；Host `0–1000`，侧车预卷最多 200 ms | 保留句首前的音频。此版 Host 仅把该键传给 `dsh-speech` 路径，截掉首辅音时可试 100–200 ms。 |
 
-多通道启动要求“音频输入”留空且至少启用两个通道。当前源码还有启动门值问题，`startAudioCapture` 在检查多通道配置前就会因单路选择器为空返回，按界面提示留空时这条路径无法启动。日常先用一个明确的音源。若需逐路转写，以状态实际输出为准。[音频启动逻辑](../index.js#L7483)
+音频源不会因选择窗口而自动隔离。游戏通道需将目标游戏的音频单独路由到对应输入，确认后才可采集并作为剧情素材；桌面音频留作诊断，麦克风用于玩家交互。保存通道路由修改后，开启的盯屏会按新配置重新配置采集；盯屏关闭时不采集。配置页上的已保存路由不是电平或实际录音状态。
 
 ### 2.2 转写设置
 
 | 键 | UI 名称 | 默认 / 有效值 | 用途与建议 |
 |---|---|---|---|
-| `asrEngine` | 语音转写 / 转写引擎 | schema `''`（关闭）；`faster-whisper`/`http-api`/`dsh-speech` | 三种引擎能力和资源参见模型章节。切换引擎后须重新开关盯屏。profile 示例将其设为 faster-whisper。 |
+| `asrEngine` | 语音转写 / 转写引擎 | schema `''`（关闭）；`faster-whisper`/`qwen3-asr`/`http-api`/`deepseek-asr`/`dsh-speech` | 引擎能力和资源参见模型章节。切换引擎后须重新开关盯屏；远端引擎还需对每个通道单独授权。 |
 | `asrModel` | 模型路径 | 空 | Whisper 留空时使用插件约定的本机 large-v3-turbo 权重目录，可填其他 CTranslate2 路径或上游支持的型号。HTTP 档隐藏此控件，读取同一键作为请求的 `model`，留空发送 `whisper-1`。切换引擎前核对旧值。 |
 | `asrDevice` / `asrComputeType` | 运行设备 / 计算类型 | `cuda` / `int8_float16`；UI 计算类型 `int8_float16`、`int8`、`float16` | NVIDIA 先选 CUDA + `int8_float16`，追求 FP16 可在显存充足时选 `float16`。CPU 需同时改为 `int8`。 |
 | `asrLanguage` | 语言 | `zh` | Whisper/HTTP 可指定语言或留空自动；DSH SenseVoice 接受 `auto/zh/en/yue/ja/ko`，不翻译，日语台词填 `ja`。 |
@@ -290,9 +290,9 @@ SenseVoice、CED、Silero 属于听觉辅助模型：缺失时分别只关闭情
 
 官方来源分别是 [Silero VAD](https://github.com/snakers4/silero-vad)、[SenseVoice](https://github.com/FunAudioLLM/SenseVoice)/[sherpa-onnx 导出](https://k2-fsa.github.io/sherpa/onnx/sense-voice/export.html)、[CED 原项目](https://github.com/RicherMans/CED) 以及 [sherpa-onnx CED audio-tagging example](https://github.com/k2-fsa/sherpa/blob/master/docs/source/onnx/javascript-api/examples/audio_tagging.rst)。本插件使用的 CED 包含 `class_labels_indices.csv` 和示例 wav；不要把示例音频计入生产模型包体。
 
-ASR 整改记录（[ASR 整改记录](ASR-REMEDIATION-RECORD.md#L21)）给出真实回放证据：339 条语音中水印候选 38 条全部拦下且真台词误伤 0；回声拦下 63 条（均值置信度 0.824），说明仅靠置信度不能去回声；A4 注入从 40 条降到 24 条，低于 0.55 的注入从 16 降到 0。以上是过滤链路实测，不是任一单模型的 WER。
+置信度不能单独判断桌宠回声；应同时检查音源和回声过滤。过滤通过率与转写模型的字错率是不同指标。
 
-### 5.5 OCR：RapidOCR 与 Windows OCR
+### 5.5 OCR：RapidOCR、Windows OCR 与 Xiaomi-OCR-0
 
 #### 5.5.1 RapidOCR（默认推荐的字幕 OCR）
 
@@ -300,7 +300,22 @@ ASR 整改记录（[ASR 整改记录](ASR-REMEDIATION-RECORD.md#L21)）给出真
 
 本机 RapidOCR 3.10.0 默认用 ONNX Runtime CPU。检测采用 PP-OCRv6 small（9.93 MB），识别采用 PP-OCRv6 small（21.23 MB），方向分类使用轻量中文分类权重（0.59 MB）。PaddleOCR 上游用 200 张通用与文档图测试端到端速度，PP-OCRv6 small 在 Xeon 8350C + ONNX Runtime 上为 **0.61 s/图**。同一文档的独立识别评测中，屏幕类准确率为 **79.7%**。本插件裁剪字幕与拼图批处理后的延迟和 RAM 峰值尚无同口径实测，默认 CPU 推理无需 GPU 显存。[PaddleOCR 官方基准](https://www.paddleocr.ai/latest/version3.x/algorithm/PP-OCRv6/PP-OCRv6.html)。
 
+RapidOCR 的「OCR 精度」可选标准（`ocrQuality: standard`，Small 检测 + Small 识别）或「高精度 OCR」（`ocrQuality: high`，Small 检测 + Medium 识别）。两档均为本地 ONNX Runtime CPU；高精度档只更换识别模型，并不直接改善检测框漏行。按[安装说明](INSTALL.md#高精度-ocr可选)预下载模型，保存后重新开关盯屏生效；可在「环境自检」查看实际档位和加载错误。Windows OCR 不使用此设置。
+
 插件每次最多把最近 3 秒的对话带竖拼后批量送 OCR；默认对话带为捕获高度的 55%–90%，因此 OCR 性能受图像宽度、批量帧数和字体大小影响。Windows OCR 是系统接口，零 Python/零模型下载，速度通常更快但识别率略低；本项目没有统一的两引擎准确率/延迟实测。
+
+#### 5.5.2 Xiaomi-OCR-0（可选实时字幕引擎）
+
+`ocrEngine: xiaomi-ocr` 使用 `ocrXiaomiPort`（默认 11434，范围 1024–65535）连接本机 Ollama，支持的模型固定为 `longwayxu/xiaomi-ocr-0:bf16`。不会将截图交给远程模型，不需要更改小 VLM 的设置。切换到或离开 Xiaomi、修改 Xiaomi 端口后，重新开关盯屏；关闭 OCR 则立即停止接收新字幕。
+
+此模式按画面变化读单张字幕裁剪，不使用 RapidOCR 拼图批量档位。结果仅作字幕上下文，不当成经过核对的事实，也不自动替换语音转写。初次安装和模型下载见[安装说明](INSTALL.md#xiaomi-ocr-0可选实时字幕)。
+
+#### 5.5.3 DeepSeek 云端识别（可选）
+
+两项分别选择，现有默认引擎不变。复用 DSH「设置 → 模型 → DeepSeek」里保存的官方 `DEEPSEEK_API_KEY`，不使用账号登录令牌，也不需要再粘贴一次密钥。保存后重新开关盯屏，在「环境自检」查看状态。
+
+- **语音转写 → 转写引擎 → DeepSeek 云端 ASR**（`asrEngine: deepseek-asr`）：本地音频侧车采音、切句；只将启用且明确允许远端 ASR 的通道里检测到的语音短片段送到[官方 ASR API](https://api-docs.deepseek.com/zh-cn/guides/asr)。`http-api` 同样需要逐路授权。DeepSeek ASR 非流式、语言自动识别，无手动语种、热词或置信度；按上传音频时长计费。回环和麦克风可能包含其他应用或真人对话，授权前请核对音源和接收方。
+- **字幕识别 → 识别引擎 → DeepSeek Flash**（`ocrEngine: deepseek-flash`）：盯屏时只发送字幕区域的裁图给 [Flash 视觉接口](https://api-docs.deepseek.com/zh-cn/guides/vision)，不是独立的 OCR API，按模型 token 计费。生成式转写仅用于字幕上下文，不用来修正 ASR 或坐实线索；解谜区域扫描及 HUD 识别仍走本地。
 
 ### 5.6 Ollama 可选视觉型号
 
@@ -369,7 +384,7 @@ DSH 官方实验语音 Bundle 默认是本地 SenseVoice Provider；官方架构
 
 #### 已有实测
 
-- ASR 真实回放与过滤：[ASR 整改记录](ASR-REMEDIATION-RECORD.md#L21)（339 条语音、水印/回声/低置信度注入指标）。
+- ASR 来源与过滤边界见[音频通道](AUDIO-CHANNELS.md)。
 - faster-whisper、SenseVoice 标签、CED、Ollama 热/冷推理：[插件实现与实测记录](DETAIL.md) 的音频与 build 46 小 VLM章节。
 - BGE 真实权重标定与延迟：[语义模型实测](SEMANTIC.md#L83)。
 - 当前权重文件大小：2026-12-08 对 `asr/models` 与 `embed/models` 的文件统计；发布前下载压缩包应另测。
@@ -455,9 +470,9 @@ DSH 官方实验语音 Bundle 默认是本地 SenseVoice Provider；官方架构
 
 | 准确键 | 中文 UI 名 | 真实默认值 / 有效取值 | 用途与可操作建议 |
 |---|---|---|---|
-| `petBackend` | 显示在哪 | `off`；有效 `off`、`dsh-pet`、`webhook`、`standalone` | 选择气泡出口；不开后端时仍可在聊天里收到回复，但不会发桌宠。先用 `dsh-pet`，自建 Live2D 用 `webhook`，独立应用用 `standalone`。 |
-| `petEndpoint` | 后端地址 | `''`；URL 字符串 | `dsh-pet`/`webhook` 的地址；空值自动用 Host `http://127.0.0.1:<Host端口>`，`standalone` 忽略。Webhook 必填完整 POST 地址。 |
-| `petName` | 宠物名称 | `main`；字符串 | `dsh-pet` 的 pet id；Webhook/独立桌宠忽略。 |
+| `petBackend` | 显示在哪 | `off`；有效 `off`、`dsh-pet`、`webhook`、`standalone`、`fish-withu` | 选择气泡出口；不开后端时仍可在聊天里收到回复，但不会发桌宠。先用 `dsh-pet`，自建 Live2D 用 `webhook`，独立应用用 `standalone`，鱼你一起用 `fish-withu`（同进程的 `dsh-fish-withu` 插件，无端口、无令牌）。 |
+| `petEndpoint` | 后端地址 | `''`；URL 字符串 | `dsh-pet`/`webhook` 的地址；空值自动用 Host `http://127.0.0.1:<Host端口>`，`standalone` 与 `fish-withu` 忽略。Webhook 必填完整 POST 地址。 |
+| `petName` | 宠物名称 | `main`；字符串 | `dsh-pet` 的 pet id；Webhook/独立桌宠/鱼你一起忽略。 |
 | `standalonePort` | 独立桌宠端口 | `17890`；运行时 `1024–65535` | 独立桌宠监听的本机端口；需与 standalone-pet 应用一致。 |
 | `standaloneToken` | 配对令牌 | `''`；字符串，最多 256 字（应用通常是 48 位十六进制） | 留空时读取 `%LOCALAPPDATA%\\dsh-standalone-pet\\config.json`（也会兼容 roaming 配置）；填写值优先于应用配置，令牌不会写决策日志。 |
 | `petDurationMs` | 显示时长（毫秒） | `8000`；运行时 `1000–60000` | 气泡停留时间；建议 6000–10000，过长会遮挡游戏。独立桌宠还按消息类型有自己的过期时间。 |
@@ -466,14 +481,23 @@ DSH 官方实验语音 Bundle 默认是本地 SenseVoice Provider；官方架构
 | `petOnlyMarked` | 只发有料的 | `true`；布尔值 | 仅显示模型以 `🐟`（陪看）或恐怖解谜模式下 `🧩` 开头的回复；关闭会把普通回复也送桌宠。建议开启。 |
 | `toneEnabled` | 人味（实验） | `false`；布尔值 | 给 `🐟` 气泡的正文挂一个没用的语气字（`啊 / 啦 / 嘛 / 的`），像真人说话那样松一点。只加字、不改内容，不碰数字/引号/代码/链接；谜题句、事实句、惊吓和告别/反转场景一律不动；加上去会超过 `petMaxChars` 就整句放弃。同一个节拍用同一个 seed，重试得到同一句。它不调用模型、不发言。算法来自 [dsh-fish-tone](https://github.com/MX3a48c5/dsh-fish-tone)（MIT）。 |
 | `toneStrength` | 掰多少 | `light`；有效 `light` / `normal` | `light` 大约六句里挂一次尾巴；`normal` 约三句一次，并让多句气泡的第二句更容易带一下犹豫。泡只有 28 字，两档都只加一两个字。 |
-| `petSpeak` | 念出来 | `true`；布尔值 | 让 dsh-pet/独立桌宠使用自己的 TTS；Webhook 只在接收方支持 `speak` 时有意义。频繁 429 时可关语音保留气泡。 |
-| `petAnimations` | 配合动作 | `true`；布尔值 | 识别句尾 `（吓）（困）（吃）（乐）（尬）（疑）`；dsh-pet 播动作，独立桌宠映射表情。`（吓）` 仍须通过恐怖解谜的确认惊吓门。 |
+| `toneGuardSpans` | 语气词禁区 · 引号/数字 | `true`；布尔值 | 人味的第一道保护：句子里出现中文引号 `「」『』`、冒号或数字就整句不加语气字（这种形状多半是线索、标签或「角色：台词」）。剧情向游戏几乎句句带引号，可以关掉它；代码块、行内代码和链接属于硬禁区，无论开关都不动。关闭后句尾的数字/字母检查仍然生效，不会出现「2413 啊」。 |
+| `toneGuardSerious` | 语气词禁区 · 沉重词 | `true`；布尔值 | 人味的第二道保护：句子里出现 `死 / 杀 / 墓 / 血 / 哭 / 告别 / 对不起 / 原谅` 这类词就整句不动，免得在悼词后面笑出来。默认开；确认能接受紧张场景里的语气字再关。 |
+| `petSpeak` | 念出来 | `true`；布尔值 | 让 dsh-pet/独立桌宠使用自己的 TTS；Webhook 只在接收方支持 `speak` 时有意义；鱼你一起按它自己的「声音」设置念，此开关不影响它。频繁 429 时可关语音保留气泡。 |
+| `petAnimations` | 配合动作 | `true`；布尔值 | 识别句尾 `（吓）（困）（吃）（乐）（尬）（疑）`；dsh-pet 播动作，独立桌宠映射表情；鱼你一起走它自己的 `fishWithUScript`。`（吓）` 仍须通过恐怖解谜的确认惊吓门。 |
+| `fishWithUScript` | 脚本 | `true`；布尔值 | 鱼你一起专用：把六个标签翻译成她的情绪参数和 `〔身体指令〕`——`（吓）→surprised+〔＞＜〕`、`（困）→calm+〔闭眼〕`、`（吃）→happy+〔微笑〕`、`（乐）→happy+〔得意〕`、`（尬）→〔冷汗〕`、`（疑）→〔圈圈眼〕`；谜题提示带 `〔眼镜 竖食指〕`。指令算进她的 `bubbleMaxChars`（默认 26），所以陪看句先按指令长度缩短再发；谜题句不缩，宁可让气泡拆成两条也不丢线索。关掉只发文字。 |
+| `fishWithUTone` | 语气词 | `false`；布尔值 | 鱼你一起专用：在句首加 `(轻笑)/(喘气)/(叹气)/(清嗓子)`。只对 MiniMax speech-2.8 系列生效，而且真的会出声；收尾/告别场景建议保持关闭。需要 `fishWithUScript` 同时打开。 |
+| `fishWithURequireTag` | 严格动作标签 | `false`；布尔值 | 鱼你一起专用，仅约束模型自动陪看播报：须以 `🐟` 开头（尾标签只决定动作，缺标签也播报，2026-12-10 起）；`（吓）` 仍须通过已有的确认惊吓门。即使关掉「只发有料的」，无 `🐟` 标记的普通陪看句仍只留在聊天。不补标签、不要求在正文解释；`🧩` 提示、玩家问答镜像、固定惊吓台词沿用原规则。与「脚本」开关独立。 |
 | `petWithFrame` | 附带画面 | `false`；布尔值 | 将最新帧 URL 放入桌宠消息；玩家已看屏幕时通常关闭，远程/旁屏桌宠才考虑开启。 |
 | `petInterruptOnAsk` | 玩家提问时打断（schema 隐藏键） | `true`；布尔值 | 玩家发消息时取消独立桌宠尚未播放的生成，避免旧气泡盖住玩家回合；关闭则让当前句播完。 |
 | `petInterruptOnVoice` | 玩家说话时打断（schema 隐藏键） | `false`；布尔值 | 仅 `player` 麦克风通道识别到语音时打断，且 2.5 秒去抖；麦克风默认关闭，未做回声消除时建议保持关闭。 |
 | `decisionLog` | 决策日志 | `true`；布尔值 | 也记录桌宠过滤、拆条、动作、连接失败和打断；关闭会让复盘缺少出口证据。 |
 
 配置页的独立桌宠“刷新状态/测试气泡”走 Host 代理，不依赖 盯屏开关：状态会区分已连接、未启动、令牌错误、协议不兼容和连接失败；测试气泡只应在用户点击时发送。相关路由见 [`index.js`](../index.js#L11763-L11841)，桌宠协议与 token 优先级见 [`pet-backend.js`](../lib/pet-backend.js#L153-L194)。
+
+鱼你一起（`petBackend=fish-withu`）没有端口和令牌可填：两个插件在同一个 Host 进程里，Host 直接读 `dsh-fish-withu` 注册的 `fishWithU` 服务（`ctx.get('fishWithU')`，每次发送都重新取，重载即生效），设置页的「刷新状态/测试气泡」走 `/dsh-game-companion/pet-fish-withu/status|test`，状态区分已连接、启动中、未启动、未加载；插件没装或没启用时气泡记 `not-loaded` 软失败，不会伪装成网络故障。见 [`pet-backend.js`](../lib/pet-backend.js) 的 `fish-withu` 分支与 [`pet-fish-withu.test.mjs`](../tests/pet-fish-withu.test.mjs)。
+
+她的脚本层（`fishWithUScript` / `fishWithUTone`）把气泡翻译成「情绪参数 + `〔身体指令〕` + 正文」，翻译表在 [`fish-withu-script.js`](../lib/fish-withu-script.js)。两条硬边界：`emotion` 只发她接受的七个词（`puzzled`/`curious` 不发，改由 `〔冷汗〕`/`〔圈圈眼〕` 演）；`〔…〕` 会算进她的 `bubbleMaxChars`，所以陪看句在 shaping 前就把指令长度扣掉，谜题句不扣（宁可拆两条气泡也不切线索）。每次翻译写一条 `kind: fish-withu-script` 决策日志（`cue`/`tone`/`emotion`/`dropped`），复盘能解释「为什么这一句没动作」。
 
 ### 6.5 吐槽模式与触发门
 
@@ -489,7 +513,7 @@ DSH 官方实验语音 Bundle 默认是本地 SenseVoice Provider；官方架构
 | `banterPrompt` | 吐槽指令 | `''`；最多 300 字；空值使用内置指令 | 只写“怎么吐槽”；不要把对白素材复制进配置。建议明确“不复述、不剧透、允许/禁止调侃玩家”。 |
 | `hudRect` | HUD 区域 | `''`；窗口客户区像素矩形 `x,y,w,h` | `facts` 模式的 HUD OCR 区域；只在窗口采集、OCR 已开、主动提醒已开时有效。框住波次/目标/结算文字，不要框全屏。 |
 | `banterShadow` | 影子验证 | `false`；布尔值 | `facts` 模式只记 `fact-candidate`/`banter-shadow`，不唤醒模型、不播报；用于先确认 HUD 识别不会误报。 |
-| `trustAudioSource` | 信任当前音源（声音页，但影响本段） | `false`；布尔值 | 采集音频未自动绑定窗口；关闭时 ASR 仍可作诊断/上下文，但不能确认剧情事实、惊吓或叙事线索。只有确认是目标游戏声音才开。 |
+| `audioChannels` 的游戏通道 | 游戏音频 → 我确认此设备只接收目标游戏的声音 | `confirmed: false` | 仅实际采集的已确认隔离游戏音频可作为剧情对白来源；桌面及玩家音频不进入剧情吐槽。 |
 | `dedicatedWatchDialogue` | 复用专用盯屏对话 | `false`；布尔值 | 吐槽通过同一盯屏路由发送；与普通唤醒共用路由选择。 |
 
 吐槽还有硬门：`petBackend=off` 时不会独立吐槽；盯屏/采集目标无效、会话排队达到 4 条、惊吓/结局/菜单/情绪场景、玩家刚提问或恐怖解谜 `puzzleBanterPolicy` 暂停时都会跳过；`banterMode=facts` 还会让 `maybeNotify` 的普通画面唤醒直接返回。实现见 [`index.js`](../index.js#L5163-L5215) 与 [`banter-trigger.js`](../lib/banter-trigger.js#L90-L123)。
@@ -567,7 +591,7 @@ DSH 官方实验语音 Bundle 默认是本地 SenseVoice Provider；官方架构
 | `puzzleScareMuteSec` | 惊吓静音（秒） | `6`；运行时 `0–60`，`0` 关闭 | **确认惊吓**后静默普通 wake/banter/桌宠；视觉闪白本身只是 candidate，未被 gate 确认不会静音。建议 6–10。 |
 | `puzzleScareReaction` | 惊吓反应 | `false`；布尔值 | 确认惊吓后可安排一句短怕怕句和 `（吓）` 动作；仍须桌宠后端非 off、玩家未刚提问、未被 spoiler/scare gate 拦。想要安静恐怖体验保持关闭。 |
 | `puzzleTensionQuiet` | 紧张时降频 | `true`；布尔值 | 音频/情绪估计紧张度达到约 0.7 时，将线索通知间隔翻倍，并与 quiet policy 一起扩大唤醒间隔；不删除证据。 |
-| `trustAudioSource` | 信任当前音源 | `false`；布尔值 | 惊吓 gate 只有在此为真、音频标签/语音像惊吓且 3 秒内存在同刻保存帧时才确认音频惊吓；不确认则无静音/惊吓动作。 |
+| `audioChannels` 的游戏通道 | 游戏音频 → 我确认此设备只接收目标游戏的声音 | `confirmed: false` | 音频惊吓证据必须来自已确认的隔离游戏通道，并通过惊吓 gate 的同刻画面等检查；桌面与玩家音频不能确认剧情惊吓。 |
 
 ### 7.4 叠加层门与优先级
 

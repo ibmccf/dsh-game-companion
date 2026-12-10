@@ -10,7 +10,7 @@
 - **有记忆**：谁是谁、发生过什么、还有什么没解开，每段剧情都记得住。
 - **能复盘**：一句命令把一局陪看导出成可回看的 HTML 时间线 + 采样帧 + 语音转写。
 
-> 目前仅支持 **Windows**。导航：[详细说明](docs/DETAIL.md) · [安装 OCR/ASR 侧车](docs/INSTALL.md) · [参考项目分析](docs/REFERENCE-watch-along.md)
+> 目前仅支持 **Windows**。导航：[详细说明](docs/DETAIL.md) · [安装 OCR/ASR 侧车](docs/INSTALL.md) · [音频通道](docs/AUDIO-CHANNELS.md)
 
 ---
 
@@ -26,13 +26,13 @@
 
 **窗口锁定**：选中游戏或播放器窗口后就锁住它（先按进程/标题找到，之后只认窗口句柄）。切到别的窗口、桌宠或聊天窗口盖住画面、视频标题变化，都不会让它停下或暂停——它始终抓这个窗口客户区的屏幕像素，覆盖物也会一起进画面。只有窗口关闭、被替换或整块移出所有显示器时，这一帧才算采集失败，下一拍自动重试。显式全屏仍可用，但不会自动把记忆归到某个窗口；要写入记忆请手填空间。窗口模式另有一个并列的取帧后端 `windowCaptureBackend: wgc`（界面上的「指定窗口（WGC）」）：按窗口句柄走 Windows Graphics Capture，被其他窗口盖住也能取到画面。它由 `powershell.exe` 宿主运行 `lib/wgc-capture.ps1` 并加载投影 DLL 实现（DLL 会先复制到 `%LOCALAPPDATA%\dsh-game-companion\wgc\` 再加载，绕开工作区程序集加载限制）；宿主脚本或 DLL 缺失时配置页第三项保持禁用并显示原因。
 
-**无对白玩法（试验）**：用 `watch`、窗口采集、RapidOCR 环境和主动唤醒，选「按玩法事实」，填写客户区内的 `hudRect=x,y,w,h`。它只接受不同样本中重复确认的波次、目标完成、结算，不会从静音推断卡关，也不报短倒计时。先开 `banterShadow`，看决策日志的 `fact-candidate` 和 `banter-shadow`，确认识别正确后再关闭影子模式。事实模式替代普通画面唤醒，切回「按台词」或「关闭」即可恢复原来的画面提醒。系统环回和麦克风不是窗口专属，默认只用于诊断；确认音源后才开启「使用此音源作为素材」。
+**无对白玩法（试验）**：用 `watch`、窗口采集、RapidOCR 环境和主动唤醒，选「按玩法事实」，填写客户区内的 `hudRect=x,y,w,h`。它只接受不同样本中重复确认的波次、目标完成、结算，不会从静音推断卡关，也不报短倒计时。先开 `banterShadow`，看决策日志的 `fact-candidate` 和 `banter-shadow`，确认识别正确后再关闭影子模式。事实模式替代普通画面唤醒，切回「按台词」或「关闭」即可恢复原来的画面提醒。选择窗口不会自动隔离声音；只有在「声音与转写」里明确选择并确认游戏音源，实际采集到的游戏音频才可作为剧情素材。可跟随盯屏窗口，也可选专用录音设备。
 
 ---
 
 ## 二、数据去哪了（只在本机，还是会上传？）
 
-**一句话**：除了**随 DSH 会话发给模型的陪看材料**（模型在云端还是本机，取决于你的 DSH 配置）和**你自己填过的远程地址**，没有数据离开本机——插件没有自己的服务器，也不做统计上报。
+**一句话**：插件没有自己的服务器，也不做统计上报。数据可能经 DSH 会话、你明确选用的远端识别服务或桌宠后端离开本机；远端 ASR 还需要对每个音频通道单独授权。
 
 ### 1. 本机落盘
 
@@ -51,21 +51,21 @@
 ### 2. 只在盯屏打开时采集
 
 - 关掉侧栏 **盯屏** 就真的停了：采样、音频、转写进程一起收掉，不截图、不录音、不转写、不唤醒。
-- 插件不控制键鼠、不注入游戏进程，只读屏幕像素和系统输出的声音。
+- 插件不控制键鼠、不注入游戏进程；只读屏幕像素和已配置的音频输入。未配置的新安装不采集音频，麦克风需显式启用。
 - 一次只盯一个目标：整块桌面（`captureMode=screen`，默认）或一个锁定句柄的窗口（`window`；`windowCaptureBackend=wgc` 时被其他窗口盖住也能取到画面）。
 
 ### 3. 会离开本机的三条路径
 
 1. **唤醒与对话材料随 DSH 会话发给模型服务**：附图帧、屏幕上的字、语音转写、记忆摘要，以及你在聊天里说的话。`game_look` 返回的 PNG 只是一条本机路径，模型调用 `read_image` 之后，图片才进入对话。
-2. **`asrEngine=http-api`**：切出的语音片段以内存 WAV POST 到你填的 OpenAI 兼容端点；其余两档（`faster-whisper`、`dsh-speech`）都在本机推理，不发音频。
-3. **桌宠后端**：默认 `petBackend=off`；独立桌宠默认走 `127.0.0.1:17890`，它的云语音（`cloudMode=azure` / `qwen` / `http`，默认 `stub` 不联网）只把气泡文字交给 TTS，不发画面与语音，合成结果缓存在桌宠自己的 `tts-cache`；如果你把 `petBackend=webhook` 或 `dsh-pet` 的 `petEndpoint` 填成远程地址，气泡文字也会 POST 过去（只发文字和本机帧 URL，不发画面本身）。
+2. **远端识别（可选）**：`deepseek-asr` 将获准通道的短语音片段送到 DeepSeek 官方 API；`http-api` 送到你配置的 OpenAI 兼容端点（本机 HTTP 地址也需要授权）。每路默认不允许发送，须在「声音与转写」单独勾选；撤回并保存后不再提交该路的新片段。`faster-whisper`、`qwen3-asr`、`dsh-speech` 都在本机转写。另有独立的 `deepseek-flash` 字幕识别选项，只发送字幕裁图，不受音频权限控制。
+3. **桌宠后端**：默认 `petBackend=off`；独立桌宠默认走 `127.0.0.1:17890`，它的云语音（`cloudMode=azure` / `qwen` / `http`，默认 `stub` 不联网）只把气泡文字交给 TTS，不发画面与语音，合成结果缓存在桌宠自己的 `tts-cache`；如果你把 `petBackend=webhook` 或 `dsh-pet` 的 `petEndpoint` 填成远程地址，气泡文字也会 POST 过去（只发文字和本机帧 URL，不发画面本身）；`petBackend=fish-withu` 完全不联网——气泡在同一个 Host 进程里直接交给 `dsh-fish-withu`，只有它自己的 TTS 设置可能出网。
 
-这三条都来自你正在用的 DSH 会话或你亲手填的地址，不是后台悄悄上传。
+这些路径取决于正在使用的 DSH 会话、你选用的识别引擎及桌宠配置；没有独立的插件遥测上传。
 
 ### 4. 本地跑的组件
 
 - OCR：RapidOCR 侧车（`127.0.0.1:8765`）或 Windows 自带 OCR；字幕只读对话带，解谜线索巡检默认读整帧（`puzzleClueRegion` 可改成对话带或指定矩形）。
-- ASR：本地 `faster-whisper`（推荐档，需先装好 `asr/venv` 与权重）或 DSH 内置 SenseVoice；切句、情绪、声音事件用本地 sherpa-onnx 模型。
+- ASR：本地 `faster-whisper`、本地 Qwen3-ASR-0.6B 或 DSH 内置 SenseVoice；切句、情绪、声音事件用本地 sherpa-onnx 模型。
 - 小 VLM（`visionVlm`，默认关）：只连本机 Ollama `127.0.0.1:11434`，拒绝 `*-cloud` 之类的远程模型。
 - 语义记忆（实验，默认关，`127.0.0.1:8769`）和可选的 Z3 求解器侧车（`127.0.0.1:8767`）也只走本机回环。
 - 所有侧车只监听 `127.0.0.1`，不对局域网开放。
@@ -165,13 +165,15 @@
 
 视觉小说的大量信息在配音里，而画面上可能只有一个对话框甚至没有字，所以语音是独立一路：
 
-- 音频侧车用 **WASAPI 环路**抓系统输出（不占麦克风），产出粗粒度标签：响度、低频占比、节奏、沉默。
-- ASR 侧车按**静音**把音频切成一句一句，再交给 `asrEngine` 选中的引擎，模型在第一次请求时加载，不阻塞采样。三档引擎：
-  - `faster-whisper`（默认，推荐）：本地 large-v3-turbo，支持热词与置信度；**前提**是插件自带的 `asr/venv` 与权重，选 GPU 时还要 NVIDIA 驱动 + cuDNN/cuBLAS。
-  - `http-api`：任意 OpenAI 兼容的 `/v1/audio/transcriptions` 服务；**前提**是一台这样的服务，密钥只放环境变量。适合本机没 GPU、也不想装 Python 的机器。
+- 在 **声音与转写 → 音频通道** 分开配置游戏、桌面与玩家。游戏可选「跟随盯屏窗口」或专用录音设备，须启用并确认；实际采集后才可作为剧情素材。窗口音源需要窗口采集模式、经 Host 验证的真实目标和本地 Windows 音频助手，只隔离进程树，不保证单浏览器标签页隔离。桌面用 WASAPI 回环或指定输出做诊断，玩家麦克风默认关闭；游戏音源不可用时不会回退到桌面混音。详见[音频通道、迁移及授权说明](<docs/AUDIO-CHANNELS.md>)。
+- ASR 侧车按**静音**把音频切成一句一句，再交给 `asrEngine` 选中的引擎，模型在第一次请求时加载，不阻塞采样。转写默认关闭，可选：
+  - `faster-whisper`（本地）：本地 large-v3-turbo，支持热词与置信度；**前提**是插件自带的 `asr/venv` 与权重，选 GPU 时还要 NVIDIA 驱动 + cuDNN/cuBLAS。
+  - `qwen3-asr`：本地 Qwen3-ASR-0.6B，默认 CPU，可用 CUDA，支持语种自动识别和热词提示，不提供置信度；需要[独立 Python 环境与模型权重](docs/INSTALL.md#可选本地-qwen3-asr-06b)。
+  - `http-api`：OpenAI 兼容的 `/v1/audio/transcriptions` 服务；密钥只放环境变量，语音片段发送须逐路授权。
+  - `deepseek-asr`：DeepSeek 官方语音转写，复用 DSH 模型设置中的 API Key，按上传音频时长计费；须逐路授权。
   - `dsh-speech`：直接用依赖内置的 **DSH 官方 SenseVoice**（需要启用官方「语音输入」bundle，并让它下载约 239 MB 模型）。**前提为零 Python、零 GPU**；纯 CPU、速度稳定，但**不做翻译**（日语台词把 `asrLanguage` 填 `ja`，拿不准填 `auto`）、没有人名热词、没有置信度，并且与 DSH 语音输入共用同一个串行 worker，同时使用会排队。
   换引擎后要重新开关一次「盯屏」才生效；选错档位的原因（缺 venv / 缺服务 / 缺 bundle）会直接显示在环境自检里。
-- **热词**（仅 `faster-whisper`/`http-api`）：`asrHotwords` 会作为 `initial_prompt`/`hotwords` 交给模型，人名、公司名、术语错得少很多
+- **热词**：`asrHotwords` 可提供人名、公司名与术语；在 Qwen 中作为转写上下文，不是强制词表
   （「松崎」被听成「宋奇/宋起/冲击」就是没有热词的典型事故）。开启 `asrHotwordsByVideo` 后，热词按当前视频/游戏空间保存。
 - **低置信度转写**（仅 `faster-whisper`/`http-api`）：低于 `asrMinConfidence`（默认 0.55）的句子会标记为「低置信度」，只作为上下文，不进入事实、线索或自动人物记忆。
 - **字幕融合**：同一时间窗里 OCR 字幕和 ASR 转写描述的是同一句时，采用 OCR 的精确文字（OCR 读的是
@@ -234,11 +236,13 @@
 
 ### 7. 宠物：把回复变成一句气泡
 
-- 只有带 `🐟` 的回复会送到 `dsh-pet` 桌面宠物、独立桌宠（`standalone-pet`）或自建 webhook 后端，默认还会用宠物自己的 TTS 念出来。
+- 只有带 `🐟` 的回复会送到 `dsh-pet` 桌面宠物、独立桌宠（`standalone-pet`）、鱼你一起（`dsh-fish-withu`）或自建 webhook 后端，默认还会用宠物自己的 TTS 念出来。
 - **气泡排队**：上一句没播完时新的一句先等，不会把话说一半掐掉。
-- **动作标签**：句尾 `（吓）（困）（吃）（乐）（尬）（疑）` 会触发对应动作；不写标签也正常说话。
+- **动作标签**：句尾 `（吓）（困）（吃）（乐）（尬）（疑）` 会触发对应动作；默认不写标签也能播报。鱼你一起可开启「严格动作标签」：只有以 `🐟` 开头的模型自动陪看句会播报；尾标签只决定她配哪个动作，缺标签照样播报（2026-12-10 起不再因为缺标签留在聊天）。严肃或不适合动作的话可以正常留在聊天，不用凑标签或解释。`🧩`、玩家问答镜像和固定惊吓台词不变。
 - 回复会洗掉 Markdown、代码块、链接，按句子边界裁到 `petMaxChars`（默认 28）。
 - **独立桌宠**：选 `petBackend = standalone` 后走 `standalone-pet` 的 HTTP 协议（默认 `127.0.0.1:17890`，Bearer 配对令牌；令牌留空会读应用自己的 `config.json`）。设置页可看连接状态（已连接/启动中/未启动/令牌错误/协议不兼容），并可发一条测试气泡（不需要开盯屏）。
+- **鱼你一起**：选 `petBackend = fish-withu` 后直接把气泡交给同一 DSH 进程里的 `dsh-fish-withu` 插件——不占端口、不用配对令牌，靠它注册的 `fishWithU` 服务调用 `say()`；没装或没启用这个插件时设置页会显示「未加载」。设置页同样可刷新状态、发测试气泡。
+- **鱼你一起的脚本层**：`fishWithUScript`（默认开）把句尾六标签翻译成她的语言——`（吓）→ surprised + 〔＞＜〕`、`（困）→ calm + 〔闭眼〕`、`（吃）→ happy + 〔微笑〕`、`（乐）→ happy + 〔得意〕`、`（尬）→ 〔冷汗〕`、`（疑）→ 〔圈圈眼〕`（后两个她没有对应情绪词，只演不说）；谜题提示带 `〔眼镜 竖食指〕`。`fishWithUTone`（默认关）再加 `(轻笑)/(喘气)/(叹气)/(清嗓子)` 这类语气词，只对 MiniMax speech-2.8 系列生效且真的会出声。指令会算进她的 26 字上限，所以陪看句会先按「指令长度」缩短再发，宁可少几个字也不加塞。
 
 ### 8. 吐槽模式（可选）
 
@@ -386,6 +390,10 @@ bench/                    语料回放基准（漏报/误报/污染/自听），
 安装步骤、venv、模型下载见 [docs/INSTALL.md](docs/INSTALL.md)；两个侧车都只监听 `127.0.0.1`，
 模型权重和 venv 体积大，已被 `.gitignore` 排除，不会进仓库。
 
+### 3. Windows 窗口音频助手（可选）
+
+仅「跟随盯屏窗口」需要此助手。使用 .NET 8 SDK 在插件源码目录运行 `npm run build:window-audio`，将助手构建到 `audio/window-audio-helper/WindowAudioProbe.dll`。从源码直接运行插件也可用 `dotnet build -c Release .\tools\window-audio-probe` 生成 `tools/window-audio-probe/bin/Release/net8.0/WindowAudioProbe.dll`。使用其他目录时，在启动 Host 前设置 `DSH_GAME_COMPANION_WINDOW_AUDIO_HELPER` 为 DLL 的绝对路径；它优先于固定路径。插件不会自动构建或安装助手。详见[配置步骤和验证范围](<docs/AUDIO-CHANNELS.md#windows--跟随盯屏窗口p3>)。
+
 ---
 
 ## 七、配置速览
@@ -406,8 +414,10 @@ bench/                    语料回放基准（漏报/误报/污染/自听），
 | `ocrBandTop` / `ocrBandBottom` | 0.55 / 0.90 | OCR 只读这一条横向带 |
 | `captureRect` | `''` | 保存帧裁剪（视频区）；像素值按量的尺寸锚定、窗口变了自动缩放，也可直接写比例（`0.078,0.329,0.442,0.421`），永不失效 |
 | `autoVideoBox` / `videoBoxIntervalSec` | `false` / 10 | 窗口模式下自动跟踪播放器，每 5–120 秒检测一次。连续两次确认才切换。同一目标检测未命中时沿用最后确认的裁剪 |
-| `asrEngine` | `''` | `''`（关）/ `faster-whisper` / `http-api` / `dsh-speech`（DSH 内置 SenseVoice） |
-| `asrLanguage` | `zh` | `faster-whisper`/`http-api` 用 zh/ja/en；`dsh-speech` 用 `auto` / `zh` / `en` / `yue` / `ja` / `ko`（不翻译） |
+| `asrEngine` | `''` | `''`（关）/ `faster-whisper` / `qwen3-asr` / `http-api` / `dsh-speech`（DSH 内置 SenseVoice） |
+| `asrLanguage` | `zh` | Qwen、SenseVoice 的界面提供 `auto` / `zh` / `en` / `yue` / `ja` / `ko`；指定语言不等于翻译。 |
+| `asrQwenDevice` | `cpu` | Qwen 专用：`cpu` / `cuda` |
+| `asrQwenModelPath` / `asrQwenPython` | `''` | Qwen 本地模型目录 / 独立 Python 可执行文件（留空用插件内默认路径） |
 | `asrHotwords` | `''` | 逗号分隔的人名/术语，提升 ASR 准确率（`dsh-speech` 不支持） |
 | `asrHotwordsByVideo` | `false` | 热词保存在当前视频/游戏记忆空间（`dsh-speech` 不支持） |
 | `asrMinConfidence` | `0.55` | 低于此值的转写只作上下文（`dsh-speech` 不提供置信度） |
@@ -425,7 +435,10 @@ bench/                    语料回放基准（漏报/误报/污染/自听），
 | `textWakeStaticSec` | 20 | 画面唤醒后文本通道先静默多少秒 |
 | `changeDrift` / `changeDriftSec` | `true` / 4 | 长基线 diff：与 3–5 秒前的网格比较，捕捉渐亮/渐暗/缓慢推镜 |
 | `wakeMergeWhileBusy` | `true` | 目标会话忙时把唤醒合并成一条、队列排空后补发，而不是丢弃 |
-| `petBackend` | `off` | `off` / `dsh-pet` / `webhook` / `standalone`（独立桌宠 standalone-pet） |
+| `petBackend` | `off` | `off` / `dsh-pet` / `webhook` / `standalone`（独立桌宠 standalone-pet）/ `fish-withu`（鱼你一起，同进程插件） |
+| `fishWithUScript` | `true` | 鱼你一起专用：六标签 → 情绪 + `〔身体指令〕`，谜题提示带 `〔眼镜 竖食指〕`；关掉只发文字 |
+| `fishWithUTone` | `false` | 鱼你一起专用：加 `(轻笑)` 等语气词（仅 MiniMax speech-2.8 系列，会真的出声） |
+| `fishWithURequireTag` | `false` | 鱼你一起专用：模型自动陪看播报须同时有 `🐟` 和有效尾标签，其他回复可以留在聊天 |
 | `standalonePort` | 17890 | 独立桌宠端口（只监听 127.0.0.1） |
 | `standaloneToken` | `''` | 独立桌宠配对令牌；留空自动读取 `%LOCALAPPDATA%\dsh-standalone-pet\config.json` |
 | `banterMode` | `off` | `off` / `lines`（吐槽模式） |

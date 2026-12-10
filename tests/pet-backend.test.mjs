@@ -297,3 +297,82 @@ test('a shared settingsCache makes repeated sends read the app config once', asy
   assert.equal(reads, 1, 'a new backend reuses the cached settings')
   assert.equal(calls.length, 3)
 })
+
+/** The in-process pet service dsh-fish-withu provides, with a call log. */
+function petService(result = { shown: true, chunks: 1 }) {
+  const calls = []
+  return {
+    calls,
+    service: {
+      async say(text, options) {
+        calls.push({ text, options })
+        return result
+      },
+    },
+  }
+}
+
+test('fish-withu calls the in-process pet service instead of HTTP', async () => {
+  const { calls, service } = petService()
+  const fetchImpl = async () => { throw new Error('must not be called') }
+  const backend = createPetBackend({ kind: 'fish-withu', fishWithU: () => service, fetchImpl })
+  const result = await backend.say({ text: '  她回头了  ', interrupt: true })
+  assert.equal(result.ok, true)
+  assert.equal(result.chunks, 1)
+  assert.deepEqual(calls, [{ text: '她回头了', options: { interrupt: true } }])
+})
+
+test('fish-withu reports a missing pet plugin as a soft refusal', async () => {
+  const backend = createPetBackend({ kind: 'fish-withu', fishWithU: () => null })
+  const result = await backend.say({ text: 'hi' })
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'not-loaded')
+  assert.equal(result.softFail, true, 'a missing plugin is a refusal, not a transport fault')
+})
+
+test('fish-withu keeps a closed pet page visible as its own code', async () => {
+  const backend = createPetBackend({
+    kind: 'fish-withu',
+    fishWithU: () => ({ async say() { throw new Error('桌宠页面未连接') } }),
+  })
+  const result = await backend.say({ text: 'hi' })
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'not-connected')
+  assert.equal(result.error, '桌宠页面未连接')
+  assert.equal(result.softFail, true)
+})
+
+test('fish-withu treats a refused bubble as a soft failure', async () => {
+  const { service } = petService({ shown: false, chunks: 0 })
+  const backend = createPetBackend({ kind: 'fish-withu', fishWithU: () => service })
+  const result = await backend.say({ text: 'hi' })
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'not-shown')
+  assert.equal(result.softFail, true)
+})
+
+test('fish-withu never asks the pet to show an empty line', async () => {
+  const { calls, service } = petService()
+  const backend = createPetBackend({ kind: 'fish-withu', fishWithU: () => service })
+  const result = await backend.say({ text: '   ' })
+  assert.equal(result.ok, false)
+  assert.equal(calls.length, 0)
+})
+
+test('fish-withu forwards the per-line emotion she documents', async () => {
+  const { calls, service } = petService()
+  const backend = createPetBackend({ kind: 'fish-withu', fishWithU: () => service })
+  const result = await backend.say({ text: '她回头了', emotion: 'surprised' })
+  assert.equal(result.ok, true)
+  assert.deepEqual(calls[0].options, { interrupt: false, emotion: 'surprised' })
+})
+
+test('fish-withu resolves the service on every send, so a reload is picked up', async () => {
+  let current = null
+  const backend = createPetBackend({ kind: 'fish-withu', fishWithU: () => current })
+  assert.equal((await backend.say({ text: '第一句' })).code, 'not-loaded')
+  const { calls, service } = petService()
+  current = service
+  assert.equal((await backend.say({ text: '第二句' })).ok, true)
+  assert.equal(calls.length, 1)
+})

@@ -20,10 +20,10 @@ test('semantic memory is off, and shadow-only when it is on', () => {
   assert.match(host, /semanticShadow: z\.boolean\(\)\.default\(true\)/)
 })
 
-test('audio falls back to the legacy single source when no channels are set', () => {
+test('only an untouched modern configuration consults the legacy selector', () => {
   assert.match(host, /audioChannels: z\.string\(\)\.default\(''\)/)
-  // The multi-channel start is gated on an empty legacy source.
-  assert.match(host, /audioSource\(\) === '' && audioActive\.length > 1/)
+  assert.match(host, /if \(raw === ''\) return normalizeChannels\(audioSource\(\)\)/)
+  assert.match(host, /if \(Array\.isArray\(parsed\)\) return normalizeChannels\(parsed\)/)
 })
 
 test('the desktop pet draws the builtin picture unless a pack is chosen', () => {

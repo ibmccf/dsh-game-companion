@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 import {
   OUTPUT_HYGIENE_RULES,
+  REVIEW_GROUNDING_RULES,
   VISUAL_ENTITY_CHECK,
   WAKE_PROMPT_PRESETS,
   effectiveWakePrompt,
@@ -53,12 +54,12 @@ test('invalid preset falls back to buddy unless legacy custom is enabled', () =>
 
 test('effective prompt is the preset plus the entity check, for every preset', () => {
   for (const preset of ['buddy', 'narrator']) {
-    assert.equal(effectiveWakePrompt({ preset }), WAKE_PROMPT_PRESETS[preset].text + '\n' + VISUAL_ENTITY_CHECK + '\n' + OUTPUT_HYGIENE_RULES)
+    assert.equal(effectiveWakePrompt({ preset }), WAKE_PROMPT_PRESETS[preset].text + '\n' + VISUAL_ENTITY_CHECK + '\n' + OUTPUT_HYGIENE_RULES + '\n' + REVIEW_GROUNDING_RULES)
   }
-  assert.equal(effectiveWakePrompt({ preset: 'custom', custom: '只说这类改动。' }), '只说这类改动。\n' + VISUAL_ENTITY_CHECK + '\n' + OUTPUT_HYGIENE_RULES)
+  assert.equal(effectiveWakePrompt({ preset: 'custom', custom: '只说这类改动。' }), '只说这类改动。\n' + VISUAL_ENTITY_CHECK + '\n' + OUTPUT_HYGIENE_RULES + '\n' + REVIEW_GROUNDING_RULES)
   // An empty custom still resolves to buddy, exactly like the wake composer.
-  assert.equal(effectiveWakePrompt({ preset: 'custom', custom: '  ' }), WAKE_PROMPT_PRESETS.buddy.text + '\n' + VISUAL_ENTITY_CHECK + '\n' + OUTPUT_HYGIENE_RULES)
-  assert.equal(effectiveWakePrompt({ preset: 'buddy', extra: '  ' }), WAKE_PROMPT_PRESETS.buddy.text + '\n' + OUTPUT_HYGIENE_RULES)
+  assert.equal(effectiveWakePrompt({ preset: 'custom', custom: '  ' }), WAKE_PROMPT_PRESETS.buddy.text + '\n' + VISUAL_ENTITY_CHECK + '\n' + OUTPUT_HYGIENE_RULES + '\n' + REVIEW_GROUNDING_RULES)
+  assert.equal(effectiveWakePrompt({ preset: 'buddy', extra: '  ' }), WAKE_PROMPT_PRESETS.buddy.text + '\n' + OUTPUT_HYGIENE_RULES + '\n' + REVIEW_GROUNDING_RULES)
 })
 
 test('the config page previews the Host string instead of its own preset copy', () => {

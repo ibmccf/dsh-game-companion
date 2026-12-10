@@ -1,8 +1,8 @@
 """
 Audio channel sidecar for the 肥鱼实况 plugin (step 1: acoustic features).
 
-Captures either the system output (WASAPI loopback, i.e. the game's sound) or a
-microphone, computes cheap acoustic features locally, and exposes a compact
+Captures an identified game's process audio, system output (desktop loopback),
+or a microphone; computes cheap acoustic features locally and exposes a compact
 event stream over HTTP. No ML model is involved at this step: the model reasons
 about atmosphere from numbers like loudness, bass share, tempo and silence.
 
@@ -14,6 +14,8 @@ present, otherwise the channel is pure arithmetic as before.
   GET  /health                       -> {"ok", "running", "device", ...}
   GET  /devices                      -> {"loopback": [...], "input": [...], "defaults": {...}}
   POST /start {"device": "loopback"|"default"|<index>, "soundTags": bool, "soundModel": "..."}
+  POST /channels/start              -> {"ok", "results", ...} (game requires window HWND/PID)
+  POST /channels/stop               -> {"ok", "results"}
   POST /stop                         -> {"ok": true}
   GET  /events?since=<id>            -> {"events": [...], "running", "nextId"}
   GET  /asr/events?since=<id>        -> transcribed lines for the Python engines
@@ -31,6 +33,7 @@ and a sound event is the same shape with `"state": "sound"` and
 """
 
 import argparse
+import hmac
 import json
 import math
 import os
@@ -44,88 +47,75 @@ import numpy as np  # noqa: E402  (kept after env setup for UTF-8)
 
 from asr_runtime import AsrRuntime  # noqa: E402  (same directory)
 from tags import CedTagger  # noqa: E402  (same directory)
+from window_pcm import WindowPcmStream, hwnd_value, valid_pid  # noqa: E402
 
 SAMPLE_RATE = 16000
 CHUNK_MS = 50
 WINDOW_MS = 500
 BPM_WINDOW_SEC = 4.0
 
-STATE_LOCK = threading.Lock()
-STATE = {
-    "running": False,
-    "device": None,
-    "error": "",
-    "events": [],
-    "next_id": 1,
-    "thread": None,
-    "stop": None,
-    "sample_rate": 0,
-    "channels": 0,
-    "frames": 0,
-    "latest": None,
-}
-
+# The lock protects short state updates only, including assigning IDs and
+# taking a complete cross-channel snapshot for the Host's one polling cursor.
+STATE_LOCK = threading.RLock()
 MAX_EVENTS = 500
-
-# Channel registry (A0). The legacy single-stream STATE above stays as-is so the
-# old /start path keeps working byte for byte; each extra channel gets its own
-# state dict, lock and capture thread, and the plugin reads them through
-# /channels. Event ids stay globally monotonic: index.js keeps one "since"
-# cursor, so two channels numbering from 1 would silently drop lines.
 CHANNELS = {}
-CHANNEL_LOCK = threading.Lock()
 EVENT_ID = {"value": 1}
-EVENT_ID_LOCK = threading.Lock()
 CHANNEL_NAMES = ("game", "desktop", "player")
+DEFAULT_SOURCE = {"game": "window", "desktop": "loopback", "player": "default"}
+STOP_REVISION = dict.fromkeys((*CHANNEL_NAMES, "legacy"), 0)
+WINDOW_READY_SEC = 3.0
 
 
-def next_event_id():
-    """One id space for every channel; the Host merges by id, not by arrival."""
-    with EVENT_ID_LOCK:
-        value = EVENT_ID["value"]
-        EVENT_ID["value"] = value + 1
-        return value
+def append_event(state, event):
+    with STATE_LOCK:
+        if state["stop"].is_set():
+            return
+        event.update(state["binding"])
+        event["id"] = EVENT_ID["value"]
+        EVENT_ID["value"] += 1
+        state["events"].append(event)
+        if len(state["events"]) > MAX_EVENTS:
+            state["events"].pop(0)
 
 
 def blank_state():
     """A fresh per-channel state with the same shape as the legacy STATE."""
     return {
         "running": False,
+        "phase": "stopped",
+        "binding": {},
+        "window_stream": None,
         "device": None,
         "error": "",
         "events": [],
-        "next_id": 1,
         "thread": None,
-        "stop": None,
+        "stop": threading.Event(),
+        "ready": threading.Event(),
+        "source": "",
+        "started_at": 0.0,
+        "expected_name": "",
         "sample_rate": 0,
         "channels": 0,
         "frames": 0,
         "latest": None,
     }
 
-# Speech-to-text channel; independent from the acoustic feature channel.
+STATE = blank_state()  # legacy /start, a mutually exclusive game capture
 ASR = AsrRuntime()
 
 # Optional AudioSet tagger for discrete sound events. Loaded on /start when the
 # plugin asks for it, because it is the only part of this sidecar that needs
 # weights.
-SOUND = {"tagger": None, "error": "", "last": "", "lastAt": 0.0}
-
-
 def configure_sound(enabled, model_dir):
-    """Load or drop the sound tagger. Failure is reported, never raised."""
+    """Load a generation-local CED model; never reuse its mutable state."""
     if not enabled:
-        SOUND.update({"tagger": None, "error": "", "last": "", "lastAt": 0.0})
-        return {"enabled": False}
-    if SOUND["tagger"] is not None:
-        return {"enabled": True, "model": SOUND["tagger"].model_dir}
+        return {"enabled": False, "channel": "game"}, None
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     directory = str(model_dir or "").strip() or os.path.join(
         root, "asr", "models", "sherpa-onnx-ced-mini-audio-tagging-2024-04-19"
     )
     tagger = CedTagger(directory)
-    SOUND.update({"tagger": tagger, "error": tagger.error, "last": "", "lastAt": 0.0})
-    return {"enabled": tagger.available(), "error": tagger.error, "model": directory}
+    return {"enabled": tagger.available(), "error": tagger.error, "model": directory, "channel": "game"}, tagger
 
 
 def list_devices():
@@ -146,8 +136,11 @@ def list_devices():
         except Exception:  # noqa: BLE001 - older Windows builds lack the helper
             loopback = []
         inputs = []
+        # The same endpoint may appear under MME, DirectSound and WASAPI.
+        # Use one backend so a unique WASAPI endpoint is not rejected as a duplicate.
+        wasapi = audio.get_host_api_info_by_type(pyaudio.paWASAPI)["index"]
         for info in audio.get_device_info_generator():
-            if info.get("isLoopbackDevice"):
+            if info.get("hostApi") != wasapi or info.get("isLoopbackDevice"):
                 continue
             if int(info.get("maxInputChannels", 0)) <= 0:
                 continue
@@ -263,8 +256,11 @@ class SyntheticStream(object):
         self.phase = 0.0
 
     def read(self, frames, exception_on_overflow=False):
-        t = (np.arange(frames, dtype=np.float32) + self.phase) / 16000.0
-        data = (0.2 * np.sin(2 * np.pi * 440.0 * t) * 32767).astype(np.int16)
+        time.sleep(frames / SAMPLE_RATE)
+        t = (np.arange(frames, dtype=np.float32) + self.phase) / SAMPLE_RATE
+        # Alternate tone and silence so the deterministic energy VAD also
+        # produces utterances without a microphone or downloaded model.
+        data = (0.2 * np.sin(2 * np.pi * 440.0 * t) * (t % 2 < 1) * 32767).astype(np.int16)
         self.phase += frames
         return data.tobytes()
 
@@ -275,34 +271,37 @@ class SyntheticStream(object):
         pass
 
 
-def capture_loop(stop_event, device_selector, state=None, state_lock=None, channel="game"):
-    """Capture one device into `state`.
+def fail_window(state, error):
+    with STATE_LOCK:
+        if not state["stop"].is_set():
+            state["error"] = error
+            _stop_state("game", state)
 
-    Defaults keep the legacy single-stream call working; the channel API passes
-    its own state and lock so three streams never share a counter or a buffer.
-    """
-    if state is None:
-        state = STATE
-    if state_lock is None:
-        state_lock = STATE_LOCK
-    # Only the game channel feeds the shared ASR: one segmenter cannot keep two
-    # devices apart, and a mixed stream would invent dialogue nobody spoke.
-    # Desktop and player still produce level and tag events.
-    # Game and player lines are worth transcribing; a desktop notification is
-    # not (it is usually a music player or a system chime, and every extra line
-    # costs a full CPU transcription pass). The player channel is off by
-    # default, so this only adds work when the player enabled the microphone.
-    asr_channel = channel if channel in ("game", "player") else None
-    """Capture audio and append feature events until stop_event is set."""
+
+def capture_loop(channel, state, tagger):
+    """Capture one device in a generation-private state."""
+    stop_event = state["stop"]
+    device_selector = state["source"]
     audio = None
-    stream = None
+    window_stream = state["window_stream"]
+    stream = window_stream
+    dtype = "<i2" if window_stream is not None else np.int16
     try:
-        if str(device_selector) == "synthetic":
+        if stop_event.is_set():
+            return
+        if stream is not None:
+            rate = SAMPLE_RATE
+            channels = 1
+            frames_per_chunk = max(1, int(rate * CHUNK_MS / 1000))
+            target = stream.open()
+            info = {"index": -1, "name": str(target.get("processName") or "window")}
+        elif device_selector == "synthetic":
             rate = SAMPLE_RATE
             channels = 1
             frames_per_chunk = max(1, int(rate * CHUNK_MS / 1000))
             stream = SyntheticStream()
             info = {"index": -1, "name": "synthetic", "defaultSampleRate": rate, "maxInputChannels": 1}
+            check_device_name(state, info)
         else:
             import pyaudiowpatch as pyaudio
             audio = pyaudio.PyAudio()
@@ -312,9 +311,14 @@ def capture_loop(stop_event, device_selector, state=None, state_lock=None, chann
                 info = audio.get_default_input_device_info()
             else:
                 info = audio.get_device_info_by_index(int(device_selector))
+            check_device_name(state, info)
             rate = int(info["defaultSampleRate"])
-            channels = max(1, int(info["maxInputChannels"]))
+            channels = int(info["maxInputChannels"])
+            if channels <= 0:
+                raise ValueError("device has no capture channels")
             frames_per_chunk = max(1, int(rate * CHUNK_MS / 1000))
+            if stop_event.is_set():
+                return
             stream = audio.open(
                 format=pyaudio.paInt16,
                 channels=channels,
@@ -323,8 +327,14 @@ def capture_loop(stop_event, device_selector, state=None, state_lock=None, chann
                 input=True,
                 input_device_index=int(info["index"]),
             )
-        with state_lock:
-            state["device"] = {"index": int(info["index"]), "name": str(info["name"]), "rate": rate, "channels": channels}
+        with STATE_LOCK:
+            if stop_event.is_set():
+                return
+            state["device"] = {"index": int(info["index"]), "name": str(info["name"]), "rate": rate,
+                               "channels": channels, **state["binding"]}
+            state["running"] = True
+            state["phase"] = "running"
+            state["ready"].set()
             state["sample_rate"] = rate
             state["channels"] = channels
 
@@ -340,14 +350,28 @@ def capture_loop(stop_event, device_selector, state=None, state_lock=None, chann
         # context for a knock or a footstep without a long reaction lag.
         sound_buffer = []
         sound_tick = 0
+        last_sound = ""
+        last_sound_at = 0.0
+        block_end_ms = None
 
         while not stop_event.is_set():
             raw = stream.read(frames_per_chunk, exception_on_overflow=False)
-            samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            read_ms = window_stream.first_capture_end_ms if window_stream is not None else time.time() * 1000
+            if stop_event.is_set():
+                break
+            samples = np.frombuffer(raw, dtype=dtype).astype(np.float32) / 32768.0
             if channels > 1:
                 samples = samples.reshape(-1, channels).mean(axis=1)
+            if not samples.size:
+                continue
+            # Anchor a sample clock at the first read, not at ASR queue or
+            # inference time. Processing delays never stretch captured audio.
+            duration_ms = samples.size * 1000 / rate
+            block_end_ms = read_ms if block_end_ms is None else block_end_ms + duration_ms
             buffer.append(samples)
-            with state_lock:
+            with STATE_LOCK:
+                if stop_event.is_set():
+                    break
                 state["frames"] += 1
             if len(buffer) < window_chunks:
                 continue
@@ -355,8 +379,7 @@ def capture_loop(stop_event, device_selector, state=None, state_lock=None, chann
             block = np.concatenate(buffer)
             buffer = []
             block = resample_to_16k(block, rate)
-            if asr_channel is not None:
-                ASR.feed(block, asr_channel)
+            ASR.feed(block, channel, stream=state["stop"], capture_end_ms=block_end_ms)
             rms = float(np.sqrt(np.mean(block ** 2)) + 1e-9)
             db = 20.0 * math.log10(rms)
             spectrum = np.abs(np.fft.rfft(block * np.hanning(len(block))))
@@ -384,9 +407,13 @@ def capture_loop(stop_event, device_selector, state=None, state_lock=None, chann
                 silence_sec = 0.0
 
             sound_state, tags, sounds = classify(db, bass, bpm, flux, silence_sec, flatness, speech, high)
-            with state_lock:
+            with STATE_LOCK:
+                if stop_event.is_set():
+                    break
                 state["latest"] = {
-                    "t": int(time.time() * 1000),
+                    **state["binding"],
+                    "channel": channel,
+                    "t": int(block_end_ms),
                     "db": round(db, 1),
                     "bass": round(bass, 3),
                     "bpm": int(bpm),
@@ -399,27 +426,26 @@ def capture_loop(stop_event, device_selector, state=None, state_lock=None, chann
             # One inference per second on the last ~1.5 s. The cost measured on
             # this machine is ~0.02 s per window, so it runs inline; the gate
             # below keeps it from dominating the feature loop.
-            tagger = SOUND["tagger"]
             if tagger is not None and tagger.available():
                 sound_buffer.append(block)
                 while len(sound_buffer) > 4:
                     sound_buffer.pop(0)
                 sound_tick += 1
                 if sound_tick % 3 == 0 and len(sound_buffer) >= 3:
-                    now_sound = time.time()
                     try:
                         labels = tagger.tag(np.concatenate(sound_buffer[-3:]))
                     except Exception as exc:  # noqa: BLE001 - one bad window must not stop capture
-                        SOUND["error"] = str(exc)
+                        with STATE_LOCK:
+                            if not stop_event.is_set():
+                                state["sound_error"] = str(exc)
                         labels = []
                     top = labels[0]["name"] if labels else ""
                     # A knock that repeats is one event, not one per second.
-                    if top and (top != SOUND["last"] or (now_sound - SOUND["lastAt"]) >= 8.0):
-                        SOUND["last"] = top
-                        SOUND["lastAt"] = now_sound
+                    if top and (top != last_sound or (block_end_ms - last_sound_at) >= 8000):
+                        last_sound = top
+                        last_sound_at = block_end_ms
                         sound_event = {
-                            "id": 0,
-                            "t": int(now_sound * 1000),
+                            "t": int(block_end_ms),
                             "kind": "sound",
                             "channel": channel,
                             "db": round(db, 1),
@@ -428,13 +454,9 @@ def capture_loop(stop_event, device_selector, state=None, state_lock=None, chann
                             "labels": labels,
                             "silenceSec": 0.0,
                         }
-                        with state_lock:
-                            sound_event["id"] = next_event_id()
-                            state["events"].append(sound_event)
-                            if len(state["events"]) > MAX_EVENTS:
-                                state["events"] = state["events"][-MAX_EVENTS:]
+                        append_event(state, sound_event)
 
-            now = time.time()
+            now = block_end_ms / 1000
             changed = sound_state != previous_sound_state or tags != previous_tags
             if changed or (now - last_event) >= 5.0:
                 previous_sound_state = sound_state
@@ -455,174 +477,191 @@ def capture_loop(stop_event, device_selector, state=None, state_lock=None, chann
                     "silenceSec": round(silence_sec, 1),
                     "channel": channel,
                 }
-                with state_lock:
-                    event["id"] = next_event_id()
-                    state["events"].append(event)
-                    if len(state["events"]) > MAX_EVENTS:
-                        state["events"] = state["events"][-MAX_EVENTS:]
+                append_event(state, event)
     except Exception as exc:  # noqa: BLE001 - surface the reason instead of dying
-        with state_lock:
-            state["error"] = str(exc)
+        with STATE_LOCK:
+            if not stop_event.is_set():
+                state["error"] = str(exc)
     finally:
+        with STATE_LOCK:
+            _stop_state(channel, state, clear_events=window_stream is not None)
         try:
             if stream is not None:
-                stream.stop_stream()
+                if window_stream is None:
+                    stream.stop_stream()
                 stream.close()
         except Exception:  # noqa: BLE001
             pass
         if audio is not None:
             audio.terminate()
-        with state_lock:
-            state["running"] = False
 
 
-def start_capture(device_selector):
-    with STATE_LOCK:
-        if STATE["running"]:
-            return {"ok": True, "already": True, "device": STATE["device"]}
-        stop_event = threading.Event()
-        STATE["stop"] = stop_event
-        STATE["error"] = ""
-        STATE["running"] = True
-        STATE["events"] = []
-        STATE["next_id"] = 1
-        STATE["frames"] = 0
-        thread = threading.Thread(target=capture_loop, args=(stop_event, device_selector), daemon=True)
-        STATE["thread"] = thread
-        thread.start()
-    # Give the thread a moment to fail loudly (bad device, busy device).
-    time.sleep(0.4)
-    with STATE_LOCK:
-        if STATE["error"]:
-            STATE["running"] = False
-            return {"ok": False, "error": STATE["error"]}
-        return {"ok": True, "device": STATE["device"]}
+def check_device_name(state, info):
+    expected = state["expected_name"]
+    actual = str(info["name"]).strip()
+    if expected and expected != actual:
+        raise ValueError(f"capture device changed: expected {expected!r}, found {actual!r}")
 
 
-def stop_capture():
-    with STATE_LOCK:
-        stop_event = STATE["stop"]
-        STATE["running"] = False
-    if stop_event is not None:
-        stop_event.set()
-    SOUND.update({"last": "", "lastAt": 0.0})
-    return {"ok": True}
+def _stop_state(channel, state, clear_events=True):
+    state["stop"].set()
+    state["running"] = False
+    state["phase"] = "error" if state["error"] else "stopped"
+    state["ready"].set()
+    state["latest"] = None
+    if clear_events:
+        state["events"].clear()
+    ASR.detach(channel, state["stop"])
 
 
-
-def _channel_entry(name):
-    with CHANNEL_LOCK:
-        entry = CHANNELS.get(name)
-        if entry is None:
-            entry = {
-                "state": blank_state(),
-                "lock": threading.Lock(),
-                "stop": None,
-                "source": "",
-                "started_at": 0.0,
-            }
-            CHANNELS[name] = entry
-        return entry
+def _active(state):
+    return state is not None and state["thread"] is not None and not state["stop"].is_set()
 
 
-def start_channel(name, source):
-    """Start one named channel. A second start is reported, not applied twice."""
+def window_request_issue(source, enabled, hwnd, pid, binding_id):
+    if source != "window" or enabled is not True:
+        return "game capture requires source=window and enabled=true"
+    if not hwnd_value(hwnd) or not valid_pid(pid):
+        return "game window capture requires a positive hex HWND and integer PID"
+    if binding_id is not None and not (isinstance(binding_id, str) and 0 < len(binding_id) <= 128):
+        return "invalid game window bindingId"
+    return ""
+
+
+def start_channel(name, source=None, *, expected_name=None, legacy=False, tagger=None, revision=None,
+                  hwnd=None, pid=None, enabled=None, binding_id=None, window_audio_helper=None):
+    """Open and check one device; never report a pending open as running."""
+    global STATE
     if name not in CHANNEL_NAMES:
-        return {"ok": False, "error": "unknown channel: " + str(name), "channel": str(name)}
-    selector = str(source or "").strip() or "loopback"
-    entry = _channel_entry(name)
-    with entry["lock"]:
-        if entry["state"]["running"]:
-            return {"ok": True, "already": True, "channel": name, "source": entry["source"]}
-        state = blank_state()
-        stop_event = threading.Event()
-        state["stop"] = stop_event
-        state["running"] = True
-        entry["state"] = state
-        entry["stop"] = stop_event
-        entry["source"] = selector
-        entry["started_at"] = time.time()
-        thread = threading.Thread(
-            target=capture_loop,
-            args=(stop_event, selector, state, entry["lock"], name),
-            daemon=True,
-        )
-        state["thread"] = thread
-        thread.start()
-    # Give the capture thread a moment to fail loudly (bad device, busy device).
-    time.sleep(0.6)
-    with entry["lock"]:
-        error = entry["state"]["error"]
-        alive = thread.is_alive()
-    if error or not alive:
-        with entry["lock"]:
-            entry["state"]["running"] = False
-        return {"ok": False, "channel": name, "source": selector, "error": error or "device unavailable"}
-    return {"ok": True, "channel": name, "source": selector}
+        return {"ok": False, "channel": str(name), "phase": "error", "error": "unknown channel: " + str(name)}
+    selector = ("loopback" if legacy else DEFAULT_SOURCE[name]) if source is None else str(source).strip()
+    expected = str(expected_name or "").strip()
+    modern_game = name == "game" and not legacy
+    window = modern_game and selector == "window"
+    numeric = selector.isascii() and selector.isdecimal()
+    binding = {}
+    result = {"channel": name, "source": selector}
+    if window:
+        issue = window_request_issue(source, enabled, hwnd, pid, binding_id)
+        if issue:
+            return dict(result, ok=False, phase="error", error=issue)
+        binding = {"hwnd": hwnd, "pid": pid}
+        if binding_id is not None:
+            binding["bindingId"] = binding_id
+        result.update(binding)
+        expected = ""  # identity is the verified HWND/PID, not an audio endpoint name
+    elif modern_game and selector != "synthetic" and not (numeric and expected and enabled is True):
+        return dict(result, ok=False, phase="error",
+                    error="game capture requires a verified window or an enabled named virtual input")
+    elif selector not in ("default", "loopback", "synthetic") and not numeric:
+        return dict(result, ok=False, phase="error", error="invalid capture source: " + selector)
+    with STATE_LOCK:
+        if revision is not None and revision != STOP_REVISION["legacy" if legacy else name]:
+            return dict(result, ok=False, phase="stopped", error="capture cancelled")
+        existing = STATE if legacy else CHANNELS.get(name)
+        other_game = CHANNELS.get("game") if legacy else STATE
+        if name == "game" and _active(other_game):
+            return dict(result, ok=False, phase="error", error="game is already active through the other capture API")
+        already = _active(existing)
+        if already:
+            state = existing
+            if state["source"] != selector or state["expected_name"] != expected or state["binding"] != binding:
+                return dict(result, ok=False, phase="error", error="stop this channel before changing its source or target")
+        else:
+            state = blank_state()
+            state.update(source=selector, expected_name=expected, started_at=time.time(), phase="starting", binding=binding)
+            if window:
+                state["window_stream"] = WindowPcmStream(window_audio_helper, hwnd, pid,
+                                                         lambda error: fail_window(state, error))
+            if legacy:
+                STATE = state
+                CHANNELS.pop("game", None)
+            else:
+                CHANNELS[name] = state
+                if name == "game":
+                    STATE = blank_state()
+            ASR.attach(name, state["stop"], binding=binding)
+            # CED is game-only; all channels still publish labeled level/feature updates.
+            state["sound_tagger"] = tagger if name == "game" else None
+            thread = threading.Thread(target=capture_loop, args=(name, state, state["sound_tagger"]), daemon=True)
+            state["thread"] = thread
+            thread.start()
+    ready = state["ready"].wait(timeout=WINDOW_READY_SEC if window else 1.0)
+    with STATE_LOCK:
+        if not ready and not state["running"] and not state["stop"].is_set():
+            state["error"] = "window audio helper ready timed out" if window else "capture device open timed out"
+            _stop_state(name, state)
+        if state["running"]:
+            return dict(result, ok=True, phase=state["phase"], already=already, device=state["device"])
+        reply = dict(result, ok=False, phase=state["phase"], error=state["error"] or "capture cancelled")
+    if window:
+        _wait_for_capture_close([state])
+    return reply
 
 
-def stop_channel(name):
-    entry = _channel_entry(name)
-    with entry["lock"]:
-        stop_event = entry["stop"]
-        entry["state"]["running"] = False
-    if stop_event is not None:
-        stop_event.set()
+def stop_channel(name, *, legacy=False):
+    if name not in CHANNEL_NAMES:
+        return {"ok": False, "channel": str(name), "error": "unknown channel: " + str(name)}
+    with STATE_LOCK:
+        STOP_REVISION["legacy" if legacy else name] += 1
+        state = STATE if legacy else CHANNELS.get(name)
+        if state is not None:
+            _stop_state(name, state)
+    if state is not None:
+        _wait_for_capture_close([state])
     return {"ok": True, "channel": name}
 
 
+def _wait_for_capture_close(states):
+    # Give normal 50 ms reads time to close before a subsequent start opens the
+    # same device. A hung driver cannot prevent stop from retiring its token.
+    states = list(states)
+    for state in states:
+        window_stream = state["window_stream"]
+        if window_stream is not None:
+            window_stream.close()
+    deadline = time.monotonic() + 0.3
+    for state in states:
+        thread = state["thread"]
+        if thread is not None:
+            thread.join(timeout=max(0, deadline - time.monotonic()))
+
+
+def stop_all_channels():
+    with STATE_LOCK:
+        states = list(CHANNELS.items())
+        for name in CHANNEL_NAMES:
+            STOP_REVISION[name] += 1
+        for name, state in states:
+            _stop_state(name, state)
+    _wait_for_capture_close(state for _, state in states)
+    return [{"ok": True, "channel": name} for name, _ in states]
+
+
 def channel_status():
-    """One entry per channel, in a stable order, for /channels and /health."""
-    out = []
-    with CHANNEL_LOCK:
-        names = list(CHANNELS.keys())
-    for name in names:
-        entry = CHANNELS.get(name)
-        if entry is None:
-            continue
-        with entry["lock"]:
-            state = entry["state"]
-            out.append({
-                "channel": name,
-                "running": bool(state["running"]),
-                "source": entry["source"],
-                "startedAt": entry["started_at"],
-                "lastError": state["error"],
-                "events": len(state["events"]),
-                "frames": state["frames"],
-            })
-    # The legacy /start path is the game channel: report it as such.
+    """One stable, source-labeled status per attempted channel."""
     with STATE_LOCK:
-        legacy_running = bool(STATE["running"])
-        legacy_device = STATE["device"]
-        legacy_error = STATE["error"]
-        legacy_events = len(STATE["events"])
-        legacy_frames = STATE["frames"]
-    if legacy_running and not any(item["channel"] == "game" for item in out):
-        out.insert(0, {
-            "channel": "game",
-            "running": True,
-            "source": legacy_device or "",
-            "startedAt": 0.0,
-            "lastError": legacy_error,
-            "events": legacy_events,
-            "frames": legacy_frames,
-        })
-    return out
+        states = dict(CHANNELS)
+        if STATE["thread"] is not None:
+            states["game"] = STATE
+        return [{
+            "channel": name, "running": state["running"], "phase": state["phase"], "source": state["source"],
+            **state["binding"],
+            "device": state["device"], "startedAt": state["started_at"], "lastError": state["error"],
+            "events": len(state["events"]), "frames": state["frames"],
+            "level": state["latest"] if state["running"] else None,
+        } for name in CHANNEL_NAMES if (state := states.get(name)) is not None]
 
 
-def all_events_since(since):
-    """Every channel's events, merged by id: one cursor serves all streams."""
-    events = []
+def acoustic_poll(since):
+    """Take the merged rows and their global cursor under one lock."""
     with STATE_LOCK:
-        events.extend(event for event in STATE["events"] if event["id"] > since)
-    with CHANNEL_LOCK:
-        entries = [CHANNELS[name] for name in list(CHANNELS.keys())]
-    for entry in entries:
-        with entry["lock"]:
-            events.extend(event for event in entry["state"]["events"] if event["id"] > since)
-    events.sort(key=lambda event: event["id"])
-    return events
+        events = sorted((event for state in [STATE, *CHANNELS.values()] for event in state["events"]
+                         if event["id"] > since), key=lambda event: event["id"])
+        channels = channel_status()
+        return {"events": events, "running": any(item["running"] for item in channels),
+                "nextId": EVENT_ID["value"], "device": STATE["device"],
+                "error": STATE["error"], "channels": channels}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -645,7 +684,8 @@ class Handler(BaseHTTPRequestHandler):
         if length <= 0:
             return {}
         try:
-            return json.loads(self.rfile.read(length).decode("utf-8"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            return body if isinstance(body, dict) else {}
         except Exception:  # noqa: BLE001
             return {}
 
@@ -662,11 +702,14 @@ class Handler(BaseHTTPRequestHandler):
                     "frames": STATE["frames"],
                     "asr": ASR.status(),
                 }
-            # channel_status() takes the same lock: never call it inside the block.
-            payload["channels"] = channel_status()
-            tagger = SOUND["tagger"]
+                payload["channels"] = channel_status()
+                payload["audioProtocol"] = 2
+                payload["running"] = any(row["running"] for row in payload["channels"])
+                game_state = CHANNELS.get("game", STATE)
+                sound_error = game_state.get("sound_error")
+                tagger = game_state.get("sound_tagger") if game_state["running"] else None
             payload["sound"] = tagger.status() if tagger is not None else {"engine": "off", "ready": False}
-            payload["sound"]["error"] = payload["sound"].get("error") or SOUND["error"]
+            payload["sound"].update(channel="game", error=sound_error or payload["sound"].get("error") or "")
             self._json(200, payload)
             return
         if path == "/channels":
@@ -686,26 +729,16 @@ class Handler(BaseHTTPRequestHandler):
                         since = int(part[6:])
                     except ValueError:
                         since = 0
-            events = all_events_since(since)
-            with STATE_LOCK:
-                legacy_running = STATE["running"]
-                legacy_device = STATE["device"]
-                legacy_error = STATE["error"]
-            channels = channel_status()
-            self._json(200, {
-                "events": events,
-                "running": legacy_running or any(item["running"] for item in channels),
-                "nextId": EVENT_ID["value"],
-                "device": legacy_device,
-                "error": legacy_error,
-                "channels": channels,
-            })
+            self._json(200, acoustic_poll(since))
             return
         if path == "/level":
             with STATE_LOCK:
-                latest = STATE["latest"]
-                running = STATE["running"]
-                device = STATE["device"]
+                # Keep the existing single meter scoped to game, rather than
+                # silently presenting desktop or microphone levels as game.
+                state = CHANNELS.get("game", STATE)
+                latest = state["latest"]
+                running = state["running"]
+                device = state["device"]
             age = None if latest is None else max(0, int(time.time() * 1000) - latest["t"])
             self._json(200, {
                 "running": running,
@@ -725,7 +758,8 @@ class Handler(BaseHTTPRequestHandler):
                         since = int(part[6:])
                     except ValueError:
                         since = 0
-            self._json(200, {"events": ASR.events_since(since), "status": ASR.status()})
+            events, status = ASR.poll(since, deferred=False)
+            self._json(200, {"events": events, "status": status})
             return
         if path == "/asr/segments":
             # dsh-speech path: the Host transcriber pulls WAVs, not text.
@@ -736,7 +770,8 @@ class Handler(BaseHTTPRequestHandler):
                         since = int(part[6:])
                     except ValueError:
                         since = 0
-            self._json(200, {"segments": ASR.segments_since(since), "status": ASR.status()})
+            segments, status = ASR.poll(since, deferred=True)
+            self._json(200, {"segments": segments, "status": status})
             return
         self._json(404, {"error": "unknown path"})
 
@@ -745,13 +780,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/start":
             body = self._body()
             selector = body.get("device", "loopback")
+            with STATE_LOCK:
+                revision = STOP_REVISION["legacy"]
             # The sound tagger is configured before capture starts: loading a
             # model mid-stream would drop the first second of audio.
-            sound = configure_sound(bool(body.get("soundTags")), body.get("soundModel"))
+            sound, tagger = configure_sound(bool(body.get("soundTags")), body.get("soundModel"))
             # A machine with no capture device must get a JSON error, not a
             # dropped connection: the old path let the exception escape do_POST.
             try:
-                result = start_capture(selector)
+                result = start_channel("game", selector, expected_name=body.get("deviceName"),
+                                       legacy=True, tagger=tagger, revision=revision)
             except Exception as exc:  # noqa: BLE001 - report, never kill the handler
                 result = {"ok": False, "error": str(exc)}
             result["sound"] = sound
@@ -760,28 +798,51 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/channels/start":
             body = self._body()
             wanted = body.get("channels")
+            if "channels" not in body:
+                wanted = [body]
             if not isinstance(wanted, list):
-                wanted = [{"channel": body.get("channel", "game"), "source": body.get("source", "loopback")}]
+                self._json(200, {"ok": False, "error": "channels must be an array", "results": []})
+                return
+            with STATE_LOCK:
+                revisions = dict(STOP_REVISION)
+            window_token = getattr(self.server, "window_audio_token", b"")
+            supplied_token = self.headers.get("x-fgc-window-audio-token", "").encode("latin-1")
+            window_authorized = not window_token or hmac.compare_digest(supplied_token, window_token)
+            game_enabled = any(isinstance(item, dict) and item.get("channel") == "game"
+                               and item.get("enabled") is not False
+                               and (item.get("source") != "window" or window_authorized) for item in wanted)
+            sound, tagger = configure_sound(game_enabled and bool(body.get("soundTags")), body.get("soundModel"))
             results = []
             for item in wanted:
                 if not isinstance(item, dict):
+                    results.append({"ok": False, "error": "channel item must be an object"})
                     continue
-                if item.get("enabled") is False:
+                name = item.get("channel")
+                if name == "game" and str(item.get("source") or "window").strip() == "window" and not window_authorized:
+                    results.append({"ok": False, "channel": "game", "source": "window", "phase": "error",
+                                    "error": "window audio start is not authorized by the Host"})
                     continue
-                results.append(start_channel(item.get("channel", "game"), item.get("source", "loopback")))
-            self._json(200, {"ok": all(result.get("ok") for result in results) if results else True, "results": results})
+                if item.get("enabled") is False and name in ("desktop", "player"):
+                    results.append({"ok": True, "channel": name, "enabled": False})
+                    continue
+                revision = revisions[name] if isinstance(name, str) and name in CHANNEL_NAMES else None
+                results.append(start_channel(name, item.get("source"), expected_name=item.get("deviceName"),
+                                             tagger=tagger, revision=revision, hwnd=item.get("hwnd"), pid=item.get("pid"),
+                                             enabled=item.get("enabled"), binding_id=item.get("bindingId"),
+                                             window_audio_helper=getattr(self.server, "window_audio_helper", None)))
+            self._json(200, {"ok": all(result["ok"] for result in results), "results": results, "sound": sound})
             return
         if path == "/channels/stop":
             body = self._body()
             wanted = body.get("channels")
-            if not isinstance(wanted, list) or not wanted:
-                with CHANNEL_LOCK:
-                    wanted = list(CHANNELS.keys())
-            results = [stop_channel(name) for name in wanted]
-            self._json(200, {"ok": True, "results": results})
+            if wanted is not None and not isinstance(wanted, list):
+                self._json(200, {"ok": False, "error": "channels must be an array of channel names"})
+                return
+            results = [stop_channel(name) for name in wanted] if wanted else stop_all_channels()
+            self._json(200, {"ok": all(result["ok"] for result in results), "results": results})
             return
         if path == "/stop":
-            self._json(200, stop_capture())
+            self._json(200, stop_channel("game", legacy=True))
             return
         if path == "/asr/start":
             self._json(200, ASR.start(self._body()))
@@ -790,7 +851,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, ASR.stop())
             return
         if path == "/shutdown":
-            stop_capture()
+            stop_all_channels()
+            stop_channel("game", legacy=True)
             ASR.stop()
             self._json(200, {"ok": True})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -802,15 +864,30 @@ def main():
     parser = argparse.ArgumentParser(description="Audio feature sidecar for 肥鱼实况")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--window-audio-helper", metavar="DLL", help="Host-configured native window audio helper")
+    parser.add_argument("--parent-pid", type=int, help="exit when this Windows Host process exits")
     args = parser.parse_args()
+    if args.parent_pid is not None and os.name == "nt":
+        from host_watchdog import watch_host
+
+        if not valid_pid(args.parent_pid) or args.parent_pid == os.getpid():
+            parser.error("--parent-pid must identify the Windows Host process")
+        try:
+            watch_host(args.parent_pid)
+        except (OSError, RuntimeError) as error:
+            parser.error(f"cannot watch --parent-pid: {error}")
     server = ThreadingHTTPServer((args.host, args.port), Handler)
+    server.window_audio_helper = args.window_audio_helper
+    server.window_audio_token = os.environ.pop("FGC_WINDOW_AUDIO_TOKEN", "").encode("utf-8")
     print(f"[audio] listening on http://{args.host}:{args.port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        stop_capture()
+        stop_all_channels()
+        stop_channel("game", legacy=True)
+        ASR.stop()
         server.server_close()
     return 0
 

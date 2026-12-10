@@ -218,7 +218,7 @@ WGC 是**第三种并列选项**，不改变前两种：旧配置（没有 `wind
 
 左侧栏「盯屏 开 / 关」，点一下切换，每 2 秒刷新状态。
 
-- **开**：按当前配置启动窗口或全屏采样、变化存帧与 OCR。锁定的窗口不需要在前台，也不怕被覆盖，标题变化同样不会让它停；只有窗口不可读时这一帧失败并自动重试。侧栏只有「开 / 关」两个状态。配置音源时可查看音频与转写诊断，默认不作为目标素材；确认来源后可启用 `trustAudioSource`。
+- **开**：按当前配置启动窗口或全屏采样、变化存帧与 OCR。锁定的窗口不需要在前台，也不怕被覆盖，标题变化同样不会让它停；只有窗口不可读时这一帧失败并自动重试。侧栏只有「开 / 关」两个状态。在「声音与转写」设置游戏、桌面或玩家音频。游戏通道必须选择隔离输入并确认才能作为目标素材；桌面/玩家不作为剧情来源，远端转写需逐路授权。见[三通道音频](AUDIO-CHANNELS.md)。
 - **关**：停止采样、音频、转写，收掉两个 sidecar 进程，清掉临时对话带文件，并停止主动提醒。
 - 关闭状态下 `game_look`、`game_audio start`、`game_speech start` 一律拒绝执行；`game_watch` 没有启停动作。
 - 开关状态不持久化：插件重载后回到关闭，避免意外持续采集。
@@ -325,7 +325,7 @@ WGC 是**第三种并列选项**，不改变前两种：旧配置（没有 `wind
     memoryAutoCharacter: false # 名字首次出现自动建人物档（默认关；只认 asrHotwords 里声明的名字，出现两次才记）
     autoNotify: false
     wakeWithImage: true        # 唤醒消息里直接附带当前帧
-    petBackend: off            # off | dsh-pet | webhook | standalone
+    petBackend: off            # off | dsh-pet | webhook | standalone | fish-withu
     standalonePort: 17890      # 独立桌宠端口（127.0.0.1）
     standaloneToken: ''        # 配对令牌；空 = 读 %LOCALAPPDATA%\\dsh-standalone-pet\\config.json
     petEndpoint: ''            # 留空自动用本机端口
@@ -352,7 +352,7 @@ WGC 是**第三种并列选项**，不改变前两种：旧配置（没有 `wind
 | 组 | 内容 |
 |---|---|
 | **画面** | 采集范围、窗口目标、采样间隔、变化阈值、自动裁黑边、**文字识别（OCR）开关 + 引擎卡片**、变化时主动提醒及其间隔/上限 |
-| **音频** | 音频输入、电平表、**语音转写（ASR）开关 + 引擎卡片** |
+| **声音与转写** | 游戏、桌面、玩家三个音频通道，逐路设置设备与远端转写授权；电平表、**语音转写（ASR）开关及引擎** |
 | **缓存与保留** | 保留时长档位（15 / 30 / 60 分钟 / 自定义）+ 预估磁盘占用；选「自定义」才展开磁盘保留帧数、拼图取帧上限、事件队列容量、文字事件条数 |
 
 OCR / ASR 是开关 + 卡片的结构：开关关掉时只留一行，卡片里的引擎、语言、批大小等参数一起收起；
@@ -361,7 +361,7 @@ OCR 那三个调参项（一次读几帧、对话带缓冲、重复静音阈值�
 ## 宠物广播（build 20）
 
 陪看的一句话可以交给 DSH 外的窗口显示。后端是一个可替换的接口（`lib/pet-backend.js`），
-目前四种，配置项 `petBackend` 选：
+目前五种，配置项 `petBackend` 选：
 
 | 后端 | 做什么 |
 |---|---|
@@ -369,6 +369,7 @@ OCR 那三个调参项（一次读几帧、对话带缓冲、重复静音阈值�
 | `dsh-pet` | `POST http://127.0.0.1:<当前端口>/dsh-pet-7340/broadcast?pet=<名字>&surface=any`，气泡里带文字、可选图片、停留时长 |
 | `webhook` | `POST <petEndpoint>`，JSON `{ text, imageUrl?, durationMs?, source, kind }`，留给自建 Live2D 或任何能收 JSON 的窗口 |
 | `standalone` | 独立桌面宠物 `standalone-pet`：`POST /v1/messages`，并消费 `/v1/status`、`/v1/events` 做连接状态与回声时序 |
+| `fish-withu` | 鱼你一起 `dsh-fish-withu`：同一 Host 进程里的 Cordis 服务 `fishWithU`，直接 `say(text, { interrupt })`，无端口、无令牌、无 HTTP |
 
 ### 独立桌宠（`standalone`）
 
@@ -405,7 +406,7 @@ OCR 那三个调参项（一次读几帧、对话带缓冲、重复静音阈值�
   事件拉取失败/超时/未显示时降级为「发送时刻登记」并记 `pet-echo` 决策日志（`mode=fallback`），
   不把降级时间伪装成显示时间；请求了语音但没收到 `speechStarted` 时不登记 spoken，避免静音/跳过
   的 TTS 让 ASR 过滤器误吞真实台词。
-- 设置页：四选一「关闭 / dsh-pet 桌宠 / Webhook（自建）/ 独立桌宠（standalone-pet）」；选中独立
+- 设置页：五选一「关闭 / dsh-pet 桌宠 / 鱼你一起（dsh-fish-withu）/ Webhook（自建）/ 独立桌宠（standalone-pet）」；选中独立
   桌宠后显示端口、配对令牌、连接状态与「测试气泡」按钮。状态与测试气泡经 Host 的两个回环路由
   `/dsh-game-companion/pet-standalone/status|test` 代理（浏览器不能直连应用），**不要求盯屏开启**。
 - 插件**不调用** `/v1/control`；静音/跳过只走应用托盘。
@@ -415,6 +416,62 @@ OCR 那三个调参项（一次读几帧、对话带缓冲、重复静音阈值�
   `bubbleShown` 时刻登记一次；该次启动 `speechAvailable=false`、事件为 `speechSkipped`，所以登记为
   非 spoken（没有假装收到 `speechStarted`）。错误路径：错误令牌返回 401 且不发送，离线端口 2ms
   内返回 `ECONNREFUSED`，都不阻塞调用方。
+
+### 鱼你一起（`fish-withu`）
+
+`dsh-fish-withu`（「鱼你一起」）也是 DSH 插件，和本插件跑在**同一个 Host 进程**里，所以这一档
+不走 HTTP：它 `apply()` 时用 `ctx.provide('fishWithU', …)` 注册服务，本插件每次发送时
+`ctx.get('fishWithU')` 现取（没装/没启用就是 `null`），再调用 `say(text, { interrupt })`。
+
+| 情况 | 结果 |
+|---|---|
+| 服务存在、页面已连接 | `{ ok: true, chunks }`，气泡按它自己的 `bubbleMaxChars` 拆分排队 |
+| 服务存在、窗口没开 | `say()` 会先拉起窗口（和 `/desktop-pet <文字>` 一样），最多等 12s；页面没连上则抛「桌宠页面未连接」，记 `not-connected` 软失败 |
+| 插件没装/没启用 | `{ ok: false, code: 'not-loaded', softFail: true }`，记 `fish-withu 未加载`，不会伪装成网络故障 |
+| 气泡被拒 | `{ ok: false, code: 'not-shown' }` |
+
+- **不用配端口和令牌**：`petEndpoint`、`petName`、`standalonePort`、`standaloneToken` 这一档全部忽略；
+  退避表按固定键 `fish-withu@local` 记（`lib/delivery-outcome.js`），不参与独立桌宠的 1s 租约和 2s 健康探测。
+- **语音**：`petSpeak` 不影响它——声音由鱼你一起自己的「声音」设置决定；但她接受**逐行情绪参数**，
+  所以脚本层会按标签传 `emotion`（见下节）。
+- 设置页选中这一档后显示「脚本 / 语气词 / 连接与测试」：脚本与语气词是她的专用开关，连接与测试
+  （已连接 / 启动中 / 未启动 / 未加载 + 测试气泡）经 `/dsh-game-companion/pet-fish-withu/status|test`
+  代理，同样**不要求盯屏开启**。
+- **本机联调（2026-12-09）**：在 desktop profile 里启用 `dsh-fish-withu` 后，
+  `GET /dsh-game-companion/pet-fish-withu/status` 返回 `{"ok":true,"state":"connected","loaded":true,"running":true,"ready":true}`；
+  `POST …/test` 返回 `{"ok":true,"shown":true,"chunks":1}`，宠物窗口当场出现「鱼你一起连接正常」。
+
+#### 脚本层（`fishWithUScript` / `fishWithUTone`）
+
+鱼你一起的公开语言是「`emotion` 参数 + 正文里的 `〔身体指令〕` / `(语气词)` / `<#停顿#>`」；
+六个尾标签在她那边什么都不是，所以在 `deliverPetLine` 里加了一层翻译（`lib/fish-withu-script.js`，纯函数）：
+
+| 标签 | `emotion` | 指令 | 语气词（开关打开时） |
+|---|---|---|---|
+| 吓 | `surprised` | `〔＞＜〕` | `(喘气)` |
+| 困 | `calm` | `〔闭眼〕` | `(叹气)` |
+| 吃 | `happy` | `〔微笑〕` | — |
+| 乐 | `happy` | `〔得意〕` | `(轻笑)` |
+| 尬 | **不发** | `〔冷汗〕` | `(清嗓子)` |
+| 疑 | **不发** | `〔圈圈眼〕` | — |
+| 🧩 谜题 | — | `〔眼镜 竖食指〕` | — |
+| 事实句 | — | — | — |
+
+四条实现规则：
+
+1. **只发她认识的七个情绪词**。`puzzled` / `curious` 不在她的枚举里，硬发会让音色不支持时整条语音失败，
+   所以这两档只演不说话。
+2. **指令算字数**：她的 `bubbleMaxChars`（默认 26，从 `status().config.bubbleMaxChars` 现取）把
+   `〔…〕` 也数进去。陪看句在 shaping 前就把指令长度扣掉（`fishWithuLineLimit`），所以一条仍是
+   一条气泡；谜题句故意不扣——宁可让她把提示拆成两条气泡，也不切掉线索。
+3. **只给第一条气泡加指令**。`petSaySequence` 给后续分段打 `scriptFirst: false`，避免一句回复里
+   重复演同一个动作；惊吓短句也走这里（`anim` 条件已放宽到 fish-withu）。
+4. **`<#停顿#>` 不做**：`cleanPetText` 会删掉 `#` 和 `>`，停顿只能绕过清洗在最后一刻拼；一条气泡
+   只有 26 字，且多段之间本来就有发送间隔。
+
+每次翻译写一条 `kind: fish-withu-script` 决策日志（`cue` / `tone` / `emotion` / `dropped` / `chars`），
+`dropped` 取 `''`（全用上）、`budget`（指令放不下）、`fact`、`segment`、`disabled`、`empty`。
+开关关掉时整条路径退化为「纯文字 + 不发情绪」；测试气泡不带标签，所以始终只说话。
 
 **触发方式（方案 B）**：不是播报机械摘要，而是**回显模型自己那句回复**。机制是监听宿主的
 `session/event`：一次唤醒打开 90 秒窗口，窗口内该会话的第一段 `assistant/message` 文本会被发给宠物；
@@ -426,7 +483,7 @@ OCR 那三个调参项（一次读几帧、对话带缓冲、重复静音阈值�
 |---|---|---|
 | `petOnlyMarked` | 开 | 只有模型以 **🐟** 开头的回复才进气泡；「无」和闲聊都不发。唤醒消息末尾会自动附上这条规则 |
 | `petMaxChars` | 120 | 气泡最长多少字，超出按句子断点裁；Markdown（代码块/加粗/链接）先洗掉 |
-| `petSpeak` | 开 | 让桌宠用自己的语音通道把这句话读出来（dsh-pet / 独立桌宠传 `speak: true`） |
+| `petSpeak` | 开 | 让桌宠用自己的语音通道把这句话读出来（dsh-pet / 独立桌宠传 `speak: true`；鱼你一起按它自己的声音设置念） |
 
 `petWithFrame` 默认**关**：玩家本来就看着那一帧，气泡再贴图只是重复；需要时再开。
 
@@ -535,6 +592,12 @@ OCR 那三个调参项（一次读几帧、对话带缓冲、重复静音阈值�
 `normal` 约 1/3，并且犹豫只出现在多句气泡的第二句——气泡必须从第一个字开口。算法来自
 [dsh-fish-tone](https://github.com/MX3a48c5/dsh-fish-tone)（MIT），裁掉了它的废话、语病层和微标记，
 只留尾巴与犹豫（`lib/tone.js`）。决策日志里每次实际改写记一条 `kind: "tone"`（加了几个字、哪一档）。
+
+句子里有两道「整句不动」的保护，都可以单独关：`toneGuardSpans`（默认 `true`）拦下含中文引号
+`「」『』`、冒号或数字的句子——剧情向游戏几乎句句带引号，这时可以关掉它，只保留代码/链接的硬禁区；
+`toneGuardSerious`（默认 `true`）拦下含 `死/杀/血/哭/告别/对不起` 等词的句子，关掉前先想清楚是否
+接受紧张场景里的语气字。两个开关在设置页「提醒与桌宠 → 桌宠与吐槽 → 语气词禁区」里，状态行也会
+显示「禁区 引号/数字 开、沉重词 开」。
 
 ### 气泡排队
 dsh-pet 每收到一句就**替换**气泡，所以两次回复挨得近时，第二句会把第一句从屏幕中间抹掉。
@@ -731,7 +794,7 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
   把 640 宽的 PNG 存成附件、和文字一起发出去，模型不用再调 `game_look`，省一次工具往返（约 1–2 秒）。
   附件服务不可用、帧读不到或图片被拒时自动退回纯文字。`game_watch status` 会显示附图能力与已发送条数。
 
-参考项目的分析见 [REFERENCE-watch-along.md](REFERENCE-watch-along.md)。
+
 - **build 20**：新增「宠物」后端（`petBackend` = off / dsh-pet / webhook）。方案 B：唤醒后 90 秒窗口内，
   该会话第一段 assistant 文本回显到宠物气泡（带最新一帧），而不是播报变化百分比。webhook 后端给自建
   Live2D 留了同一个 `say()` 契约。
@@ -984,7 +1047,7 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
   - **人物与分段**：新增 `lib/speaker.js`（自报才算说话者、立绘只证明在场、别名需显式 link）与 `lib/segment.js`（GAME OVER/返回标题/开始游戏/TURE END 等分段事件）。失败或重试会关闭谜题作用域并 bump 分段，但不会清掉已证人物事实。
   - **影子**：新增 `shadowMode`（默认关，配置页「全局影子运行」）。开启后唤醒、吐槽、事实吐槽、惊吓短句都只写 `wake-shadow / banter-shadow / scare-shadow`，自动外发为 0；`lib/visual-events.js` 另记录少量无对白视觉候选 `visual-shadow`。
   - **采集没有暂停状态**：窗口模式锁定窗口后不再要求它在前台、不被遮挡，也不因标题变化暂停；启动时按标题/进程查找目标窗口（跳过 DSH 自己的窗口），之后按客户区矩形抓取屏幕像素。只有窗口消失、被替换或整块移出所有显示器这些“没有像素可抓”的情况才报一次采集失败，下一拍自动重试。代价是：切到聊天软件时，聊天窗口会进入画面和 OCR；需要干净素材时仍应把目标窗口放在最前。
-  - **测试与回放**：`tests/scare-gate`、`pet-contract`、`pet-queue`、`session-event`、`scene-evidence`、`delivery-ledger`、`puzzle-scope`、`segment`、`speaker`、`shadow-mode` 等；`tools/replay-first-batch.mjs` 至 `replay-fourth-batch.mjs` 用 2026-12-05 数据离线回放。
+  - **测试**：`tests/scare-gate`、`pet-contract`、`pet-queue`、`session-event`、`scene-evidence`、`delivery-ledger`、`puzzle-scope`、`segment`、`speaker`、`shadow-mode` 等。
 - **build 46**（2026-12-08 小 VLM 接通本机 Ollama）：
   - **传输**：`lib/vision-client.js` 新增 `requestOllamaCaption` / `warmOllamaModel`。只连 `127.0.0.1:<port>`，先 `/api/show` 校验 `vision` 能力与是否为远程别名（`remote_model` / `remote_host`），再 `/api/chat` 传一帧 base64；`keep_alive 30m`、`num_ctx 2048`、`num_predict 96`、`temperature 0.2`；帧上限 4 MB、回复上限 256 KB，拒绝重定向。
   - **缓存**：新增 `lib/vision-caption.js`。描述按「帧路径 + 采样时间」缓存 30 秒；每次只允许一个推理在跑；唤醒最多等 2.5 秒，模型慢时唤醒照常发出，结果留给下一次唤醒。
@@ -1004,3 +1067,17 @@ dsh-pet 有一个独立于气泡的动作接口：`POST /dsh-pet-7340/anim?pet=m
   - **掉线语义**：已知离线时跳过 1 Hz 租约写、投递改为单槽暂存最新一句（`offline-hold`，不计投递退避）；恢复时清端点退避、立即续约、只补发最新一句（过期记 `offline-expired`）。`pet-health` 翻转日志带 `from/to/detail/afterMs`。
   - **状态面**：`game_watch status` / `watchState` 的 `pet.health` 与 `pet.delivery.held`；配置页打开/刷新仍是唯一付费做完整 `status()` 的入口，结果写回缓存。
   - **测试**：`tests/pet-health`（23）、`tests/pet-health-wiring`（11）、`tests/pet-backend`（19）、`tests/pet-standalone`（29）、`tests/pet-standalone-route`（4，含"一次状态探活后 game_watch 读同一份缓存"）。
+
+- **build 59**（2026-12-09 鱼你一起桌宠接入）：
+  - **新后端 `petBackend=fish-withu`**：`lib/pet-backend.js` 新增第五档，走同进程 Cordis 服务而不是 HTTP——每次发送 `ctx.get('fishWithU')` 现取（插件重载即生效），调用 `say(text, { interrupt })`；没装/没启用记 `not-loaded` 软失败，页面没连上记 `not-connected`，都不伪装成网络故障。
+  - **对端接口**：`dsh-fish-withu` 在 `apply()` 里 `ctx.provide('fishWithU', { say, clear, status, start, show, hide, openSettings })`，是它的唯一对外入口；循环回环服务器的一次性 token 不外借。
+  - **设置页**：`显示在哪` 增加「鱼你一起（dsh-fish-withu）」，选中后显示「连接与测试」（`/dsh-game-companion/pet-fish-withu/status|test`），状态区分已连接 / 启动中 / 未启动 / 未加载，测试气泡经同一后端发出；不需要端口、令牌或盯屏开关。
+  - **退避键**：`deliveryEndpointKey` 为它固定 `fish-withu@local`，不参与独立桌宠的 1s 租约与 2s 探活。
+  - **测试**：`tests/pet-fish-withu`（6，路由 + 服务注入）、`tests/pet-fish-withu-client-wiring`（4，选项/归一化/面板）、`tests/pet-backend` 新增 6 条、`tests/delivery-outcome` 新增 1 条。
+
+- **build 60**（2026-12-10 鱼你一起脚本层）：
+  - **情绪与身体**：新增 `lib/fish-withu-script.js`（纯函数）。六标签按决策表翻译：`吓→surprised+〔＞＜〕`、`困→calm+〔闭眼〕`、`吃→happy+〔微笑〕`、`乐→happy+〔得意〕`、`尬→〔冷汗〕`、`疑→〔圈圈眼〕`；谜题提示带 `〔眼镜 竖食指〕`。`puzzled`/`curious` 不在她的七个情绪词里，只演不发。服务层补上 `emotion` 透传（SCRIPT.md 承诺过，之前被 wrapper 丢了）。
+  - **两个专用开关**：`fishWithUScript`（默认开，标签→情绪+指令）、`fishWithUTone`（默认关，`(轻笑)`/`(喘气)`/`(叹气)`/`(清嗓子)`，仅 MiniMax speech-2.8 系列且会真的出声）。设置页在鱼你一起这一档显示，语气词随脚本开关禁用。
+  - **字数**：她的 `bubbleMaxChars`（默认 26）把 `〔…〕` 也算进去，所以 `petSay` 在 shaping 前按指令长度减预算（`fishWithuLineLimit`）；谜题句不扣，宁可让提示拆成两条气泡。只给第一条气泡加指令（`scriptFirst`），后续分段不加。
+  - **日志**：每次翻译写 `kind: fish-withu-script`（`cue`/`tone`/`emotion`/`dropped`/`chars`），`dropped` 区分 `budget`/`fact`/`segment`/`disabled`/`empty`。
+  - **测试**：`tests/fish-withu-script`（13）、`tests/pet-fish-withu-script-wiring`（9）、`tests/pet-fish-withu-client-wiring` 增至 6、`tests/pet-backend` 增至 26（含 emotion 透传）。

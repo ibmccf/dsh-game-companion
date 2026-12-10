@@ -2,8 +2,8 @@
 /**
  * review-pack.mjs — one session's plugin logs into a review bundle + task sheet.
  *
- *   node tools/review-pack.mjs --from "2026-12-07 21:00" --to "2026-12-07 21:40" \
- *     --log-dir logs --out ..\复盘与计划\review-...
+ *   node tools/review-pack.mjs --from "21:00" --to "21:40" \
+ *     --log-dir logs --out ./review-local
  *
  * Complementary to tools/debrief.mjs: that one reads the DSH session log (the real
  * prompt and reply text) and builds index.html; this one reads the plugin's own
@@ -14,7 +14,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { buildDialogue, buildTimeline, clockOf, filterWindow, framesToCopy, parseJsonl, renderPrompt, summarize } from '../lib/debrief.js'
+import { DEBRIEF_TEMPLATE, buildDialogue, buildTimeline, clockOf, filterWindow, framesToCopy, parseJsonl, renderPrompt, summarize } from '../lib/debrief.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const plugin = resolve(here, '..')
@@ -137,8 +137,7 @@ const session = [
   '| 素材目录 | ' + outDir + ' |',
 ].join('\n')
 
-const templatePath = join(plugin, 'docs', '复盘提示词.md')
-const template = existsSync(templatePath) ? readFileSync(templatePath, 'utf8') : '# 复盘\n\n{{SESSION}}\n\n{{FILES}}\n\n{{STATS}}\n'
+const template = DEBRIEF_TEMPLATE
 writeFileSync(join(outDir, '复盘任务书.md'), renderPrompt(template, { session, files, stats: statsBlock }), 'utf8')
 writeFileSync(join(outDir, 'README.md'), '# 复盘素材包 · ' + stats.window.start + '–' + stats.window.end + '\n\n由 tools/review-pack.mjs 从插件日志生成，只读不采集。\n\n## 目录\n\n' + files + '\n', 'utf8')
 

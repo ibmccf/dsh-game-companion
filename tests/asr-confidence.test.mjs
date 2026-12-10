@@ -28,6 +28,7 @@ test('ASR confidence is produced by the sidecar and carried into events', () => 
 })
 
 test('low-confidence lines are marked in prompts and skipped for auto-memory', () => {
-  assert.match(source, /if \(!heard\.lowConfidence\) \{[\s\S]*noteCandidateText\(text, 'asr'\)/)
+  assert.match(source, /speechPolicy\(route, \{ trusted: observedAudioTrusted\(\), confidence, floor: asrMinConfidence\(\), selfEcho \}\)/)
+  assert.match(source, /if \(storyEligible\) \{\s*\/\/ The source matters:[\s\S]*?noteCandidateText\(text, 'asr'\)/)
   assert.match(source, /!line\.lowConfidence && !isEchoOfSelf/)
 })

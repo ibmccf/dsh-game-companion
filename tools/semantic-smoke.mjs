@@ -35,10 +35,11 @@ if (health === null || health.model === null) {
 }
 check('a model is loaded with 512 dimensions', health.dim === 512)
 
+// Invented near-paraphrases exercise both thresholds without using archived replies.
 const texts = [
-  '晚樱笑着说出这句好话，反倒让人更不放心了。',
-  '晚樱的脸一下沉了，刚才那点笑全没了。',
-  '兔子偏蹲在路边，勾着人往岔里走。',
+  '港口的灯塔在大雾中亮起，给晚归的船只指路。',
+  '海港的灯塔穿透浓雾，为夜里归港的船引路。',
+  '烘焙前把面团放入冰箱冷藏半小时。',
 ]
 const first = await client.embed(texts)
 check('embed returns one vector per text', first !== null && first.vectors.length === texts.length)

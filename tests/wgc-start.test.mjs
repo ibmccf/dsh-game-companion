@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { createServer } from 'node:http'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -126,6 +127,7 @@ function mockWgc(t, options = {}) {
   })
   t.mock.method(WgcAgent.prototype, 'stop', async function () { calls.stops += 1; return { ok: true, stopped: true } })
   t.mock.method(WgcAgent.prototype, 'dispose', async function () { calls.disposes += 1 })
+  if (options.saveBand) t.mock.method(WgcAgent.prototype, 'saveBand', options.saveBand)
   return { calls, statusListeners, frameListeners }
 }
 
@@ -243,6 +245,72 @@ test('the BitBlt backend still starts CaptureAgent and is labelled native', asyn
     assert.equal(on.value.capture.source, 'bitblt')
     assert.equal(captureStarts, 1)
     assert.equal(wgcStarts, 0)
+  } finally {
+    await stopWatch(host)
+    host.cleanup()
+  }
+})
+
+test('live Xiaomi OCR submits one subtitle crop and records it through WGC', { timeout: 12000 }, async (t) => {
+  const requests = []
+  const server = createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    requests.push({ path: req.url, payload: JSON.parse(Buffer.concat(chunks)) })
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify(req.url === '/api/show'
+      ? { capabilities: ['vision', 'completion'] }
+      : { done: true, done_reason: 'stop', response: '窗外下着小雨。' }))
+  })
+  await new Promise((resolve, reject) => server.listen(0, '127.0.0.1', resolve).once('error', reject))
+  t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve) }))
+  useWgcEnv(t, await wgcFixtures())
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0xkAAAAASUVORK5CYII=', 'base64')
+  let cropCount = 0
+  const wgc = mockWgc(t, {
+    async saveBand(path) {
+      cropCount++
+      await writeFile(path, png)
+      return { ok: true, sampledAt: Date.now(), backend: 'wgc', sourceMode: 'window', hwnd: 77, pid: 88,
+        title: 'WGC Game', proc: 'game.exe', captureStatus: 'ok' }
+    },
+  })
+  t.mock.method(CaptureAgent.prototype, 'ensure', async function () { return this })
+  t.mock.method(CaptureAgent.prototype, 'dispose', async () => {})
+  const host = await harness(t, { captureMode: 'window', windowCaptureBackend: 'wgc', processName: 'game.exe',
+    ocrEngine: 'xiaomi-ocr', ocrXiaomiPort: server.address().port })
+  const route = (name) => host.routes.get(`/dsh-game-companion/${name}`)
+  try {
+    const preflight = await reply(route('selfcheck'), 'GET')
+    assert.match(preflight.value.checks.find(({ id }) => id === 'ocr').detail, /Xiaomi-OCR-0.*盯屏关闭/u)
+    await reply(route('watch-toggle'), 'POST', { enabled: true })
+    host.store.ocrXiaomiPort = 1024
+    const frameAt = Date.now() + 2
+    wgc.frameListeners[0]({ ev: 'frame', seq: 3, i: 3, sampledAt: frameAt, t: frameAt, w: 640, h: 360,
+      mean: ['000000'], diff: 0.5, rows: null, back: null, backend: 'wgc', sourceMode: 'window',
+      captureStatus: 'ok', hwnd: 77, pid: 88, title: 'WGC Game', proc: 'game.exe' })
+    let result
+    for (let attempt = 0; attempt < 80; attempt++) {
+      result = (await reply(route('watch-state'), 'GET')).value
+      if (requests.some(({ path }) => path === '/api/generate') || result.error) break
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    assert.equal(result.error, undefined)
+    assert.equal(cropCount, 1)
+    assert.deepEqual(requests.map(({ path }) => path), ['/api/show', '/api/generate'])
+    assert.deepEqual(requests[1].payload.images, [png.toString('base64')])
+    host.store.ocrEngine = 'rapidocr'
+    let ocrDetail = ''
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const pending = await reply(route('selfcheck'), 'GET')
+      ocrDetail = pending.value.checks.find(({ id }) => id === 'ocr').detail
+      if (ocrDetail.includes('窗外下着小雨。')) break
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    assert.match(ocrDetail, /Xiaomi-OCR-0.*重新开启盯屏.*窗外下着小雨。/u)
+    host.store.ocrEngine = 'off'
+    const off = await reply(route('selfcheck'), 'GET')
+    assert.equal(off.value.checks.find(({ id }) => id === 'ocr').status, 'off')
   } finally {
     await stopWatch(host)
     host.cleanup()

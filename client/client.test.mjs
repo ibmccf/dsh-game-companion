@@ -153,8 +153,20 @@ let wgcFixture = { backend: 'wgc', available: false, code: 'helper_missing', rea
 let petStatusFixture = { state: 'connected', ok: true, port: 17890, tokenSource: 'app-config', protocol: { name: 'dsh-pet-protocol', version: 1 } }
 let petTestFixture = { ok: true, state: 'connected', messageId: 'p-test', shown: true, shownAt: 1234, delivery: 'event' }
 let petTestCalls = 0
+let audioDeviceFixture = {
+  loopback: [{ index: 1, name: 'Speakers' }],
+  input: [{ index: 7, name: 'Game Cable' }, { index: 8, name: 'Microphone' }],
+  routing: { line: '游戏=关闭 · 桌面=loopback' },
+}
+let audioLevelFixture = { running: false }
 globalThis.fetch = async (url, options) => {
   const target = String(url)
+  if (target.includes('/dsh-game-companion/audio-devices')) {
+    return { ok: true, json: async () => audioDeviceFixture }
+  }
+  if (target.includes('/dsh-game-companion/audio-level')) {
+    return { ok: true, json: async () => audioLevelFixture }
+  }
   if (target.includes('/dsh-game-companion/pet-standalone/status')) {
     return { ok: true, json: async () => petStatusFixture }
   }
@@ -515,7 +527,9 @@ namedElement(hudEditor, 'input', '宽度（像素）').props.onChange({ target: 
 button(regionGroup(tabTree(), 'HUD 区域'), '取消').props.onClick()
 assert.match(collectText(regionGroup(tabTree(), 'HUD 区域')).join(' '), /811\s*px/)
 assert.equal(button(tabTree(), '保存').props.disabled, true, 'cancelling a local crop edit keeps the draft clean')
-assert.ok(collectText(openCategory('声音与转写')).includes('使用此音源作为素材'))
+const routeTree = openCategory('声音与转写')
+assert.ok(collectText(routeTree).includes('音频通道'))
+assert.ok(!collectText(routeTree).includes('使用此音源作为素材'))
 // 2026-12-07 新增的可调项必须真的出现在页面上，并且保存时写回 Host。
 // 「节奏」只在按台词吐槽时出现，先切回该模式再断言。
 accepted = { ...accepted, banterMode: 'lines', memoryEnabled: true }
@@ -524,7 +538,7 @@ render(() => tab.component())
 for (const [category, labels] of Object.entries({
   '提醒与桌宠': ['长回复拆条', '节奏'],
   '记忆与回看': ['人物事实条数'],
-  '声音与转写': ['多通道（实验）'],
+  '声音与转写': ['音频通道', '游戏音频', '桌面音频', '玩家麦克风'],
   '画面与字幕': ['局部突变也唤醒', '面积变化也唤醒', '小 VLM 描述'],
 })) {
   const tuningTree = openCategory(category)
@@ -661,7 +675,7 @@ const petOptionValues = (petSelect.children || [])
   .filter((child) => child && child.tag === 'option')
   .map((option) => option.props.value)
 console.log('pet backend options:', petOptionValues.join(','))
-if (petOptionValues.join(',') !== 'off,dsh-pet,webhook,standalone') throw new Error('four-way pet backend mismatch')
+if (petOptionValues.join(',') !== 'off,dsh-pet,fish-withu,webhook,standalone') throw new Error('five-way pet backend mismatch')
 if (findAll(petTree, 'input').some((node) => node.props && node.props.type === 'password')) {
   throw new Error('standalone fields must stay hidden while the backend is off')
 }
@@ -724,6 +738,25 @@ assert.equal(button(tokenDestination, '提醒与桌宠').props['aria-current'], 
 assert.ok(textIncludes(tokenDestination, '配对令牌'))
 assert.ok(textIncludes(tokenDestination, '独立桌宠'))
 assert.ok(findAll(tokenDestination, 'input').every((item) => item.props.type !== 'password'))
+const strictResult = button(searchFor('严格动作标签'), '严格动作标签')
+assert.ok(textIncludes(strictResult, '提醒与桌宠') && textIncludes(strictResult, '鱼你一起'))
+strictResult.props.onClick()
+const strictDestination = tabTree()
+assert.ok(textIncludes(strictDestination, '严格动作标签'))
+accepted = { ...accepted, petBackend: 'fish-withu' }
+render(() => tab.component())
+const fishPage = openCategory('提醒与桌宠')
+const fishSelect = findAll(fishPage, 'select').find((node) => (node.children || []).some((option) => option?.props?.value === 'fish-withu'))
+assert.ok(fishSelect)
+fishSelect.props.onChange({ target: { value: 'fish-withu' } })
+const fishSettings = tabTree()
+assert.ok(textIncludes(fishSettings, '严格动作标签'))
+const strictToggle = checkbox(fishSettings, '自动播报只收 🐟 开头的句子')
+assert.equal(strictToggle.props.checked, false)
+strictToggle.props.onChange({ target: { checked: true } })
+assert.equal(checkbox(tabTree(), '自动播报只收 🐟 开头的句子').props.checked, true)
+accepted = { ...accepted, petBackend: 'off' }
+render(() => tab.component())
 const samplingResults = searchFor('采样间隔')
 button(samplingResults, '采样间隔（毫秒）').props.onClick()
 assert.equal(button(tabTree(), '画面与字幕').props['aria-current'], 'page')
@@ -1079,3 +1112,312 @@ async function testWindowPreview() {
 }
 await testWindowPreview()
 console.log('CLIENT MANUAL WINDOW PREVIEW OK')
+
+// RapidOCR quality is opt-in and independent of engine selection.
+accepted = { ocrEngine: 'rapidocr' }
+render(() => tab.component())
+const qualitySelect = page => namedElement(page, 'select', 'OCR 识别精度')
+const engineSelect = page => findAll(page, 'select').find(item => find(item, 'option', 'RapidOCR（准确率高）'))
+const choose = (field, value) => field.props.onChange({ target: { value } })
+const qualityPage = () => openCategory('画面与字幕')
+const saveQualityPage = () => button(tabTree(), '保存').props.onClick()
+const qualityWritesStart = writes.length
+assert.equal(qualitySelect(qualityPage()).props.value, 'standard')
+assert.equal(button(tabTree(), '保存').props.disabled, true, 'missing quality is the clean Standard default')
+assert.deepEqual(findAll(qualitySelect(tabTree()), 'option').map(option => [option.props.value, collectText(option)[0]]), [
+  ['standard', '标准 OCR（默认）'], ['high', '高精度 OCR'],
+])
+const qualityHint = findAll(tabTree(), 'p').find(node => node.props.id === qualitySelect(tabTree()).props['aria-describedby'])
+assert.ok(textIncludes(qualityHint, '在 CPU 上运行，使用 Small 检测模型和 Medium 识别模型，比标准模式慢'))
+choose(qualitySelect(tabTree()), 'high')
+assert.equal(writes.length, qualityWritesStart, 'editing should not save immediately')
+await saveQualityPage()
+assert.deepEqual(writes.slice(qualityWritesStart), [[{ op: 'set', path: ['ocrQuality'], value: 'high' }]])
+assert.ok(textIncludes(tabTree(), 'OCR 识别精度在下次开启盯屏时生效'))
+
+choose(engineSelect(tabTree()), 'windows')
+assert.equal(find(tabTree(), 'option', '高精度 OCR'), null)
+await saveQualityPage()
+assert.deepEqual(writes.at(-1), [{ op: 'set', path: ['ocrEngine'], value: 'windows' }])
+assert.equal(accepted.ocrQuality, 'high')
+namedElement(tabTree(), 'input', '搜索设置').props.onChange({ target: { value: '高精度 OCR' } })
+assert.ok(textIncludes(tabTree(), '开启文字识别（OCR），并选择 RapidOCR 引擎。'))
+button(tabTree(), 'OCR 识别精度').props.onClick()
+assert.equal(find(tabTree(), 'option', '高精度 OCR'), null)
+choose(engineSelect(tabTree()), 'rapidocr')
+assert.equal(qualitySelect(tabTree()).props.value, 'high')
+checkbox(tabTree(), '读取画面文字').props.onChange({ target: { checked: false } })
+assert.equal(find(tabTree(), 'option', '高精度 OCR'), null)
+await saveQualityPage()
+assert.deepEqual(writes.at(-1), [{ op: 'set', path: ['ocrEngine'], value: 'off' }])
+assert.equal(accepted.ocrQuality, 'high')
+
+render(() => tab.component())
+checkbox(qualityPage(), '读取画面文字').props.onChange({ target: { checked: true } })
+assert.equal(qualitySelect(tabTree()).props.value, 'high', 'the saved quality hydrates independently after reopening')
+await saveQualityPage()
+choose(qualitySelect(tabTree()), 'standard')
+await saveQualityPage()
+assert.deepEqual(writes.at(-1), [{ op: 'set', path: ['ocrQuality'], value: 'standard' }])
+assert.equal(accepted.ocrEngine, 'rapidocr')
+choose(qualitySelect(tabTree()), 'high')
+choose(engineSelect(tabTree()), 'windows')
+await saveQualityPage()
+assert.equal(accepted.ocrQuality, 'high', 'saving another engine retains the staged RapidOCR preference')
+assert.equal(accepted.ocrEngine, 'windows')
+assert.ok(textIncludes(tabTree(), '已保存。'))
+assert.ok(!textIncludes(tabTree(), 'OCR 识别精度在下次开启盯屏时生效'))
+console.log('CLIENT RAPIDOCR QUALITY OK')
+
+// Xiaomi OCR is an opt-in, searchable engine with a separately saved local port.
+accepted = {}
+render(() => tab.component())
+const xiaomiPort = page => findAll(page, 'input').find(input => input.props['aria-label'] === 'Xiaomi OCR 的 Ollama 端口') ?? null
+const searchOcr = value => namedElement(tabTree(), 'input', '搜索设置').props.onChange({ target: { value } })
+assert.equal(engineSelect(qualityPage()).props.value, 'rapidocr')
+assert.equal(button(tabTree(), '保存').props.disabled, true)
+assert.equal(xiaomiPort(tabTree()), null)
+searchOcr('xiaomi-ocr')
+button(tabTree(), '识别引擎').props.onClick()
+assert.equal(engineSelect(tabTree()).props.value, 'rapidocr')
+searchOcr('ollama')
+assert.ok(textIncludes(tabTree(), '开启文字识别（OCR），并选择 Xiaomi OCR（本机 Ollama）。'))
+button(tabTree(), '识别引擎').props.onClick()
+choose(engineSelect(tabTree()), 'xiaomi-ocr')
+assert.equal(xiaomiPort(tabTree()).props.value, '11434')
+assert.equal(xiaomiPort(tabTree()).props.min, 1024)
+assert.equal(xiaomiPort(tabTree()).props.max, 65535)
+assert.equal(find(tabTree(), 'option', '高精度 OCR'), null)
+assert.ok(!textIncludes(tabTree(), '一次读几帧'))
+assert.ok(!textIncludes(tabTree(), '对话带缓冲'))
+assert.ok(textIncludes(tabTree(), '重复静音阈值'))
+const xiaomiHint = findAll(tabTree(), 'p').find(node => node.props.id === xiaomiPort(tabTree()).props['aria-describedby'])
+assert.ok(find(xiaomiHint, 'code', 'ollama pull longwayxu/xiaomi-ocr-0:bf16'))
+assert.ok(textIncludes(xiaomiHint, '每次处理一张裁剪图，不是逐帧识别'))
+assert.ok(textIncludes(xiaomiHint, '解谜线索和 HUD 仍用 RapidOCR'))
+await saveQualityPage()
+assert.deepEqual(writes.at(-1), [{ op: 'set', path: ['ocrEngine'], value: 'xiaomi-ocr' }])
+assert.ok(textIncludes(tabTree(), '识别引擎在下次开启盯屏时生效'))
+const portWritesStart = writes.length
+for (const invalid of ['1023', '12000.5', '65536']) {
+  choose(xiaomiPort(tabTree()), invalid)
+  assert.equal(xiaomiPort(tabTree()).props['aria-invalid'], true)
+  await saveQualityPage()
+  assert.equal(writes.length, portWritesStart)
+  assert.ok(textIncludes(tabTree(), 'Ollama 端口必须是 1024–65535 之间的整数。'))
+}
+choose(xiaomiPort(tabTree()), '12345')
+await saveQualityPage()
+assert.deepEqual(writes.at(-1), [{ op: 'set', path: ['ocrXiaomiPort'], value: 12345 }])
+assert.ok(textIncludes(tabTree(), 'Xiaomi OCR 的 Ollama 端口在下次开启盯屏时生效'))
+render(() => tab.component())
+assert.equal(engineSelect(qualityPage()).props.value, 'xiaomi-ocr')
+assert.equal(xiaomiPort(tabTree()).props.value, '12345')
+checkbox(tabTree(), '读取画面文字').props.onChange({ target: { checked: false } })
+assert.equal(xiaomiPort(tabTree()), null)
+await saveQualityPage()
+assert.ok(textIncludes(tabTree(), '已保存。'))
+checkbox(tabTree(), '读取画面文字').props.onChange({ target: { checked: true } })
+assert.equal(engineSelect(tabTree()).props.value, 'xiaomi-ocr')
+assert.equal(xiaomiPort(tabTree()).props.value, '12345')
+await saveQualityPage()
+choose(engineSelect(tabTree()), 'windows')
+assert.equal(xiaomiPort(tabTree()), null)
+assert.ok(textIncludes(tabTree(), 'OCR 语言'))
+await saveQualityPage()
+assert.deepEqual(writes.at(-1), [{ op: 'set', path: ['ocrEngine'], value: 'windows' }])
+assert.equal(accepted.ocrXiaomiPort, 12345)
+assert.ok(textIncludes(tabTree(), '识别引擎在下次开启盯屏时生效'))
+console.log('CLIENT XIAOMI OCR OK')
+
+// ---------- Audio provenance, per-route permission, and legacy migration ----------
+accepted = { ...accepted, audioSource: 'loopback', trustAudioSource: true, audioChannels: '', asrEngine: '' }
+render(() => tab.component())
+openCategory('声音与转写')
+await new Promise(resolve => setImmediate(resolve))
+const audioPick = channel => namedElement(tabTree(), 'select', `${channel} · ${channel === '游戏音频' ? '音源' : '设备'}`)
+const audioEnable = channel => namedElement(tabTree(), 'input', `${channel} · 启用通道`)
+const audioConsent = channel => namedElement(tabTree(), 'input', `${channel} · 允许此通道发送语音到远端 ASR`)
+const gameConfirm = () => checkbox(tabTree(), '我确认此设备只接收目标游戏的声音')
+const tickBox = (control, checked) => {
+  assert.notEqual(control.props.disabled, true)
+  control.props.onChange({ target: { checked } })
+}
+const saveAudio = async () => { await button(tabTree(), '保存').props.onClick() }
+assert.ok(textIncludes(tabTree(), '旧回环仅用于诊断'))
+assert.ok(textIncludes(tabTree(), '已保存配置的路由：'))
+for (const title of ['音频通道', '游戏音频', '桌面音频', '玩家麦克风']) {
+  const heading = find(tabTree(), 'span', title)
+  assert.ok(find(heading, 'span', '?'), `${title} shows a title-side help badge`)
+}
+assert.equal(textIncludes(tabTree(), '游戏音源不可用时不会改用桌面混音'), false, 'game help is not inline')
+assert.equal(textIncludes(tabTree(), '授权后，此通道的语音片段'), false, 'upload help is not inline')
+assert.ok(textIncludes(tabTree(), '选择游戏音源'))
+assert.ok(textIncludes(tabTree(), '不要用麦克风代替'))
+assert.equal(button(tabTree(), '保存').props.disabled, true, 'showing defaults does not write them')
+assert.equal(audioPick('桌面音频').props.value, 'loopback')
+assert.equal(audioEnable('玩家麦克风').props.checked, false)
+assert.equal(audioEnable('游戏音频').props.disabled, true)
+assert.equal(gameConfirm().props.disabled, true)
+assert.equal(audioConsent('桌面音频').props.checked, false)
+assert.deepEqual(findAll(audioPick('游戏音频'), 'option').map(option => option.props.value), ['', 'window', '7', '8'])
+assert.deepEqual(findAll(audioPick('桌面音频'), 'option').map(option => option.props.value), ['loopback', '1'])
+assert.deepEqual(findAll(audioPick('玩家麦克风'), 'option').map(option => option.props.value), ['default', '7', '8'])
+tickBox(checkbox(tabTree(), '把语音转成文字'), true)
+await saveAudio()
+assert.deepEqual(writes.at(-1), [{ op: 'set', path: ['asrEngine'], value: 'faster-whisper' }], 'unrelated save cannot migrate or enable audio')
+choose(audioPick('游戏音频'), '7')
+tickBox(audioEnable('游戏音频'), true)
+assert.equal(audioConsent('游戏音频').props.disabled, true)
+tickBox(gameConfirm(), true)
+tickBox(audioConsent('游戏音频'), true)
+assert.equal(audioConsent('桌面音频').props.checked, false)
+assert.ok(textIncludes(tabTree(), '音频配置有未保存的修改'))
+await saveAudio()
+assert.deepEqual(writes.at(-1).map(op => op.path), [['audioChannels']])
+const savedRoutes = () => JSON.parse(accepted.audioChannels)
+assert.deepEqual(savedRoutes()[0], { channel: 'game', source: '7', deviceName: 'Game Cable', enabled: true, confirmed: true, allowCloud: true })
+assert.deepEqual(savedRoutes()[1], { channel: 'desktop', source: 'loopback', enabled: true, allowCloud: false })
+assert.equal(savedRoutes()[2].enabled, false)
+tabTree() // Run the post-save device refresh effect before awaiting its response.
+await new Promise(resolve => setImmediate(resolve))
+choose(audioPick('游戏音频'), '8')
+assert.equal(gameConfirm().props.checked, false, 'changing device clears story confirmation')
+assert.equal(audioConsent('游戏音频').props.checked, false, 'changing device clears remote permission')
+button(tabTree(), '撤销修改').props.onClick()
+audioDeviceFixture = { ...audioDeviceFixture, input: [{ index: 7, name: 'Replacement Mic' }] }
+button(tabTree(), '刷新设备').props.onClick()
+tabTree()
+await new Promise(resolve => setImmediate(resolve))
+assert.equal(audioPick('游戏音频').props.value, '__unavailable', 'reused device index is not trusted')
+assert.ok(textIncludes(tabTree(), '已保存的设备不可用或需要重新选择 · Game Cable'))
+assert.equal(button(tabTree(), '保存').props.disabled, true, 'device refresh does not mutate provenance')
+button(tabTree(), '关闭所有音频通道').props.onClick()
+assert.ok(textIncludes(tabTree(), '音频配置有未保存的修改'))
+await saveAudio()
+assert.equal(savedRoutes().length, 3)
+assert.ok(savedRoutes().every(route => !route.enabled && !route.allowCloud))
+assert.equal(savedRoutes()[0].confirmed, false)
+assert.equal(accepted.audioSource, 'loopback', 'explicit disabled routes override but do not rewrite legacy audio')
+assert.ok(textIncludes(tabTree(), '已保存的设置关闭了所有音频通道'))
+render(() => null)
+console.log('CLIENT AUDIO ROUTING OK')
+
+// ---------- Native window audio is explicit and never presented as loopback ----------
+accepted = {
+  ...accepted, captureMode: 'screen', windowTitle: '', processName: '', audioSource: '',
+  audioChannels: JSON.stringify([{ channel: 'game', source: '7', deviceName: 'Game Cable', enabled: true, confirmed: true, allowCloud: true }]),
+}
+audioDeviceFixture = { ...audioDeviceFixture, input: [{ index: 7, name: 'Game Cable' }] }
+const loadAudioPanel = async () => {
+  openCategory('声音与转写', render(() => tab.component()))
+  await new Promise(resolve => setImmediate(resolve))
+  return tabTree()
+}
+const windowConfirm = () => checkbox(tabTree(), '我确认盯屏匹配到的窗口进程及其子进程的声音可作为游戏音频')
+const gameAudioPick = () => audioPick('游戏音频')
+const gameAudioConsent = () => audioConsent('游戏音频')
+const gameAudioEnable = () => audioEnable('游戏音频')
+const acceptedWithGameCable = accepted
+accepted = { ...accepted, audioChannels: '' }
+await loadAudioPanel()
+namedElement(tabTree(), 'input', '搜索设置').props.onChange({ target: { value: '跟随盯屏窗口' } })
+button(tabTree(), '游戏音频').props.onClick()
+assert.equal(gameAudioPick().props.value, '', 'window source is never preselected')
+choose(gameAudioPick(), 'window')
+assert.equal(gameAudioEnable().props.checked, false, 'source choice alone does not enable game capture')
+assert.equal(windowConfirm().props.disabled, true)
+assert.equal(gameAudioConsent().props.disabled, true)
+assert.equal(audioEnable('桌面音频').props.checked, true, 'the desktop default is unchanged')
+assert.equal(audioEnable('玩家麦克风').props.checked, false, 'the microphone default is unchanged')
+accepted = acceptedWithGameCable
+await loadAudioPanel()
+const windowOption = find(gameAudioPick(), 'option', '跟随盯屏窗口')
+assert.equal(windowOption.props.value, 'window')
+assert.notEqual(windowOption.props.disabled, true, 'native routing can be saved before window mode is set up')
+choose(gameAudioPick(), 'window')
+assert.equal(gameAudioEnable().props.checked, true, 'changing a valid source does not close an enabled channel')
+assert.equal(windowConfirm().props.checked, false, 'a hardware device confirmation does not apply to a process tree')
+assert.equal(gameAudioConsent().props.checked, false)
+assert.equal(gameAudioConsent().props.disabled, true, 'window ASR still needs explicit game confirmation')
+assert.ok(textIncludes(tabTree(), '可先保存此音源；须切换为窗口采集并匹配到目标窗口才会采音。'))
+const scopeNote = find(tabTree(), 'span', '需要 Windows 窗口音频组件；采集实际匹配窗口所属进程及其子进程的声音，不保证只录到一个浏览器标签页。')
+assert.ok(gameAudioPick().props['aria-describedby'].split(' ').includes(scopeNote.props.id), 'screen readers receive the process-tree limitation')
+const consentNote = find(tabTree(), 'span', '确认和远端授权随盯屏目标生效，切换目标前请重新核对。')
+assert.deepEqual(windowConfirm().props['aria-describedby'].split(' '), [scopeNote.props.id, consentNote.props.id])
+assert.equal(gameAudioConsent().props['aria-describedby'], consentNote.props.id)
+await saveAudio()
+assert.deepEqual(savedRoutes()[0], { channel: 'game', source: 'window', enabled: true, confirmed: false, allowCloud: false })
+tickBox(windowConfirm(), true)
+tickBox(gameAudioConsent(), true)
+await saveAudio()
+assert.deepEqual(savedRoutes()[0], { channel: 'game', source: 'window', enabled: true, confirmed: true, allowCloud: true })
+
+// A failed endpoint/device enumeration cannot hide the saved native source or
+// make it look like a virtual-device route. The warnings do not mutate config.
+audioDeviceFixture = { ...audioDeviceFixture, error: '设备暂不可用', input: [], routing: { line: '游戏=需要窗口采集模式' } }
+let windowPanel = await loadAudioPanel()
+assert.equal(gameAudioPick().props.value, 'window')
+assert.equal(windowConfirm().props.checked, true)
+assert.equal(gameAudioConsent().props.checked, true)
+assert.equal(button(windowPanel, '保存').props.disabled, true)
+assert.ok(textIncludes(windowPanel, '已保存配置的路由： 游戏=需要窗口采集模式'))
+button(windowPanel, '前往采集范围').props.onClick()
+assert.equal(button(tabTree(), '画面与字幕').props['aria-current'], 'page')
+button(tabTree(), '窗口区域').props.onClick()
+windowPanel = openCategory('声音与转写')
+assert.ok(textIncludes(windowPanel, '请先设置窗口标题或进程名；实际匹配到窗口后才会采音。'))
+button(windowPanel, '前往窗口目标').props.onClick()
+assert.equal(button(tabTree(), '画面与字幕').props['aria-current'], 'page')
+
+// In window mode, report Host plan/runtime diagnostics and real per-channel
+// meters; a desktop level must not appear as game audio while native is down.
+accepted = { ...accepted, captureMode: 'window', windowTitle: '^The Room', processName: 'TheRoom.exe' }
+audioDeviceFixture = { ...audioDeviceFixture, error: '', input: [{ index: 7, name: 'Game Cable' }], routing: { line: '游戏=等待匹配盯屏窗口' } }
+audioLevelFixture = {
+  running: true,
+  routing: { line: '游戏=缺少窗口音频组件 · 桌面=loopback', routes: [{ channel: 'game', source: 'window', ready: false, error: '进程回环启动失败' }] },
+  channels: [
+    { channel: 'game', source: 'window', bindingId: 'old', running: true, level: { db: -12, t: Date.now() } },
+    { channel: 'desktop', running: true, level: { db: -22, t: Date.now() } },
+  ],
+}
+windowPanel = await loadAudioPanel()
+assert.equal(gameAudioPick().props.value, 'window')
+assert.ok(!textIncludes(windowPanel, '须切换为窗口采集'))
+assert.ok(!textIncludes(windowPanel, '请先设置窗口标题或进程名'))
+assert.ok(textIncludes(windowPanel, '更改采集范围或窗口目标后，请保存并重新开启盯屏。'))
+assert.ok(textIncludes(windowPanel, '已保存配置的路由： 游戏=等待匹配盯屏窗口'))
+assert.ok(textIncludes(windowPanel, '当前采集路由： 游戏=缺少窗口音频组件 · 桌面=loopback'))
+assert.ok(textIncludes(windowPanel, '游戏音频：进程回环启动失败'))
+const dbMeters = panel => collectText(panel).filter(text => text.includes(' dB'))
+assert.deepEqual(dbMeters(windowPanel), ['-22.0 dB'], 'no old game level while the native route is down')
+audioLevelFixture = {
+  ...audioLevelFixture,
+  routing: { line: '游戏=跟随盯屏窗口 · 桌面=loopback', routes: [{ channel: 'game', source: 'window', ready: true, bindingId: 'new' }] },
+}
+windowPanel = await loadAudioPanel()
+assert.deepEqual(dbMeters(windowPanel), ['-22.0 dB'], 'a new ready binding must not show a previous window level')
+audioLevelFixture = {
+  ...audioLevelFixture,
+  channels: audioLevelFixture.channels.map(route => route.channel === 'game'
+    ? { ...route, bindingId: 'new', level: { db: -32, t: Date.now() } } : route),
+}
+assert.deepEqual(dbMeters(await loadAudioPanel()), ['-32.0 dB', '-22.0 dB'], 'a matching native binding shows its own meter')
+choose(gameAudioPick(), '7')
+assert.equal(gameConfirm().props.checked, false, 'a process-tree confirmation does not apply to a hardware input')
+assert.equal(gameAudioConsent().props.checked, false)
+await saveAudio()
+assert.deepEqual(savedRoutes()[0], { channel: 'game', source: '7', deviceName: 'Game Cable', enabled: true, confirmed: false, allowCloud: false })
+choose(gameAudioPick(), 'window')
+tickBox(windowConfirm(), true)
+tickBox(gameAudioConsent(), true)
+tickBox(windowConfirm(), false)
+assert.equal(gameAudioConsent().props.checked, false, 'revoking provenance removes native upload permission')
+tickBox(windowConfirm(), true)
+tickBox(gameAudioConsent(), true)
+tickBox(gameAudioEnable(), false)
+await saveAudio()
+assert.deepEqual(savedRoutes()[0], { channel: 'game', source: 'window', enabled: false, confirmed: false, allowCloud: false })
+render(() => null)
+console.log('CLIENT WINDOW AUDIO ROUTING OK')

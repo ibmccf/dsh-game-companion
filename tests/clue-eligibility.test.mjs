@@ -25,15 +25,15 @@ const values = (clues) => clues.map(({ kind, value }) => [kind, value])
 const settingsScan = ['dleepseekHARNESs', '插件市场', '安装、启用和配置插件①', '默认工作区', '18分钟']
 const settingsBand = ['使用自定义唤醒提示词', '唤醒提示词', '你是坐在玩家旁边的看剧搭子，不是解说员。只说当下这一下的反应：一句', '最短提醒间隔(秒）', '20']
 
-const historicalPollution = [
+const chromeCandidates = [
   ['18分钟', { ...scan, frameLines: settingsScan }, 'host-chrome'],
-  ['Grow - StartScene - Windows, Mac, Linux - Unity 2021.3.45f2c1 Personal <DX11>', scan, 'window-title'],
+  ['Example Game - TestScene - Windows, Mac, Linux - Unity 2021.3.45f2c1 Personal <DX11>', scan, 'window-title'],
   ['【解谜扩展·叠加在陪看上，不改变上面的陪看规则】', band, 'host-chrome'],
   ['20', { ...band, frameLines: settingsBand.map((text) => ({ text })) }, 'host-chrome'],
 ]
 
-test('all six historically false observations are excluded at the evidence boundary', () => {
-  for (const [text, provenance, reason] of historicalPollution) {
+test('host chrome and browser titles are excluded at the evidence boundary', () => {
+  for (const [text, provenance, reason] of chromeCandidates) {
     assert.deepEqual(clueEligibility(text, provenance), { eligible: false, reason, clues: [] }, text)
   }
   assert.equal(hasClueHostChrome(settingsScan), true)
@@ -57,11 +57,11 @@ test('numbers and similar wording still work when read from gameplay rather than
 test('desktop balance, reset, growth timer and capture device lines are not clues', () => {
   for (const text of [
     '余额',
-    '余额 ¥27.0573',
-    '重置:2026/12/600:06:36',
-    '周末时段——全谷价·34小时33分后进入高峰',
-    '小时38分后进入高峰',
-    '采集中·扬声器 (Steam Streaming Speakers) [Loopback]',
+    '余额 ¥12.3456',
+    '重置:2030/1/409:08:07',
+    '周末时段——全谷价·12小时15分后进入高峰',
+    '小时20分后进入高峰',
+    '采集中·扬声器 (Example Output) [Loopback]',
   ]) {
     assert.equal(clueEligibility(text, scan).eligible, false, text)
   }

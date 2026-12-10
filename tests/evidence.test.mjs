@@ -93,13 +93,13 @@ test('clear empties the ring but keeps ids counting', () => {
   assert.equal(add({ text: 'b' }).evId, 'ev_000002')
 })
 test('a saved frame is cited as itself', () => {
-  const cited = durableFrame('C:\\frames\\frame-2026-12-08T05-32-43.png', 'C:\\frames\\old.png')
-  assert.deepEqual(cited, { frame: 'C:\\frames\\frame-2026-12-08T05-32-43.png', ephemeral: false })
+  const cited = durableFrame('C:\\frames\\frame-2000-01-01T00-00-01.png', 'C:\\frames\\old.png')
+  assert.deepEqual(cited, { frame: 'C:\\frames\\frame-2000-01-01T00-00-01.png', ephemeral: false })
 })
 
 test('a temporary OCR band is replaced by the newest saved frame it came from', () => {
-  const cited = durableFrame('C:\\frames\\ocr-band-1796708825895-743c.png', 'C:\\frames\\frame-2026-12-08T05-32-43.png')
-  assert.equal(cited.frame, 'C:\\frames\\frame-2026-12-08T05-32-43.png', 'the citation must resolve after the band is pruned')
+  const cited = durableFrame('C:\\frames\\ocr-band-946684801000-abcd.png', 'C:\\frames\\frame-2000-01-01T00-00-01.png')
+  assert.equal(cited.frame, 'C:\\frames\\frame-2000-01-01T00-00-01.png', 'the citation must resolve after the band is pruned')
   assert.equal(cited.ephemeral, true, 'the caller can still tell it was a band read')
 })
 

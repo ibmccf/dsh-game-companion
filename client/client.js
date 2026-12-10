@@ -21,20 +21,183 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const ENTRY_ID = 'game-companion'
     const LOCALE_NS = 'dsh-game-companion'
-    const silentReviewCopy = {
+    const localeCopy = {
       zh: {
         silentReviewTitle: '静默整理（实验）',
         silentReviewToggle: '启用静默整理',
         silentReviewHint: '盯屏时遇到新线索、对话停顿或连续回复后，可能向配置的模型发送近期字幕、音频转写和已送达的搭子回复等文字资料，用于做短笔记。不上传截图或音频，不发言；可独立于主动提醒开启，会增加模型用量。保存后生效。',
+        asrDeepSeekEngine: 'DeepSeek 云端 ASR',
+        asrDeepSeekNote: '保存并重新开启盯屏以启用此引擎。只有逐路允许云端转写的启用通道才能发送语音短片段；撤回授权后不再提交该路的新片段。发送到 DeepSeek 官方 API，使用 DSH 已保存的 API Key，按音频时长计费，自动识别语言，不支持热词。',
+        audioRouting: '音频通道',
+        audioRoutingHint: '选择画面来源不会自动隔离声音。未配置时不采集；首次保存音频设置会应用下方开关（预选启用桌面回环，游戏和玩家麦克风预选关闭）。',
+        audioGame: '游戏音频',
+        audioGameHint: '可跟随实际匹配的盯屏窗口，或在 Windows 音量混合器中把游戏单独输出到虚拟线缆（如 CABLE Input），再选录音端（CABLE Output）。启用并确认后才会作为剧情素材；更换音源或关闭通道会清除确认和授权。游戏音源不可用时不会改用桌面混音。',
+        audioGameSource: '音源',
+        audioGameChoose: '选择游戏音源',
+        audioGameSetup: '可选跟随盯屏窗口或专用输入（如 CABLE Output）；不要用麦克风代替。',
+        audioWindowSource: '跟随盯屏窗口',
+        audioWindowScope: '需要 Windows 窗口音频组件；采集实际匹配窗口所属进程及其子进程的声音，不保证只录到一个浏览器标签页。',
+        audioWindowRequiresMode: '可先保存此音源；须切换为窗口采集并匹配到目标窗口才会采音。',
+        audioWindowRequiresTarget: '请先设置窗口标题或进程名；实际匹配到窗口后才会采音。',
+        audioWindowRestart: '更改采集范围或窗口目标后，请保存并重新开启盯屏。',
+        audioWindowConfigureMode: '前往采集范围',
+        audioWindowConfigureTarget: '前往窗口目标',
+        audioWindowConfirm: '我确认盯屏匹配到的窗口进程及其子进程的声音可作为游戏音频',
+        audioWindowConsentScope: '确认和远端授权随盯屏目标生效，切换目标前请重新核对。',
+        audioActiveRouting: '当前采集路由：',
+        audioDesktop: '桌面音频',
+        audioDesktopHint: '系统回环可能录到其他应用和通知，只用于诊断，不能作为目标剧情素材。',
+        audioPlayer: '玩家麦克风',
+        audioPlayerHint: '默认关闭。麦克风可能录到私人对话、扬声器声音和桌宠朗读，不作为目标剧情素材。',
+        audioDevice: '设备',
+        audioLoopback: '系统回环（默认输出）',
+        audioDefaultInput: '系统默认输入',
+        audioUnavailable: '已保存的设备不可用或需要重新选择',
+        audioEnable: '启用通道',
+        audioConfirm: '我确认此设备只接收目标游戏的声音',
+        audioConsent: '允许此通道发送语音到远端 ASR',
+        audioConsentHint: '授权后，此通道的语音片段可发给所选远端引擎（DeepSeek 或配置的 HTTP API，包括本机地址）。默认不发送；换音源或关闭通道会清除授权，换服务前请重新核对。',
+        audioDisableAll: '关闭所有音频通道',
+        audioRefreshing: '正在读取设备…',
+        audioRefresh: '刷新设备',
+        audioDeviceError: '读取设备失败，可重试；请勿确认未核对的音频设备。',
+        audioSavedRouting: '已保存配置的路由：',
+        audioLegacy: '检测到旧单路音源。旧回环仅用于诊断，不作为剧情素材，也不会上传；旧麦克风不会自动启用。保存通道修改即以新设置为准。',
+        audioNotConfigured: '尚未保存音频通道配置；请先设置并保存，或关闭所有通道。',
+        audioInvalidConfig: '已保存的通道配置无法读取；修改通道并保存可替换它。',
+        audioAllDisabled: '已保存的设置关闭了所有音频通道。',
+        audioPending: '音频配置有未保存的修改；按「保存」后应用。',
+        audioMeterHint: '下方电平来自正在进行的采集，不代表游戏音频已隔离或允许上传。',
+        audioMeterOff: '未在采集',
+        audioMeterWaiting: '等待电平数据…',
+        cloudRecognitionCheck: '前往环境自检',
+        asrQwenEngine: '本地 Qwen3-ASR-0.6B',
+        asrQwenEngineNote: '需要本地 Python 环境和 Qwen3-ASR-0.6B 权重。默认使用 CPU，也可选 CUDA；支持把热词作为上下文，不提供转写置信度。',
+        asrQwenDevice: 'Qwen 运行设备',
+        asrQwenDeviceHint: '默认 CPU；使用 CUDA 需要兼容的 NVIDIA GPU 和 CUDA 版 PyTorch。',
+        asrQwenModelPath: 'Qwen 模型路径',
+        asrQwenModelPathHint: '指定本地模型目录，也可以用其他磁盘上的完整路径；默认是插件目录下的 asr/models/Qwen3-ASR-0.6B。',
+        asrQwenPython: 'Qwen Python 路径',
+        asrQwenPythonHint: '指定 Python 可执行文件，也可以用其他磁盘上的完整路径；默认是插件目录下的 asr/qwen-venv/Scripts/python.exe。',
+        asrQwenLanguageHint: '选择 Qwen 要识别的语言或自动检测；这不会翻译台词。',
+        asrQwenLanguageCustom: '自定义（当前配置）',
+        asrQwenSetup: 'Qwen 安装与检查',
+        asrQwenSetupHint: '首次使用前，先安装 Qwen 的 Python 依赖并下载 Qwen3-ASR-0.6B 模型权重。保存后重新开启盯屏，再用环境自检确认转写状态。',
+        asrQwenCheck: '前往环境自检',
+        asrQwenRequires: '选择本地 Qwen3-ASR-0.6B 引擎。',
+        asrQwenHotwordsHint: '用逗号分隔角色名和专有名词。Qwen 会把它们作为转写上下文，也可供自动记人物使用。最多 20 个，每个至少 2 个字。',
+        asrQwenRestart: 'Qwen 运行设置',
+        ocrQuality: 'OCR 识别精度',
+        ocrQualityStandard: '标准 OCR（默认）',
+        ocrQualityHigh: '高精度 OCR',
+        ocrQualityHint: '高精度 OCR 在 CPU 上运行，使用 Small 检测模型和 Medium 识别模型，比标准模式慢。保存后重新开启盯屏生效。',
+        ocrQualityRequires: '开启文字识别（OCR），并选择 RapidOCR 引擎。',
+        ocrFlashEngine: 'DeepSeek Flash（云端字幕识别）',
+        ocrFlashHint: '开启后会将当前盯屏目标的字幕裁剪图发送到 DeepSeek 官方 API，使用 DSH「模型」设置里的 DeepSeek API Key，按模型用量计费。不会上传整帧，不影响本地的解谜区域和 HUD 识别。保存并重新开启盯屏后开始上传；切离此选项即停止发送新的裁剪图。',
+        ocrXiaomiEngine: 'Xiaomi OCR（本机 Ollama）',
+        ocrXiaomiPort: 'Xiaomi OCR 的 Ollama 端口',
+        ocrXiaomiHint: '只连接本机 Ollama；默认端口 11434，未修改过 Ollama 端口就保持默认。首次使用前，请安装并启动 Ollama，然后在终端手动运行：',
+        ocrXiaomiRestart: '切换到或切离 Xiaomi OCR、或更改端口后，请保存并重新开启盯屏。',
+        ocrXiaomiPerformance: '用于盯屏字幕和手动查看画面。盯屏时实时识别采样的字幕区域，每次处理一张裁剪图，不是逐帧识别。模型在 CPU 或 GPU 上运行，通常比 RapidOCR 慢，字幕可能延迟或漏掉短暂出现的文字。解谜线索和 HUD 仍用 RapidOCR。',
+        ocrXiaomiBatchRequires: '开启 OCR，并选择 RapidOCR 或 Windows OCR；Xiaomi OCR 和 DeepSeek Flash 每次只处理一张裁剪图。',
+        ocrXiaomiRequires: '开启文字识别（OCR），并选择 Xiaomi OCR（本机 Ollama）。',
+        ocrXiaomiInvalidPort: 'Ollama 端口必须是 1024–65535 之间的整数。',
+        ocrEngine: '识别引擎',
       },
       en: {
         silentReviewTitle: 'Silent review (experimental)',
         silentReviewToggle: 'Enable silent review',
         silentReviewHint: 'While watching, new clues, a pause in dialogue, or several replies may send recent subtitles, audio transcripts, and delivered companion replies as text to the configured model for short notes. It does not upload screenshots or audio or send a reply. It works with proactive alerts off and adds model usage. Changes take effect after saving.',
+        asrDeepSeekEngine: 'DeepSeek cloud ASR',
+        asrDeepSeekNote: 'Save and restart Watch to enable this engine. Only enabled channels with permission can send short speech clips; revoking permission stops new submissions from that channel. Sends clips to the official DeepSeek API using your saved DSH API key. Billing is by audio duration; language detection is automatic and hotwords are unsupported.',
+        audioRouting: 'Audio channels',
+        audioRoutingHint: 'Choosing what to watch does not isolate audio automatically. A new setup does not capture audio before the first audio save, which applies the switches below. Desktop loopback is preselected on; game and player microphone are off.',
+        audioGame: 'Game audio',
+        audioGameHint: 'Follow the matched Watch window, or route only the game to a virtual cable in Windows Volume Mixer (e.g. CABLE Input) and select its recording endpoint (CABLE Output). Enable and confirm it to use the audio as story material. Changing the source or turning the channel off clears confirmation and permission. An unavailable game source never falls back to the desktop mix.',
+        audioGameSource: 'Source',
+        audioGameChoose: 'Select a game audio source',
+        audioGameSetup: 'Choose the Watch window or a dedicated input (e.g. CABLE Output). Do not use a microphone instead.',
+        audioWindowSource: 'Follow Watch window',
+        audioWindowScope: 'Requires the Windows window audio helper. Captures audio from the matched window’s process and its child processes; it does not guarantee isolation of a single browser tab.',
+        audioWindowRequiresMode: 'You can save this source now; it captures only after you switch to window capture and a target window is matched.',
+        audioWindowRequiresTarget: 'Set a window title or process name first. Audio capture needs a matching window.',
+        audioWindowRestart: 'After changing the capture range or window target, save and restart Watch.',
+        audioWindowConfigureMode: 'Go to Capture range',
+        audioWindowConfigureTarget: 'Go to Window target',
+        audioWindowConfirm: 'I confirm audio from the matched Watch window’s process and its child processes can be used as game audio',
+        audioWindowConsentScope: 'Confirmation and remote permission apply to the matched Watch target. Review both before switching targets.',
+        audioActiveRouting: 'Active capture routing:',
+        audioDesktop: 'Desktop audio',
+        audioDesktopHint: 'System loopback may capture other apps and notifications. It is for diagnostics, not story material.',
+        audioPlayer: 'Player microphone',
+        audioPlayerHint: 'Off by default. A microphone can pick up private conversations, speakers, and the companion voice; it is not story material.',
+        audioDevice: 'Device',
+        audioLoopback: 'System loopback (default output)',
+        audioDefaultInput: 'System default input',
+        audioUnavailable: 'Saved device unavailable or needs to be selected again',
+        audioEnable: 'Enable channel',
+        audioConfirm: 'I confirm this device receives only audio from the target game',
+        audioConsent: 'Allow this channel to send speech to remote ASR',
+        audioConsentHint: 'Permission allows this channel to send speech clips to the selected remote engine (DeepSeek or your configured HTTP API, including local addresses). Nothing is sent by default. Changing the source or turning off a channel clears permission; review it before switching providers.',
+        audioDisableAll: 'Turn off all audio channels',
+        audioRefreshing: 'Loading audio devices…',
+        audioRefresh: 'Refresh audio devices',
+        audioDeviceError: 'Could not load devices. Retry before confirming an unverified audio device.',
+        audioSavedRouting: 'Routing for saved settings:',
+        audioLegacy: 'A legacy audio source is configured. Legacy loopback is used only for diagnostics, not story material or uploads; a legacy microphone does not start automatically. Change and save a channel to use the new settings.',
+        audioNotConfigured: 'No audio channel settings have been saved. Configure and save a channel, or turn all channels off.',
+        audioInvalidConfig: 'The saved channel settings could not be read. Change and save a channel to replace them.',
+        audioAllDisabled: 'The saved settings turn off all audio channels.',
+        audioPending: 'Audio settings have unsaved changes. Select Save to apply them.',
+        audioMeterHint: 'The meters show active capture; a signal does not prove game audio is isolated or authorized for upload.',
+        audioMeterOff: 'Not capturing',
+        audioMeterWaiting: 'Waiting for signal…',
+        cloudRecognitionCheck: 'Go to Environment Check',
+        asrQwenEngine: 'Local Qwen3-ASR-0.6B',
+        asrQwenEngineNote: 'Requires a local Python environment and Qwen3-ASR-0.6B weights. Defaults to CPU; CUDA is optional. Hotwords are used as context; no confidence score is available.',
+        asrQwenDevice: 'Qwen device',
+        asrQwenDeviceHint: 'CPU by default. CUDA requires a compatible NVIDIA GPU and a CUDA build of PyTorch.',
+        asrQwenModelPath: 'Qwen model path',
+        asrQwenModelPathHint: 'Specify a local model directory; an absolute path on another drive works too. The default is asr/models/Qwen3-ASR-0.6B under the plugin directory.',
+        asrQwenPython: 'Qwen Python path',
+        asrQwenPythonHint: 'Specify a Python executable; an absolute path on another drive works too. The default is asr/qwen-venv/Scripts/python.exe under the plugin directory.',
+        asrQwenLanguageHint: 'Choose a language for Qwen to recognize or select auto-detect. This does not translate dialogue.',
+        asrQwenLanguageCustom: 'Custom (current setting)',
+        asrQwenSetup: 'Qwen setup and checks',
+        asrQwenSetupHint: 'Before first use, install the Qwen Python dependencies and download the Qwen3-ASR-0.6B model weights. Save, restart Watch, then run Environment Check to verify transcription.',
+        asrQwenCheck: 'Go to Environment Check',
+        asrQwenRequires: 'Select the local Qwen3-ASR-0.6B engine.',
+        asrQwenHotwordsHint: 'Comma-separated character names and other proper nouns. Qwen uses these as transcription context; automatic character memory also uses them. Up to 20, at least 2 characters each.',
+        asrQwenRestart: 'Qwen runtime settings',
+        ocrQuality: 'OCR quality',
+        ocrQualityStandard: 'Standard OCR (default)',
+        ocrQualityHigh: 'High-accuracy OCR',
+        ocrQualityHint: 'High-accuracy OCR uses Small detection and Medium recognition models on CPU and is slower than Standard. Save and restart Watch to apply.',
+        ocrQualityRequires: 'Enable OCR and select the RapidOCR engine.',
+        ocrFlashEngine: 'DeepSeek Flash (cloud subtitle OCR)',
+        ocrFlashHint: 'Sends cropped subtitles from the current Watch target to the official DeepSeek API using the Key in DSH Models settings. Model usage is billed. Never sends whole frames or changes local puzzle and HUD recognition. Save and restart Watch to start sending; switching away stops new uploads.',
+        ocrXiaomiEngine: 'Xiaomi OCR (local Ollama)',
+        ocrXiaomiPort: 'Xiaomi OCR Ollama port',
+        ocrXiaomiHint: 'Connects only to local Ollama. Keep the default port (11434) unless you changed Ollama’s port. Before first use, install and start Ollama, then manually run this command in a terminal:',
+        ocrXiaomiRestart: 'Save and restart Watch after switching to or from Xiaomi OCR or changing the port.',
+        ocrXiaomiPerformance: 'For Watch subtitles and one-shot screen checks. Watch recognizes sampled subtitle regions in real time, one crop at a time, rather than every frame. The model runs on CPU or GPU and is usually slower than RapidOCR, so subtitles can arrive late or brief text may be missed. Puzzle clues and HUD still use RapidOCR.',
+        ocrXiaomiBatchRequires: 'Enable OCR and select RapidOCR or Windows OCR. Xiaomi OCR and DeepSeek Flash only process one crop at a time.',
+        ocrXiaomiRequires: 'Enable OCR and select Xiaomi OCR (local Ollama).',
+        ocrXiaomiInvalidPort: 'The Ollama port must be a whole number from 1024 to 65535.',
+        ocrEngine: 'OCR engine',
       },
     }
-    const fallbackTranslate = key => silentReviewCopy.zh[key]
-    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'minGapMs', 'autoCrop', 'captureRect', 'autoVideoBox', 'videoBoxIntervalSec', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'textWakeEnabled', 'textWakeMinScore', 'textWakeGapSec', 'textWakeMaxPer10Min', 'textWakeStaticSec', 'textWakeQuestionScore', 'textWakeSurpriseScore', 'textWakeSelfAskScore', 'textWakeUrgentBypass', 'textWakeUrgentMinGapSec', 'textWakeUrgentMinScore', 'echoSplitSentences', 'echoMinClauseLength', 'echoMinClauseSimilarity', 'flashWakeEnabled', 'flashWakeGapSec', 'flashWakeMaxPer10Min', 'scareWakeEnabled', 'scareWakeFallbackSec', 'changeDrift', 'changeDriftSec', 'wakeMergeWhileBusy', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'standalonePort', 'standaloneToken', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min', 'petSplitSegments', 'banterPace', 'memoryFactsPerCharacter', 'audioChannels', 'changeLocalCut', 'changeAreaCut', 'visionVlm', 'visionVlmModel', 'visionVlmMaxPer10Min', 'visionVlmPort']
+    const fallbackTranslate = key => localeCopy.zh[key]
+    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'minGapMs', 'autoCrop', 'captureRect', 'autoVideoBox', 'videoBoxIntervalSec', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'textWakeEnabled', 'textWakeMinScore', 'textWakeGapSec', 'textWakeMaxPer10Min', 'textWakeStaticSec', 'textWakeQuestionScore', 'textWakeSurpriseScore', 'textWakeSelfAskScore', 'textWakeUrgentBypass', 'textWakeUrgentMinGapSec', 'textWakeUrgentMinScore', 'echoSplitSentences', 'echoMinClauseLength', 'echoMinClauseSimilarity', 'flashWakeEnabled', 'flashWakeGapSec', 'flashWakeMaxPer10Min', 'scareWakeEnabled', 'scareWakeFallbackSec', 'changeDrift', 'changeDriftSec', 'wakeMergeWhileBusy', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'standalonePort', 'standaloneToken', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petChatReplyEnabled', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min', 'petSplitSegments', 'banterPace', 'memoryFactsPerCharacter', 'globalMemoryEnabled', 'globalMemoryAutoWrite', 'globalMemoryInject', 'globalMemoryMaxChars', 'globalMemoryMaxFacts', 'globalMemoryRecallLimit', 'globalMemoryRetentionDays', 'globalMemoryCompactEnabled', 'globalMemoryMaxFactsPerScope', 'globalMemoryArchive', 'globalMemoryArchiveKeepDays', 'audioChannels', 'changeLocalCut', 'changeAreaCut', 'visionVlm', 'visionVlmModel', 'visionVlmMaxPer10Min', 'visionVlmPort']
+
+    FIELDS.push('ocrQuality', 'ocrXiaomiPort')
+    const OCR_XIAOMI_PORT = 11434
+    const OCR_XIAOMI_MIN_PORT = 1024
+    const OCR_XIAOMI_MAX_PORT = 65535
+    const ocrEngineValue = value => ['windows', 'xiaomi-ocr', 'deepseek-flash', 'off'].includes(value) ? value : 'rapidocr'
+    const ocrQualityValue = value => value === 'high' ? 'high' : 'standard'
+    const ocrXiaomiPortValue = value => value == null || value === '' ? OCR_XIAOMI_PORT : Number(value)
+    const validOcrXiaomiPort = value => Number.isInteger(value) && value >= OCR_XIAOMI_MIN_PORT && value <= OCR_XIAOMI_MAX_PORT
 
     /**
      * Only the preset labels live here. The preview text is whatever the Host
@@ -43,7 +206,7 @@ window.__ModuleLoader__.load({
      * replies at a much longer length than the Host allowed).
      */
     FIELDS.push('silentReviewEnabled')
-    FIELDS.push('toneEnabled', 'toneStrength')
+    FIELDS.push('toneEnabled', 'toneStrength', 'toneGuardSpans', 'toneGuardSerious')
     // The semantic group writes through the same save path as every other row.
     FIELDS.push('semanticEnabled', 'semanticShadow', 'semanticDedup', 'semanticDedupThreshold', 'semanticDedupWindowSec', 'semanticRecall', 'semanticRecallThreshold', 'semanticRecallTopN', 'semanticRecallBudget', 'semanticModelPath', 'semanticTimeoutMs', 'semanticServicePort')
     // 主体被破坏的主动唤醒、定时巡场、血腥快通道
@@ -52,7 +215,11 @@ window.__ModuleLoader__.load({
     // 裁剪框来源与模型写入的约束
     FIELDS.push('videoBoxSource', 'captureRectModelMaxPer10Min', 'captureRectModelMinIoU', 'captureRectModelMinArea', 'captureRectModelMaxArea')
     FIELDS.push('captureRectModelAspectMin', 'captureRectModelAspectMax', 'captureRectModelHoldSec', 'captureRectModelAllowClear')
+    // 鱼你一起：脚本（默认开）、语气词和严格标签（默认关）。
+    FIELDS.push('fishWithUScript', 'fishWithUTone')
+    FIELDS.push('fishWithURequireTag')
     FIELDS.push('captureRectModelHistory', 'captureRectModelVerifySec')
+    FIELDS.push('asrQwenDevice', 'asrQwenModelPath', 'asrQwenPython')
 
     const WAKE_PROMPT_PRESETS = {
       buddy: { label: '搭子' },
@@ -62,15 +229,69 @@ window.__ModuleLoader__.load({
     /**
      * ASR 引擎选项与逐档说明。
      *
-     * 这三档的失败原因完全不同（缺 Python venv / 缺远端服务 / 缺官方 bundle
-     * 或模型），说明放在「转写引擎」行的小问号里，不占版面；选错引擎是这条
-     * 通道最常见的问题，所以三档一次写全。
+     * 各档依赖不同（本地 Python、模型权重、远端服务或官方 bundle），
+     * 说明集中放在「转写引擎」行，不占版面。
      */
     const ASR_ENGINE_OPTIONS = [
       { value: 'faster-whisper', label: '本地 faster-whisper（有 GPU 时最准）' },
+      { value: 'qwen3-asr', labelKey: 'asrQwenEngine', noteKey: 'asrQwenEngineNote' },
       { value: 'http-api', label: '远端 HTTP API（OpenAI 兼容）' },
+      { value: 'deepseek-asr', labelKey: 'asrDeepSeekEngine', noteKey: 'asrDeepSeekNote' },
       { value: 'dsh-speech', label: 'DSH 内置 SenseVoice（本机 CPU，零 Python）' },
     ]
+    const isAsrEngine = value => ASR_ENGINE_OPTIONS.some(option => option.value === value)
+    const AUDIO_ROUTE_ROWS = [
+      { channel: 'game', label: 'audioGame', source: '' },
+      { channel: 'desktop', label: 'audioDesktop', source: 'loopback' },
+      { channel: 'player', label: 'audioPlayer', source: 'default' },
+    ]
+    const isAudioDeviceIndex = value => /^\d+$/.test(value)
+    const isWindowAudioRoute = (channel, source) => channel === 'game' && source === 'window'
+    const audioDeviceNameKey = value => String(value ?? '').trim()
+
+    // Keep the stored text as-is until an audio control is changed. In particular,
+    // merely displaying the suggested routes must not migrate a legacy profile.
+    function audioRouteDraft(raw) {
+      const text = String(raw ?? '').trim()
+      let saved = null
+      if (text) {
+        try {
+          const decoded = JSON.parse(text)
+          if (Array.isArray(decoded)) saved = decoded
+        } catch { /* invalid config; display a warning without editing it */ }
+      }
+      const rows = AUDIO_ROUTE_ROWS.map(({ channel, source: fallbackSource }) => {
+        const row = saved?.findLast(entry => String(entry?.channel ?? '').trim().toLowerCase() === channel)
+        const source = typeof row?.source === 'string' && row.source.trim() ? row.source.trim() : fallbackSource
+        const deviceName = isAudioDeviceIndex(source) && typeof row?.deviceName === 'string' ? row.deviceName.trim() : ''
+        const enabled = row == null ? !text && channel === 'desktop' : row.enabled === true
+        return {
+          channel, source, enabled,
+          ...(deviceName ? { deviceName } : {}),
+          ...(channel === 'game' ? { confirmed: enabled && (!!deviceName || isWindowAudioRoute(channel, source)) && row?.confirmed === true } : {}),
+          allowCloud: enabled && row?.allowCloud === true,
+          ...(typeof row?.weight === 'number' && Number.isFinite(row.weight) ? { weight: row.weight } : {}),
+        }
+      })
+      return { rows, status: !text ? 'empty' : saved === null ? 'invalid' : 'saved' }
+    }
+
+    // Device index alone can be reused after a device disappears. Require a
+    // unique current device name for a new selection and for game provenance.
+    function audioDeviceOptions(devices) {
+      const valid = devices.flatMap(device => {
+        const index = String(device?.index ?? '')
+        const name = typeof device?.name === 'string' ? device.name.trim() : ''
+        return isAudioDeviceIndex(index) && name ? [{ value: index, name }] : []
+      })
+      return valid.filter(device => valid.filter(other => other.value === device.value).length === 1
+        && valid.filter(other => audioDeviceNameKey(other.name) === audioDeviceNameKey(device.name)).length === 1)
+    }
+    const ASR_QWEN_LANGUAGES = ['auto', 'zh', 'en', 'yue', 'ja', 'ko']
+    const ASR_QWEN_MODEL_DIR = 'asr/models/Qwen3-ASR-0.6B'
+    const ASR_QWEN_PYTHON_PATH = 'asr/qwen-venv/Scripts/python.exe'
+    const asrQwenDevice = value => value === 'cuda' ? 'cuda' : 'cpu'
+    const asrQwenPath = value => String(value ?? '').trim()
     const ASR_ENGINE_NOTES = {
       'faster-whisper': {
         need: '要插件自带的 asr/venv 与 large-v3-turbo 权重，GPU 档另需 NVIDIA 驱动/cuDNN。',
@@ -238,11 +459,11 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Live loudness meter shown under the audio-source picker. It polls the
-     * Host's loopback-only proxy of the sidecar's /level snapshot, so selecting
-     * a source gives immediate feedback on whether audio is actually captured.
+     * Poll the Host's loopback-only live routing and sidecar level snapshot.
+     * Saved settings and active capture can differ, e.g. before Watch matches
+     * a window or if the audio helper fails to start.
      */
-    function AudioMeter() {
+    function AudioMeter({ t }) {
       const [state, setState] = React.useState({ status: 'loading', data: null, error: '' })
       React.useEffect(() => {
         let live = true
@@ -266,18 +487,27 @@ window.__ModuleLoader__.load({
         return h('span', { style: { fontSize: '12px', color: text.secondary } }, '电平读取中…')
       }
       const data = state.data
-      const level = data.level || null
-      const fresh = level !== null && (typeof data.ageMs !== 'number' || data.ageMs < 2000)
-      if (!data.running || !fresh) {
-        return h('span', { style: { fontSize: '12px', color: text.secondary } },
-          data.running ? '等待电平数据…' : '未在采集，保存配置后开始')
-      }
-      const db = typeof level.db === 'number' ? level.db : -99
-      const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100))
-      const color = db > -15 ? '#e5484d' : db > -30 ? '#f5a623' : '#30a46c'
-      const silent = db < -50
-      const tags = Array.isArray(level.tags) ? level.tags.join('/') : ''
-      return h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', maxWidth: '460px' } },
+      const live = new Map((data.channels || []).map((route) => [route.channel, route]))
+      const active = new Map((data.routing?.routes || []).map((route) => [route.channel, route]))
+      const meters = AUDIO_ROUTE_ROWS.map(({ channel, label }) => {
+        const binding = active.get(channel)
+        let route = live.get(channel)
+        // Desktop may keep polling while the Host is retiring the old window
+        // stream. Only show a native sample for the active, verified binding.
+        if (isWindowAudioRoute(channel, binding?.source) || isWindowAudioRoute(channel, route?.source)) {
+          if (binding?.ready !== true || !binding.bindingId || route?.bindingId !== binding.bindingId) route = undefined
+        }
+        const level = route?.level
+        const status = route?.running ? t('audioMeterWaiting') : (route?.lastError || binding?.error || t('audioMeterOff'))
+        if (!route?.running || !level || Date.now() - level.t > 2000) {
+          return h('div', { key: channel, className: 'fgc-note' }, `${t(label)}：${status}`)
+        }
+        const db = typeof level.db === 'number' ? level.db : -99
+        const pct = Math.max(0, Math.min(100, ((db + 60) / 60) * 100))
+        const color = db > -15 ? '#e5484d' : db > -30 ? '#f5a623' : '#30a46c'
+        const tags = Array.isArray(level.tags) ? level.tags.join('/') : ''
+        return h('div', { key: channel, style: { display: 'flex', alignItems: 'center', gap: '8px', maxWidth: '460px' } },
+         h('span', { title: route.device?.name || '' }, t(label)),
         h('div', {
           style: {
             position: 'relative',
@@ -299,8 +529,13 @@ window.__ModuleLoader__.load({
           },
         })),
         h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap', minWidth: '132px' } },
-          (silent ? '静音 · ' : '') + db.toFixed(1) + ' dB' + (tags ? ' · ' + tags : '')),
-      )
+          db.toFixed(1) + ' dB' + (tags ? ' · ' + tags : '')),
+        )
+      })
+      return h('div', null,
+        h('div', { role: 'status', className: 'fgc-note', style: { margin: 0 } },
+          data.routing?.line ? `${t('audioActiveRouting')} ${data.routing.line}` : null),
+        meters)
     }
 
     /**
@@ -402,7 +637,7 @@ window.__ModuleLoader__.load({
         h('span', { style: { display: 'inline-flex', alignItems: 'center', fontSize: '13px', fontWeight: 600, color: text.primary } },
           props.label, !props.inlineHint && h(HintBadge, { hint: props.hint })),
         props.children,
-        props.inlineHint ? h('p', { id: props.inlineHint, style: { margin: 0, fontSize: '12px', lineHeight: 1.6, color: 'var(--dsw-alias-label-secondary)' } }, props.hint) : null,
+        props.inlineHint ? h('p', { id: props.inlineHint, style: { margin: 0, fontSize: '12px', lineHeight: 1.6, color: 'var(--dsw-alias-label-secondary)' } }, props.hintContent ?? props.hint) : null,
       )
     }
 
@@ -442,28 +677,28 @@ window.__ModuleLoader__.load({
       '画面与字幕': [
         group('采集目标', '采集范围|窗口目标'),
         group('画面裁剪', '自动裁黑边|播放器裁剪'),
-        group('字幕识别', '文字识别（OCR）|识别引擎|OCR 语言'),
+        group('字幕识别', '文字识别（OCR）|识别引擎|ocrQuality|OCR 语言|ocrXiaomiPort'),
         group('采样间隔与变化识别', '采样间隔（毫秒）|存帧最小间隔（毫秒）|变化阈值（%）|局部突变也唤醒|面积变化也唤醒', { advanced: true }),
         group('字幕精度与缓冲', '一次读几帧|对话带缓冲|重复静音阈值', { advanced: true, requires: '开启文字识别（OCR）。' }),
         group('非文字画面', '小 VLM 描述|小 VLM 主动唤醒|小 VLM 巡场|血腥/闪光快通道', { advanced: true }),
       ],
       '声音与转写': [
-        group('声音来源', '音频输入|使用此音源作为素材'),
-        group('语音转写', '语音转写（ASR）|转写引擎|API 地址|密钥环境变量|语言|热词', { requires: '开启语音转写（ASR）。' }),
-        group('模型与转写精度', '运行设备|模型路径|按视频保存热词|转写置信度|静音判定|响度阈值（dB）|情绪打标|声音事件|编造过滤', { advanced: true, requires: '开启语音转写（ASR）。' }),
-        group('多通道音频', '多通道（实验）', { advanced: true }),
+        group('声音来源', 'audioRouting|audioGame|audioDesktop|audioPlayer'),
+        group('语音转写', '语音转写（ASR）|转写引擎|asrQwenSetup|API 地址|密钥环境变量|语言|热词', { requires: '开启语音转写（ASR）。' }),
+        group('模型与转写精度', '运行设备|模型路径|asrQwenDevice|asrQwenModelPath|asrQwenPython|按视频保存热词|转写置信度|静音判定|响度阈值（dB）|情绪打标|声音事件|编造过滤', { advanced: true, requires: '开启语音转写（ASR）。' }),
       ],
       '提醒与桌宠': [
         group('提醒频率', '变化时主动提醒|最短提醒间隔（秒）|不限提醒条数（实时模式）|每 10 分钟提醒上限（条）|台词/线索也提醒|silentReviewEnabled'),
         group('回复风格', '唤醒提示词|自定义唤醒指令', { requires: '开启「变化时主动提醒」。' }),
         group('语音唤醒与回声', '疑问 / 惊讶 / 自问自答的权重|这类事件可插队|回声过滤（自己的声音）'),
         group('提示词预览与唤醒细节', '实际发送的提示词|文本唤醒的节奏|唤醒时附带画面|带上多少语音|复用专用盯屏对话|全局影子运行', { advanced: true, requires: '开启「变化时主动提醒」。' }),
-        group('桌宠与吐槽', '显示在哪|念出来|人味（实验）|掰多少|吐槽模式|吐槽间隔（秒）|事实吐槽间隔（秒）|节奏|什么时候开口', { requires: '选择一个桌宠后端。' }),
-        group('气泡与桌宠连接', '宠物名称|显示时长（毫秒）|气泡字数上限|长回复拆条|只发有料的|配合动作|附带画面|后端地址|独立桌宠端口|配对令牌|连接与测试', { advanced: true, requires: '选择一个桌宠后端。' }),
+        group('桌宠与吐槽', '显示在哪|念出来|聊天回复也上桌宠|严格动作标签|人味（实验）|掰多少|语气词禁区|吐槽模式|吐槽间隔（秒）|事实吐槽间隔（秒）|节奏|什么时候开口', { requires: '选择一个桌宠后端。' }),
+        group('气泡与桌宠连接', '宠物名称|显示时长（毫秒）|气泡字数上限|长回复拆条|只发有料的|配合动作|附带画面|后端地址|独立桌宠端口|配对令牌|脚本|语气词|连接与测试', { advanced: true, requires: '选择一个桌宠后端。' }),
         group('吐槽触发与指令', 'HUD 区域|影子验证|开腔门槛|取词窗口（秒）|自定义吐槽指令|吐槽指令', { advanced: true, requires: '选择一个桌宠后端。' }),
       ],
       '记忆与回看': [
         group('剧情记忆', '记住剧情|记忆空间|按视频标题分区|自动记人物|记忆文件夹', { requires: '开启「记住剧情」。' }),
+        group('全局记忆', '启用全局记忆|自动写入全局记忆|唤醒时注入全局摘要|全局摘要字数上限|全局记忆保留条数|跨游戏召回条数|全局记忆清理天数|自动压缩全局记忆|单个游戏保留条数|压缩时保留归档|归档保留天数', { requires: '开启「启用全局记忆」。' }),
         group('回看记录', '保留时长（往回查多久）|本档保留|预估磁盘占用'),
         group('自定义回看容量', '磁盘保留帧数|拼图取帧上限|事件队列容量|文字事件条数', { advanced: true, requires: '将保留时长切换为「自定义」。' }),
         group('剧情记忆写入', '人物事实条数|写入上限', { advanced: true, requires: '开启「记住剧情」。' }),
@@ -484,9 +719,15 @@ window.__ModuleLoader__.load({
     }
     requires('窗口目标|播放器裁剪', '将采集范围切换到窗口区域或指定窗口。')
     requires('识别引擎', '开启文字识别（OCR）。')
+    requires('转写引擎', '开启语音转写（ASR）。')
+    requires('ocrQuality', 'ocrQualityRequires')
+    requires('ocrXiaomiPort', 'ocrXiaomiRequires')
+    requires('一次读几帧|对话带缓冲', 'ocrXiaomiBatchRequires')
     requires('OCR 语言', '选择 Windows OCR 引擎。')
     requires('运行设备|模型路径', '选择本地 faster-whisper 引擎。')
-    requires('热词|按视频保存热词|转写置信度|编造过滤', '开启语音转写，并选择 faster-whisper 或远端 HTTP API 引擎。')
+    requires('asrQwenSetup|asrQwenDevice|asrQwenModelPath|asrQwenPython', 'asrQwenRequires')
+    requires('热词|按视频保存热词|编造过滤', '开启语音转写，并选择 faster-whisper、Qwen3-ASR-0.6B 或远端 HTTP API 引擎。')
+    requires('转写置信度', '开启语音转写，并选择 faster-whisper 或远端 HTTP API 引擎。')
     requires('小 VLM 主动唤醒|小 VLM 巡场|血腥/闪光快通道', '开启「启用小 VLM」，并填好 Ollama 视觉模型。')
     requires('API 地址|密钥环境变量', '选择远端 HTTP API 引擎。')
     requires('响度阈值（dB）', '开启语音转写，并将静音判定设为响度阈值。')
@@ -498,7 +739,8 @@ window.__ModuleLoader__.load({
     requires('HUD 区域|影子验证|事实吐槽间隔（秒）', '选择桌宠后端，并将吐槽模式设为「按玩法事实」。')
     requires('开腔门槛', '选择按台词吐槽，并将「什么时候开口」设为「有戏才说」。')
     requires('吐槽指令', '选择按台词吐槽，并开启「自定义吐槽指令」。')
-    requires('独立桌宠端口|配对令牌|连接与测试', '将桌宠显示位置设为「独立桌宠」。')
+    requires('独立桌宠端口|配对令牌|连接与测试', '将桌宠显示位置设为「独立桌宠」或「鱼你一起」。')
+    requires('脚本|语气词|严格动作标签', '将桌宠显示位置设为「鱼你一起」。')
     requires('后端地址', '选择 dsh-pet 或 Webhook 桌宠后端。')
     requires('掰多少', '先打开「人味（实验）」。')
     requires('本档保留', '选择 15、30 或 60 分钟的保留档位。')
@@ -590,8 +832,16 @@ window.__ModuleLoader__.load({
       const needle = query.trim().toLowerCase()
       const targetAvailable = rows.has(target)
       const selected = target && directory.find(entry => entry.page === page && entry.label === target)
-      const condition = entry => searchHints[entry.label] || entry.section.requires
-      const displayLabel = label => label === 'silentReviewEnabled' ? t('silentReviewTitle') : label
+      const condition = entry => {
+        const hint = searchHints[entry.label] || entry.section.requires
+        return ['asrQwenRequires', 'ocrQualityRequires', 'ocrXiaomiRequires', 'ocrXiaomiBatchRequires'].includes(hint) ? t(hint) : hint
+      }
+      const displayLabel = label => {
+        if (label === 'silentReviewEnabled') return t('silentReviewTitle')
+        if (label === '识别引擎') return t('ocrEngine')
+        if (label === 'ocrQuality' || label === 'ocrXiaomiPort' || label.startsWith('asrQwen') || label.startsWith('audio')) return t(label)
+        return label
+      }
       const open = (nextPage, nextTarget = '') => navigate({ page: nextPage, target: nextTarget, query: '' })
 
       React.useEffect(() => {
@@ -605,7 +855,12 @@ window.__ModuleLoader__.load({
 
       const results = needle && directory.filter(entry => {
         const hint = rows.has(entry.label) ? vnodeProps(rows.get(entry.label)).hint : ''
-        return [displayLabel(entry.label), entry.page, entry.section.title, hint].some(value => value && value.toLowerCase().includes(needle))
+        const optionLabels = entry.label === 'ocrQuality' ? [t('ocrQualityStandard'), t('ocrQualityHigh')]
+          : entry.label === '识别引擎' ? [t('ocrXiaomiEngine'), 'xiaomi-ocr', t('ocrFlashEngine'), 'deepseek-flash']
+            : entry.label === '转写引擎' ? [t('asrDeepSeekEngine'), 'deepseek-asr']
+              : entry.label === 'audioRouting' ? [t('audioConsent'), t('audioDisableAll'), 'audioChannels', '音源', '云端']
+                : entry.label === 'audioGame' ? [t('audioWindowSource'), t('audioGameSource'), 'window audio'] : []
+        return [displayLabel(entry.label), entry.page, entry.section.title, hint, ...optionLabels].some(value => value && value.toLowerCase().includes(needle))
       })
 
       const renderGroup = section => {
@@ -638,7 +893,7 @@ window.__ModuleLoader__.load({
                 onChange: event => navigate({ page, target: '', query: event.target.value }),
                 onKeyDown: event => { if (event.key === 'Escape') open(page) },
               })),
-            selected && !targetAvailable ? h('p', { ref: destination, tabIndex: -1, className: 'fgc-note' }, selected.label + ' · ' + condition(selected)) : null,
+            selected && !targetAvailable ? h('p', { ref: destination, tabIndex: -1, className: 'fgc-note' }, displayLabel(selected.label) + ' · ' + condition(selected)) : null,
             needle ? h('div', { className: 'fgc-results' },
               h('p', { role: 'status', className: 'fgc-note' }, results.length ? `找到 ${results.length} 项设置` : '没有匹配的设置，试试「窗口」「热词」或「提醒」。'),
               results.map(entry => h('button', {
@@ -815,6 +1070,115 @@ window.__ModuleLoader__.load({
               data.tokenSource === 'config'
                 ? '令牌：配置页'
                 : data.tokenSource === 'app-config' ? '令牌：应用配置' : '令牌：缺失')
+            : null),
+        detail !== '' ? h('div', { style: { fontSize: '12px', color: text.danger } }, detail) : null,
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+          h('button', {
+            type: 'button',
+            onClick: () => setTick((value) => value + 1),
+            style: buttonStyle,
+          }, status.phase === 'loading' ? '检测中…' : '刷新状态'),
+          h('button', {
+            type: 'button',
+            onClick: sendTest,
+            disabled: test.phase === 'sending',
+            style: buttonStyle,
+          }, test.phase === 'sending' ? '发送中…' : '测试气泡'),
+          test.message !== ''
+            ? h('span', { style: { fontSize: '12px', color: test.phase === 'error' ? text.danger : text.success } }, test.message)
+            : null))
+    }
+
+    /**
+     * dsh-fish-withu connection state and user-triggered test bubble.
+     *
+     * The "鱼你一起" pet is a DSH plugin in this same Host process, so there is
+     * no port or pairing token to configure: the Host reads its `fishWithU`
+     * service and this panel only shows whether that plugin is loaded and
+     * whether its window is ready. Neither action depends on 盯屏 being on.
+     */
+    function FishWithUPanel() {
+      const [tick, setTick] = React.useState(0)
+      const [storedStatus, setStatus] = React.useState({ phase: 'loading', data: null, error: '' })
+      const [storedTest, setTest] = React.useState({ phase: 'idle', message: '' })
+      // Same hook-slot guard as StandalonePanel: only accept a shape this panel wrote.
+      const status = storedStatus !== null && typeof storedStatus === 'object'
+        && typeof storedStatus.phase === 'string' && 'data' in storedStatus
+        ? storedStatus
+        : { phase: 'loading', data: null, error: '' }
+      const test = storedTest !== null && typeof storedTest === 'object'
+        && typeof storedTest.phase === 'string' && 'message' in storedTest
+        ? storedTest
+        : { phase: 'idle', message: '' }
+      React.useEffect(() => {
+        let live = true
+        setStatus({ phase: 'loading', data: null, error: '' })
+        fetch('/dsh-game-companion/pet-fish-withu/status', { credentials: 'same-origin' })
+          .then(async (response) => {
+            const data = await response.json().catch(() => ({}))
+            if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
+            return data
+          })
+          .then((data) => { if (live) setStatus({ phase: 'ready', data, error: '' }) })
+          .catch((error) => {
+            if (live) setStatus({ phase: 'error', data: null, error: error && error.message ? error.message : String(error) })
+          })
+        return () => { live = false }
+      }, [tick])
+      const labels = {
+        connected: '已连接',
+        starting: '启动中',
+        'not-running': '未启动',
+        'not-loaded': '未加载',
+        error: '连接失败',
+      }
+      const data = status.data || {}
+      const stateLabel = status.phase === 'loading' ? '检测中…' : (labels[data.state] || data.state || '连接失败')
+      const stateColor = data.state === 'connected'
+        ? text.success
+        : data.state === 'not-running' || data.state === 'not-loaded' ? text.secondary : text.danger
+      const detail = status.phase === 'error' ? status.error : String(data.error || '')
+      const buttonStyle = {
+        padding: '5px 12px',
+        fontSize: '12px',
+        color: text.primary,
+        background: surface.buttonBg,
+        border: surface.border,
+        borderRadius: surface.radius,
+        cursor: 'pointer',
+      }
+      const sendTest = () => {
+        setTest({ phase: 'sending', message: '' })
+        fetch('/dsh-game-companion/pet-fish-withu/test', { method: 'POST', credentials: 'same-origin' })
+          .then(async (response) => {
+            const body = await response.json().catch(() => ({}))
+            if (!response.ok) throw new Error(body.error || ('HTTP ' + response.status))
+            return body
+          })
+          .then((body) => {
+            if (!body.ok) {
+              setTest({
+                phase: 'error',
+                message: (labels[body.state] || body.state || '发送失败') + (body.error ? '：' + body.error : ''),
+              })
+              return
+            }
+            setTest({
+              phase: 'ok',
+              message: body.shown === true ? '已显示' : '已发送，气泡未确认显示',
+            })
+          })
+          .catch((error) => setTest({
+            phase: 'error',
+            message: error && error.message ? error.message : String(error),
+          }))
+      }
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', padding: '8px 0 2px' } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
+          h('span', { style: { fontSize: '12px', fontWeight: 600, color: stateColor } }, '连接状态：' + stateLabel),
+          data.loaded === true
+            ? h('span', { style: { fontSize: '12px', color: text.secondary } },
+              data.running === true ? '窗口已启动' : '窗口未启动，发气泡时会拉起')
             : null),
         detail !== '' ? h('div', { style: { fontSize: '12px', color: text.danger } }, detail) : null,
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
@@ -1280,9 +1644,73 @@ window.__ModuleLoader__.load({
           checked: props.checked === true,
           disabled: props.disabled,
           'aria-describedby': props.describedBy,
+          'aria-label': props.accessibleLabel,
           onChange: (event) => props.onChange(event.target.checked),
         }),
         props.label,
+      )
+    }
+
+    /** One source picker with independent capture, provenance, and upload settings. */
+    function AudioRouteControls({ row, devices, disabled, t, onChange, windowMode, hasWindowTarget, openWindowSettings }) {
+      const isGame = row.channel === 'game'
+      const isDesktop = row.channel === 'desktop'
+      const labelKey = AUDIO_ROUTE_ROWS.find(item => item.channel === row.channel).label
+      const label = t(labelKey)
+      const windowSelected = isWindowAudioRoute(row.channel, row.source)
+      const windowScopeId = React.useId ? React.useId() : 'fgc-window-audio-scope'
+      const windowPrerequisiteId = React.useId ? React.useId() : 'fgc-window-audio-prerequisite'
+      const windowConsentScopeId = React.useId ? React.useId() : 'fgc-window-audio-consent-scope'
+      const windowPrerequisite = !windowMode ? 'audioWindowRequiresMode' : !hasWindowTarget ? 'audioWindowRequiresTarget' : ''
+      const options = devices.status === 'ready' ? audioDeviceOptions(isDesktop ? devices.loopback : devices.input) : []
+      const namedDevice = row.deviceName && options.find(option => audioDeviceNameKey(option.name) === audioDeviceNameKey(row.deviceName))
+      const ordinarySource = isDesktop ? 'loopback' : isGame ? '' : 'default'
+      const defaultSelected = row.source === ordinarySource && !isGame
+      const hasSource = !!namedDevice || defaultSelected || windowSelected
+      const gameNotSelected = isGame && row.source === ''
+      const unavailable = !hasSource && !gameNotSelected
+      const selected = windowSelected ? 'window' : namedDevice ? namedDevice.value : unavailable ? '__unavailable' : ordinarySource
+      let missingLabel = t('audioUnavailable')
+      if (devices.status === 'loading') missingLabel = t('audioRefreshing')
+      if (devices.status === 'error') missingLabel = t('audioDeviceError')
+      const selectedLabel = row.deviceName || row.source
+      return h('div', { role: 'group', 'aria-label': label,
+        style: { display: 'grid', gap: '8px', minWidth: 0 } },
+        h(Toggle, { label: t('audioEnable'), accessibleLabel: `${label} · ${t('audioEnable')}`, checked: row.enabled,
+          disabled: disabled || (isGame && !hasSource && !row.enabled),
+          onChange: enabled => onChange(row.channel, enabled ? { enabled } : { enabled, confirmed: false, allowCloud: false }) }),
+        h('select', {
+          'aria-label': `${label} · ${t(isGame ? 'audioGameSource' : 'audioDevice')}`, value: selected, disabled,
+          'aria-describedby': windowSelected ? [windowScopeId, ...(windowPrerequisite ? [windowPrerequisiteId] : [])].join(' ') : undefined,
+          onChange: event => {
+            const source = event.target.value
+            const device = options.find(option => option.value === source)
+            if (!device && !isWindowAudioRoute(row.channel, source) && source !== ordinarySource) return
+            onChange(row.channel, { source, deviceName: device?.name, ...(isGame && source === '' ? { enabled: false } : {}),
+              confirmed: false, allowCloud: false })
+          },
+          style: inputStyle(disabled),
+        },
+        h('option', { value: ordinarySource }, t(isDesktop ? 'audioLoopback' : isGame ? 'audioGameChoose' : 'audioDefaultInput')),
+        isGame && h('option', { value: 'window' }, t('audioWindowSource')),
+        unavailable && h('option', { value: '__unavailable', disabled: true }, `${missingLabel} · ${selectedLabel}`),
+        options.map(option => h('option', { key: option.value, value: option.value }, option.name))),
+        windowSelected && h('span', { id: windowScopeId, className: 'fgc-note', style: { margin: 0 } },
+          t('audioWindowScope'), !windowPrerequisite && ` ${t('audioWindowRestart')}`),
+        windowSelected && windowPrerequisite && h('div', { className: 'fgc-note', style: { margin: 0 } },
+          h('span', { id: windowPrerequisiteId }, t(windowPrerequisite)), ' ',
+          h('button', { type: 'button', className: 'fgc-link', onClick: () => openWindowSettings(windowMode) },
+            t(windowMode ? 'audioWindowConfigureTarget' : 'audioWindowConfigureMode'))),
+        gameNotSelected && h('span', { className: 'fgc-note', style: { margin: 0 } }, t('audioGameSetup')),
+        isGame && h(Toggle, { label: t(windowSelected ? 'audioWindowConfirm' : 'audioConfirm'), checked: row.confirmed === true,
+          describedBy: windowSelected ? `${windowScopeId} ${windowConsentScopeId}` : undefined,
+          disabled: disabled || (!row.confirmed && (!row.enabled || !hasSource)),
+          onChange: confirmed => onChange(row.channel, confirmed ? { confirmed } : { confirmed, allowCloud: false }) }),
+        h(Toggle, { label: t('audioConsent'), accessibleLabel: `${label} · ${t('audioConsent')}`, checked: row.allowCloud,
+          describedBy: windowSelected ? windowConsentScopeId : undefined,
+          disabled: disabled || (!row.allowCloud && (!row.enabled || !hasSource || (isGame && !row.confirmed))),
+          onChange: allowCloud => onChange(row.channel, { allowCloud }) }),
+        windowSelected && h('span', { id: windowConsentScopeId, className: 'fgc-note', style: { margin: 0 } }, t('audioWindowConsentScope')),
       )
     }
 
@@ -1451,6 +1879,11 @@ window.__ModuleLoader__.load({
     function ConfigFields(props) {
       const t = props.t ?? fallbackTranslate
       const silentReviewHintId = React.useId ? React.useId() : 'fgc-silent-review-hint'
+      const ocrQualityHintId = React.useId ? React.useId() : 'fgc-ocr-quality-hint'
+      const ocrXiaomiHintId = React.useId ? React.useId() : 'fgc-ocr-xiaomi-hint'
+      const ocrFlashHintId = React.useId ? React.useId() : 'fgc-ocr-flash-hint'
+      const asrDeepSeekHintId = React.useId ? React.useId() : 'fgc-asr-deepseek-hint'
+      const goToEnvironmentCheck = () => setLocation({ page: '环境自检', query: '', target: '检查当前环境' })
       const snapshot = props.snapshot
       const revision = snapshot ? snapshot.revision : undefined
       const values = snapshot && snapshot.status === 'ready' && snapshot.value ? snapshot.value : undefined
@@ -1471,6 +1904,10 @@ window.__ModuleLoader__.load({
       const [memoryOpen, setMemoryOpen] = React.useState({ status: 'idle', path: '', error: '' })
       const [retention, setRetention] = React.useState({ status: 'loading', data: null, error: '' })
       const [wakePreview, setWakePreview] = React.useState({ status: 'loading', text: '', error: '' })
+      // The persisted empty engine means off; keep the last choice in this form
+      // so toggling back on (even after saving off) restores it.
+      const lastAsrEngine = React.useRef('faster-whisper')
+      const lastOcrEngine = React.useRef('rapidocr')
       const base = React.useMemo(
         () => (values === undefined ? null : buildDraft(values).values),
         [values, revision],
@@ -1489,8 +1926,7 @@ window.__ModuleLoader__.load({
               loopback: Array.isArray(data.loopback) ? data.loopback : [],
               input: Array.isArray(data.input) ? data.input : [],
               error: typeof data.error === 'string' ? data.error : '',
-              // Which source each channel would actually get, including the
-              // alias(desktop) fallback when no virtual cable is installed (A2).
+              // This is a Host plan derived from saved settings, not a live meter.
               routing: data && data.routing ? data.routing : null,
             })
           })
@@ -1623,7 +2059,25 @@ window.__ModuleLoader__.load({
         : (String(wgc.reason || '') || '窗口采集组件不可用')
       const dirty = isDirty(current, base)
       const draft = { values: current }
-      const petKind = ['off', 'dsh-pet', 'webhook', 'standalone'].includes(draft.values.petBackend)
+      const ocrEngine = draft.values.ocrEngine
+      const xiaomiOcr = ocrEngine === 'xiaomi-ocr'
+      const flashOcr = ocrEngine === 'deepseek-flash'
+      const invalidOcrXiaomiPort = !validOcrXiaomiPort(ocrXiaomiPortValue(draft.values.ocrXiaomiPort))
+      const asrEngine = draft.values.asrEngine
+      const asrEnabled = isAsrEngine(asrEngine)
+      const audioConfig = audioRouteDraft(draft.values.audioChannels)
+      const audioPending = !sameField('audioChannels', draft.values.audioChannels, base.audioChannels)
+      const savedAudio = audioRouteDraft(base.audioChannels)
+      const legacyAudio = savedAudio.status === 'empty' && !!String(base.audioSource ?? '').trim()
+      const anySavedAudio = legacyAudio || (savedAudio.status === 'saved' && savedAudio.rows.some(row => row.enabled))
+      const qwenAsr = asrEngine === 'qwen3-asr'
+      const rawAsrLanguage = String(draft.values.asrLanguage ?? '')
+      const qwenLanguage = rawAsrLanguage.trim() ? rawAsrLanguage : 'auto'
+      const hasCustomQwenLanguage = !ASR_QWEN_LANGUAGES.includes(qwenLanguage)
+      const confidenceAsr = asrEngine === 'faster-whisper' || asrEngine === 'http-api'
+      const hotwordAsr = confidenceAsr || qwenAsr
+      const asrEngineLabel = option => option.labelKey ? t(option.labelKey) : option.label
+      const petKind = ['off', 'dsh-pet', 'webhook', 'standalone', 'fish-withu'].includes(draft.values.petBackend)
         ? draft.values.petBackend
         : 'off'
       const wakePreset = ['buddy', 'narrator', 'custom'].includes(draft.values.wakePromptPreset)
@@ -1635,6 +2089,15 @@ window.__ModuleLoader__.load({
         setEdits(existing => ({ ...existing, ...patch }))
       }
       const update = (key, value) => stage({ [key]: value })
+      const updateAudioRoute = (channel, patch) => update('audioChannels', JSON.stringify(audioConfig.rows.map(row => {
+        if (row.channel !== channel) return row
+        const updated = { ...row, ...patch }
+        if (channel !== 'game') delete updated.confirmed
+        return updated
+      })))
+      const disableAudioRoutes = () => update('audioChannels', JSON.stringify(audioConfig.rows.map(row => ({
+        ...row, enabled: false, allowCloud: false, ...(row.channel === 'game' ? { confirmed: false } : {}),
+      }))))
       // One radio click can move both captureMode and windowCaptureBackend; the
       // pair is staged together so the Host receives it as one save.
       const selectCapture = (choice) => stage(captureChoiceFields(choice))
@@ -1659,6 +2122,11 @@ window.__ModuleLoader__.load({
       }
 
       const save = async () => {
+        if (xiaomiOcr && invalidOcrXiaomiPort) {
+          setLocation({ page: '画面与字幕', query: '', target: 'ocrXiaomiPort' })
+          setState({ phase: 'error', message: t('ocrXiaomiInvalidPort') })
+          return
+        }
         const ops = diffOps(draft.values, base)
         if (ops.length === 0) {
           setState({ phase: 'idle', message: '没有需要保存的修改。' })
@@ -1676,10 +2144,19 @@ window.__ModuleLoader__.load({
           const accepted = await props.mutate(ops)
           if (accepted) {
             setEdits({})
+            if (ops.some(op => ['audioChannels', 'captureMode', 'processName', 'windowTitle'].includes(op.path[0]))) setAudioTick(tick => tick + 1)
             const delayed = []
+            if (ocrEngine !== 'off' && (flashOcr || (base.ocrEngine !== 'deepseek-flash' && (xiaomiOcr || base.ocrEngine === 'xiaomi-ocr')))
+              && ops.some(op => op.path[0] === 'ocrEngine')) delayed.push(t('ocrEngine'))
+            if (xiaomiOcr && ops.some(op => op.path[0] === 'ocrXiaomiPort')) delayed.push(t('ocrXiaomiPort'))
+            if (ocrEngine === 'rapidocr' && ops.some(op => op.path[0] === 'ocrQuality')) delayed.push(t('ocrQuality'))
             if (ops.some(op => op.path[0] === 'asrEngine')) delayed.push('转写引擎')
+            if (ops.some(op => ['asrQwenDevice', 'asrQwenModelPath', 'asrQwenPython'].includes(op.path[0]))) delayed.push(t('asrQwenRestart'))
             if (ops.some(op => ['eventCapacity', 'retentionPreset'].includes(op.path[0]))) delayed.push('事件队列容量')
-            setState({ phase: 'saved', message: delayed.length ? `已保存，${delayed.join('、')}在下次开启盯屏时生效。` : '已保存。' })
+            const stoppedCloud = (base.asrEngine === 'deepseek-asr' && asrEngine !== 'deepseek-asr')
+              || (base.ocrEngine === 'deepseek-flash' && ocrEngine !== 'deepseek-flash')
+            const message = delayed.length ? `已保存，${delayed.join('、')}在下次开启盯屏时生效。` : '已保存。'
+            setState({ phase: 'saved', message: message + (stoppedCloud ? '已停止为切离的云端引擎上传新素材。' : '') })
           } else {
             setState({ phase: 'error', message: 'Host 拒绝了这次修改（配置可能被更高层覆盖，或版本冲突），请重试。' })
           }
@@ -2193,25 +2670,51 @@ window.__ModuleLoader__.load({
         h(Row, { label: '文字识别（OCR）', hint: '打开后才会读屏幕上的字（字幕、对话、告示）。RapidOCR 准确率高；Windows OCR 零安装、更快，但只有系统已装的语言包。' },
           h(Toggle, {
             label: '读取画面文字',
-            checked: (draft.values.ocrEngine || 'rapidocr') !== 'off',
+            checked: ocrEngine !== 'off',
             disabled,
-            onChange: (on) => update('ocrEngine', on ? (draft.values.ocrEngine === 'windows' ? 'windows' : 'rapidocr') : 'off'),
+            onChange: (on) => {
+              if (!on && ocrEngine !== 'off') lastOcrEngine.current = ocrEngine
+              update('ocrEngine', on ? lastOcrEngine.current : 'off')
+            },
           })),
 
-        (draft.values.ocrEngine || 'rapidocr') !== 'off'
+        ocrEngine !== 'off'
           ? fieldList(
-            h(Row, { label: '识别引擎', hint: 'RapidOCR 走插件自带的 Python 服务，首次使用要几秒加载；Windows OCR 调系统接口，零安装。' },
+            h(Row, { fieldId: '识别引擎', label: t('ocrEngine'),
+              hint: flashOcr ? t('ocrFlashHint') : 'RapidOCR 走插件自带的 Python 服务，首次使用要几秒加载；Windows OCR 调系统接口，零安装。',
+              inlineHint: flashOcr ? ocrFlashHintId : undefined,
+              hintContent: flashOcr ? [t('ocrFlashHint'), ' ', h('button', { key: 'check', type: 'button', className: 'fgc-link', onClick: goToEnvironmentCheck }, t('cloudRecognitionCheck'))] : undefined,
+            },
               h('select', {
-                value: (draft.values.ocrEngine || 'rapidocr') === 'windows' ? 'windows' : 'rapidocr',
+                value: ocrEngine,
+                'aria-describedby': flashOcr ? ocrFlashHintId : undefined,
                 disabled,
                 onChange: (event) => update('ocrEngine', event.target.value),
                 style: inputStyle(disabled),
               }, [
                 { value: 'rapidocr', label: 'RapidOCR（准确率高）' },
                 { value: 'windows', label: 'Windows OCR（零安装）' },
+                { value: 'xiaomi-ocr', label: t('ocrXiaomiEngine') },
+                { value: 'deepseek-flash', label: t('ocrFlashEngine') },
               ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
 
-            (draft.values.ocrEngine || 'rapidocr') === 'windows'
+            xiaomiOcr ? h(Row, {
+              fieldId: 'ocrXiaomiPort', label: t('ocrXiaomiPort'), hint: t('ocrXiaomiHint'), inlineHint: ocrXiaomiHintId,
+              hintContent: [t('ocrXiaomiHint'), h('br', { key: 'setup' }),
+                h('code', { key: 'pull', style: { overflowWrap: 'anywhere', userSelect: 'text' } }, 'ollama pull longwayxu/xiaomi-ocr-0:bf16'),
+                h('br', { key: 'performance' }), t('ocrXiaomiPerformance'),
+                h('br', { key: 'restart' }), t('ocrXiaomiRestart'),
+                invalidOcrXiaomiPort && h('span', { key: 'invalid', style: { display: 'block', color: text.danger } }, t('ocrXiaomiInvalidPort'))],
+            }, h('input', {
+              type: 'number', min: OCR_XIAOMI_MIN_PORT, max: OCR_XIAOMI_MAX_PORT, step: 1,
+              value: String(draft.values.ocrXiaomiPort), placeholder: String(OCR_XIAOMI_PORT), disabled,
+              'aria-label': t('ocrXiaomiPort'), 'aria-describedby': ocrXiaomiHintId,
+              'aria-invalid': invalidOcrXiaomiPort || undefined,
+              onChange: (event) => update('ocrXiaomiPort', event.target.value),
+              style: inputStyle(disabled),
+            })) : null,
+
+            ocrEngine === 'windows'
               ? h(Row, { label: 'OCR 语言', hint: '仅对 Windows OCR 生效；留空跟随系统，繁体中文需要先在 Windows 安装对应语言包。' },
                 h('input', {
                   type: 'text',
@@ -2223,7 +2726,21 @@ window.__ModuleLoader__.load({
                 }))
               : null,
 
-            h(Row, { label: '一次读几帧', hint: '把几个时刻竖拼成一张一起识别：越多覆盖越全，但单次更慢。默认 3，范围 1–6。' },
+            draft.values.ocrEngine === 'rapidocr'
+              ? h(Row, { fieldId: 'ocrQuality', label: t('ocrQuality'), hint: t('ocrQualityHint'), inlineHint: ocrQualityHintId },
+                h('select', {
+                  'aria-label': t('ocrQuality'),
+                  'aria-describedby': ocrQualityHintId,
+                  value: ocrQualityValue(draft.values.ocrQuality),
+                  disabled,
+                  onChange: (event) => update('ocrQuality', event.target.value),
+                  style: inputStyle(disabled),
+                },
+                h('option', { value: 'standard' }, t('ocrQualityStandard')),
+                h('option', { value: 'high' }, t('ocrQualityHigh'))))
+              : null,
+
+            !xiaomiOcr && !flashOcr && h(Row, { label: '一次读几帧', hint: '把几个时刻竖拼成一张一起识别：越多覆盖越全，但单次更慢。默认 3，范围 1–6。' },
               h('input', {
                 type: 'number',
                 min: 1,
@@ -2235,7 +2752,7 @@ window.__ModuleLoader__.load({
                 style: inputStyle(disabled),
               })),
 
-            h(Row, { label: '对话带缓冲', hint: '攒着等拼图的底部对话带张数，防止 OCR 落后时无限堆积。默认 6，范围 2–12。' },
+            !xiaomiOcr && !flashOcr && h(Row, { label: '对话带缓冲', hint: '攒着等拼图的底部对话带张数，防止 OCR 落后时无限堆积。默认 6，范围 2–12。' },
               h('input', {
                 type: 'number',
                 min: 2,
@@ -2704,103 +3221,78 @@ window.__ModuleLoader__.load({
             }))
           : null,
 
-        h(Row, { label: '音频输入', hint: '系统声音用 WASAPI loopback 采游戏音频；选麦克风则采你说话。换设备后点刷新。' },
-          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: '460px' } },
-            h('select', {
-              value: String(draft.values.audioSource || ''),
-              disabled,
-              onChange: (event) => update('audioSource', event.target.value),
-              style: inputStyle(disabled),
-            }, (() => {
-              const options = [
-                { value: '', label: '关闭' },
-                { value: 'loopback', label: '系统声音 · 默认输出' },
-                ...audioDevices.loopback.map((device) => ({ value: String(device.index), label: `系统声音 · ${device.name}` })),
-                ...audioDevices.input.map((device) => ({ value: String(device.index), label: `麦克风 · ${device.name}` })),
-              ]
-              const seen = new Set()
-              return options.filter((option) => {
-                if (seen.has(option.value)) return false
-                seen.add(option.value)
-                return true
-              }).map((option) => h('option', { key: option.value === '' ? '__off' : option.value, value: option.value }, option.label))
-            })()),
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
-              h('button', {
-                type: 'button',
-                onClick: () => setAudioTick((tick) => tick + 1),
-                disabled: audioDevices.status === 'loading',
-                style: {
-                  padding: '5px 12px',
-                  fontSize: '12px',
-                  color: text.primary,
-                  background: surface.buttonBg,
-                  border: surface.border,
-                  borderRadius: surface.radius,
-                  cursor: audioDevices.status === 'loading' ? 'wait' : 'pointer',
-                },
-              }, audioDevices.status === 'loading' ? '读取中…' : '刷新设备'),
-              h('span', { style: { fontSize: '12px', color: audioDevices.status === 'error' ? text.danger : text.secondary } },
-                audioDevices.status === 'error' ? '设备读取失败' : `${audioDevices.loopback.length} 输出 / ${audioDevices.input.length} 输入`),
-            ),
-            (draft.values.audioSource || '') !== '' ? h(AudioMeter) : null,
-          )),
+        h(Row, { fieldId: 'audioRouting', label: t('audioRouting'), hint: [t('audioRoutingHint'), t('audioConsentHint'), t('audioMeterHint')].join(' ') },
+          h('div', { style: { display: 'grid', gap: '8px', minWidth: 0 } },
+            h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px' } },
+              h('button', { type: 'button', className: 'fgc-region-button', onClick: () => setAudioTick(tick => tick + 1),
+                disabled: audioDevices.status === 'loading' }, t(audioDevices.status === 'loading' ? 'audioRefreshing' : 'audioRefresh')),
+              h('button', { type: 'button', className: 'fgc-region-button', onClick: disableAudioRoutes, disabled }, t('audioDisableAll'))),
+            audioDevices.status === 'error' || audioDevices.error
+              ? h('span', { role: 'status', className: 'fgc-note', style: { margin: 0 } }, t('audioDeviceError')) : null,
+            h('span', { role: 'status', className: 'fgc-note', style: { margin: 0 } },
+              audioPending ? t('audioPending')
+                : legacyAudio ? t('audioLegacy')
+                  : savedAudio.status === 'invalid' ? t('audioInvalidConfig')
+                    : savedAudio.status === 'empty' ? t('audioNotConfigured')
+                      : !anySavedAudio ? t('audioAllDisabled') : null),
+            h('span', { role: 'status', className: 'fgc-note', style: { margin: 0 } },
+              audioDevices.status === 'ready' && audioDevices.routing?.line
+                ? `${t('audioSavedRouting')} ${audioDevices.routing.line}` : null),
+            anySavedAudio && h(AudioMeter, { t }))),
+        audioConfig.rows.map((row, index) => {
+          const key = AUDIO_ROUTE_ROWS[index].label
+          return h(Row, { key, fieldId: key, label: t(key), hint: t(`${key}Hint`) },
+            h(AudioRouteControls, {
+              row, devices: audioDevices, disabled, t, onChange: updateAudioRoute, windowMode,
+              hasWindowTarget: !!(previewTarget.windowTitle.trim() || previewTarget.processName.trim()),
+              openWindowSettings: chooseTarget => setLocation({ page: '画面与字幕', query: '', target: chooseTarget ? '窗口目标' : '采集范围' }),
+            }))
+        }),
 
-        h(Row, { label: '多通道（实验）', hint: 'JSON 数组，例如 [{"channel":"game","source":"loopback","weight":1},{"channel":"desktop","source":"loopback","weight":0.4}]；channel 取 game/desktop/player。留空 = 用上面的单路设置。player（麦克风）默认关闭，需要显式写 enabled:true。' },
-          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-            h('input', {
-              type: 'text',
-              placeholder: '[{"channel":"game","source":"loopback","weight":1}]',
-              value: String(draft.values.audioChannels || ''),
-              disabled,
-              onChange: (event) => update('audioChannels', event.target.value),
-              style: inputStyle(disabled),
-            }),
-            audioDevices.routing && audioDevices.routing.line
-              ? h('span', {
-                style: {
-                  fontSize: '12px',
-                  color: Array.isArray(audioDevices.routing.warnings) && audioDevices.routing.warnings.includes('game-alias-desktop')
-                    ? text.danger
-                    : text.secondary,
-                },
-              }, '当前路由：' + audioDevices.routing.line
-                + (Array.isArray(audioDevices.routing.warnings) && audioDevices.routing.warnings.includes('game-alias-desktop')
-                  ? '（未找到虚拟声卡，game 与 desktop 同源）'
-                  : ''))
-              : null)),
-
-        h(Row, { label: '使用此音源作为素材', hint: '窗口采集不会自动隔离声音；仅在确认音源属于目标时开启。关闭仍可看转写诊断。' },
-          h(Toggle, { label: '信任当前音源', checked: draft.values.trustAudioSource === true, disabled, onChange: (on) => update('trustAudioSource', on) })),
-
-        h(Row, { label: '语音转写（ASR）', hint: '把音频里的人声切成句子再转成文字。三档引擎：本地 faster-whisper（最准，要 Python/GPU）、远端 OpenAI 兼容接口、DSH 内置 SenseVoice（零依赖 CPU 备用）。' },
+        h(Row, { label: '语音转写（ASR）', hint: '把音频里的人声切成句子再转成文字。开启后可选择本地、远端或 DSH 内置转写引擎。' },
           h(Toggle, {
             label: '把语音转成文字',
-            checked: (draft.values.asrEngine || '') !== '',
+            checked: asrEnabled,
             disabled,
-            onChange: (on) => update('asrEngine', on
-              ? (['http-api', 'dsh-speech'].includes(draft.values.asrEngine) ? draft.values.asrEngine : 'faster-whisper')
-              : ''),
+            onChange: (on) => {
+              if (!on && asrEnabled) lastAsrEngine.current = asrEngine
+              update('asrEngine', on ? lastAsrEngine.current : '')
+            },
           })),
 
-        (draft.values.asrEngine || '') !== ''
+        asrEnabled
           ? fieldList(
             h(Row, {
               label: '转写引擎',
-              hint: '换引擎后要重新开关一次「盯屏」。'
-                + ASR_ENGINE_OPTIONS.map((option) => {
-                  const note = ASR_ENGINE_NOTES[option.value]
-                  return option.label + '：' + note.need + note.advice
+              inlineHint: asrEngine === 'deepseek-asr' ? asrDeepSeekHintId : undefined,
+              hintContent: asrEngine === 'deepseek-asr' ? [t('asrDeepSeekNote'), ' ', h('button', { key: 'check', type: 'button', className: 'fgc-link', onClick: goToEnvironmentCheck }, t('cloudRecognitionCheck'))] : undefined,
+              hint: asrEngine === 'deepseek-asr' ? t('asrDeepSeekNote') : '换引擎后要重新开关一次「盯屏」。'
+                + ASR_ENGINE_OPTIONS.filter(option => option.value !== 'deepseek-asr').map((option) => {
+                  const notes = ASR_ENGINE_NOTES[option.value]
+                  const detail = option.noteKey ? t(option.noteKey) : (notes ? notes.need + notes.advice : '')
+                  return asrEngineLabel(option) + '：' + detail
                 }).join('　'),
             },
               h('select', {
-                value: draft.values.asrEngine || 'faster-whisper',
+                value: asrEngine,
+                'aria-describedby': asrEngine === 'deepseek-asr' ? asrDeepSeekHintId : undefined,
                 disabled,
                 onChange: (event) => update('asrEngine', event.target.value),
                 style: inputStyle(disabled),
-              }, ASR_ENGINE_OPTIONS.map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+              }, ASR_ENGINE_OPTIONS.map((option) => h('option', { key: option.value, value: option.value }, asrEngineLabel(option))))),
 
-            (draft.values.asrEngine || '') === 'faster-whisper'
+            qwenAsr
+              ? h(Row, { fieldId: 'asrQwenSetup', label: t('asrQwenSetup') },
+                h('div', null,
+                  h('p', { className: 'fgc-note' }, t('asrQwenSetupHint')),
+                  h('button', {
+                    type: 'button',
+                    className: 'fgc-link',
+                    onClick: () => setLocation({ page: '环境自检', query: '', target: '检查当前环境' }),
+                  }, t('asrQwenCheck'))))
+              : null,
+
+            asrEngine === 'faster-whisper'
               ? h(Row, { label: '运行设备', hint: 'GPU 更快；显存不够或没装 CUDA 就用 CPU。int8 最省显存，float16 更准。' },
                 h('div', { style: { display: 'flex', gap: '8px' } },
                   h('select', {
@@ -2824,7 +3316,7 @@ window.__ModuleLoader__.load({
                   ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))))
               : null,
 
-            (draft.values.asrEngine || '') === 'faster-whisper'
+            asrEngine === 'faster-whisper'
               ? h(Row, { label: '模型路径', hint: '留空用插件内置的 large-v3-turbo。' },
                 h('input', {
                   type: 'text',
@@ -2836,7 +3328,30 @@ window.__ModuleLoader__.load({
                 }))
               : null,
 
-            (draft.values.asrEngine || '') === 'http-api'
+            qwenAsr
+              ? h(Row, { fieldId: 'asrQwenDevice', label: t('asrQwenDevice'), hint: t('asrQwenDeviceHint') },
+                h('select', {
+                  value: draft.values.asrQwenDevice,
+                  disabled,
+                  onChange: (event) => update('asrQwenDevice', event.target.value),
+                  style: inputStyle(disabled),
+                }, h('option', { value: 'cpu' }, 'CPU'), h('option', { value: 'cuda' }, 'CUDA GPU')))
+              : null,
+
+            qwenAsr
+              ? [['asrQwenModelPath', ASR_QWEN_MODEL_DIR], ['asrQwenPython', ASR_QWEN_PYTHON_PATH]].map(([key, placeholder]) =>
+                h(Row, { key, fieldId: key, label: t(key), hint: t(key + 'Hint') },
+                  h('input', {
+                    type: 'text',
+                    value: draft.values[key],
+                    placeholder,
+                    disabled,
+                    onChange: (event) => update(key, event.target.value),
+                    style: inputStyle(disabled),
+                  })))
+              : null,
+
+            asrEngine === 'http-api'
               ? h(Row, { label: 'API 地址', hint: 'OpenAI 兼容的 /audio/transcriptions 服务地址。' },
                 h('input', {
                   type: 'text',
@@ -2848,7 +3363,7 @@ window.__ModuleLoader__.load({
                 }))
               : null,
 
-            (draft.values.asrEngine || '') === 'http-api'
+            asrEngine === 'http-api'
               ? h(Row, { label: '密钥环境变量', hint: '这个环境变量里放 API Key，不要把密钥写进配置。' },
                 h('input', {
                   type: 'text',
@@ -2860,26 +3375,33 @@ window.__ModuleLoader__.load({
                 }))
               : null,
 
-            h(Row, {
+            asrEngine !== 'deepseek-asr' ? h(Row, {
               label: '语言',
-              hint: draft.values.asrEngine === 'dsh-speech'
+              hint: qwenAsr ? t('asrQwenLanguageHint') : asrEngine === 'dsh-speech'
                 ? 'dsh-speech 只认 auto / zh / en / yue / ja / ko，其他值会退回 auto；它不做翻译，日语台词请填 ja。'
                 : 'zh / ja / en，留空自动检测。',
-            },
-            h('input', {
-              type: 'text',
-              value: String(draft.values.asrLanguage || ''),
-              placeholder: draft.values.asrEngine === 'dsh-speech' ? 'auto / zh / ja / en / yue / ko' : 'zh / ja / en，留空自动',
-              disabled,
-              onChange: (event) => update('asrLanguage', event.target.value),
-              style: inputStyle(disabled),
-            })))
+            }, qwenAsr
+              ? h('select', {
+                value: qwenLanguage,
+                disabled,
+                onChange: (event) => update('asrLanguage', event.target.value),
+                style: inputStyle(disabled),
+              }, [...ASR_QWEN_LANGUAGES.map(code => h('option', { key: code, value: code }, code)),
+                ...(hasCustomQwenLanguage ? [h('option', { key: qwenLanguage, value: qwenLanguage }, `${t('asrQwenLanguageCustom')}: ${qwenLanguage}`)] : [])])
+              : h('input', {
+                type: 'text',
+                value: String(draft.values.asrLanguage || ''),
+                placeholder: asrEngine === 'dsh-speech' ? 'auto / zh / ja / en / yue / ko' : 'zh / ja / en，留空自动',
+                disabled,
+                onChange: (event) => update('asrLanguage', event.target.value),
+                style: inputStyle(disabled),
+              })) : null)
           : null,
 
-        ['faster-whisper', 'http-api', 'dsh-speech'].includes(draft.values.asrEngine)
+        asrEnabled
           ? fieldList(
-            (draft.values.asrEngine === 'faster-whisper' || draft.values.asrEngine === 'http-api')
-              ? h(Row, { label: '热词', hint: '角色名和专有名词，逗号分隔。填了会被当成转写的初始提示，人名最不容易听错；也是自动记人物的线索。最多 20 个，每个至少 2 个字。（dsh-speech 不支持热词）' },
+            hotwordAsr
+              ? h(Row, { label: '热词', hint: qwenAsr ? t('asrQwenHotwordsHint') : '角色名和专有名词，逗号分隔。填了会被当成转写的初始提示，人名最不容易听错；也是自动记人物的线索。最多 20 个，每个至少 2 个字。（dsh-speech 不支持热词）' },
                 h('input', {
                   type: 'text',
                   value: String(draft.values.asrHotwords || ''),
@@ -2890,7 +3412,7 @@ window.__ModuleLoader__.load({
                 }))
               : null,
 
-            (draft.values.asrEngine === 'faster-whisper' || draft.values.asrEngine === 'http-api')
+            hotwordAsr
               ? h(Row, { label: '按视频保存热词', hint: '开启后，热词保存在当前视频/游戏的记忆空间里，可用 game_memory action=hotwords 查看或修改；适合不同实况人名不同的场景。' },
                 h(Toggle, {
                   label: '当前视频独立热词',
@@ -2900,8 +3422,8 @@ window.__ModuleLoader__.load({
                 }))
               : null,
 
-            (draft.values.asrEngine === 'faster-whisper' || draft.values.asrEngine === 'http-api')
-              ? h(Row, { label: '转写置信度', hint: '低于此值的转写只作为上下文，标记为低置信度，不进入事实、线索或自动人物记忆。范围 0–1，默认 0.55。（dsh-speech 不提供置信度）' },
+            confidenceAsr
+              ? h(Row, { label: '转写置信度', hint: '低于此值的转写只作为上下文，标记为低置信度，不进入事实、线索或自动人物记忆。范围 0–1，默认 0.55。（dsh-speech 和 Qwen 不提供置信度）' },
                 h('input', {
                   type: 'number',
                   min: 0,
@@ -2956,8 +3478,8 @@ window.__ModuleLoader__.load({
                 onChange: (on) => update('asrSounds', on),
               })),
 
-            (draft.values.asrEngine === 'faster-whisper' || draft.values.asrEngine === 'http-api')
-              ? h(Row, { label: '编造过滤', hint: 'Whisper 遇到音乐和噪声会凭空写出句子（水印、循环音节）。打开后这类转写会被丢掉，不会伪装成台词。（dsh-speech 的文本由官方服务产出，这一档不经过此处过滤）' },
+            asrEngine !== 'dsh-speech' && asrEngine !== 'deepseek-asr'
+              ? h(Row, { label: '编造过滤', hint: '转写引擎遇到音乐和噪声时可能凭空生成文字（水印、循环音节等）。打开后会过滤可疑转写；DSH 内置 SenseVoice 不经过此处过滤。' },
                 h(Toggle, {
                   label: '丢掉像是编出来的转写',
                   checked: draft.values.asrArtifactFilter !== false,
@@ -3068,6 +3590,122 @@ window.__ModuleLoader__.load({
               memoryOpen.status === 'error'
                 ? h('span', { style: { fontSize: '11.5px', color: text.danger } }, memoryOpen.error)
                 : null)),
+          ]
+          : null,
+
+        h(Row, { label: '启用全局记忆', hint: '跨游戏、跨会话的全局记忆：每个游戏的摘要与事实同步进 memory/_global/ 的全局库，问起另一个游戏时先查全局索引。默认关；打开后所有内容都写成本地 JSON，可手动备份或删除。' },
+          h(Toggle, {
+            label: '启用全局记忆',
+            checked: draft.values.globalMemoryEnabled === true,
+            disabled,
+            onChange: (on) => update('globalMemoryEnabled', on),
+          })),
+
+        draft.values.globalMemoryEnabled === true
+          ? [
+            h(Row, { label: '自动写入全局记忆', hint: 'game_memory 每次成功写入时自动同步一条到全局库。关掉后只能靠 global_memory 手动记。' },
+              h(Toggle, {
+                label: '自动同步本游戏的记忆',
+                checked: draft.values.globalMemoryAutoWrite !== false,
+                disabled,
+                onChange: (on) => update('globalMemoryAutoWrite', on),
+              })),
+
+            h(Row, { label: '唤醒时注入全局摘要', hint: '每条唤醒前带一小段全局记忆（每个游戏一条摘要 + 最近几条事实）。关掉后只有主动调用 global_memory 才会用到全局记忆。' },
+              h(Toggle, {
+                label: '在唤醒里带全局记忆',
+                checked: draft.values.globalMemoryInject !== false,
+                disabled,
+                onChange: (on) => update('globalMemoryInject', on),
+              })),
+
+            h(Row, { label: '全局摘要字数上限', hint: '注入的全局记忆最多多少字（120–1200）。太大挤占台词上下文，360 一般够用。' },
+              h('input', {
+                type: 'number',
+                min: 120,
+                max: 1200,
+                step: 20,
+                value: String(draft.values.globalMemoryMaxChars ?? 360),
+                disabled,
+                onChange: (event) => update('globalMemoryMaxChars', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '全局记忆保留条数', hint: '全局库最多保留多少条事实（20–5000）。超出时先丢最旧的事件；摘要、前情与未解优先保留。' },
+              h('input', {
+                type: 'number',
+                min: 20,
+                max: 5000,
+                step: 20,
+                value: String(draft.values.globalMemoryMaxFacts ?? 800),
+                disabled,
+                onChange: (event) => update('globalMemoryMaxFacts', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '跨游戏召回条数', hint: 'global_memory 搜索默认返回几条（1–20）。' },
+              h('input', {
+                type: 'number',
+                min: 1,
+                max: 20,
+                step: 1,
+                value: String(draft.values.globalMemoryRecallLimit ?? 6),
+                disabled,
+                onChange: (event) => update('globalMemoryRecallLimit', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '全局记忆清理天数', hint: '事件类事实超过这么多天自动清理；0 = 永久保留。摘要与未解伏笔不受影响。' },
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 3650,
+                step: 30,
+                value: String(draft.values.globalMemoryRetentionDays ?? 0),
+                disabled,
+                onChange: (event) => update('globalMemoryRetentionDays', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '自动压缩全局记忆', hint: '全局库变大时自动压缩：每个游戏只留最新一段前情、人物与未解伏笔照旧，最旧的事件移进归档而不是直接丢掉。默认开。' },
+              h(Toggle, {
+                label: '自动压缩，不让它无限堆',
+                checked: draft.values.globalMemoryCompactEnabled !== false,
+                disabled,
+                onChange: (on) => update('globalMemoryCompactEnabled', on),
+              })),
+
+            h(Row, { label: '单个游戏保留条数', hint: '一个游戏在全局热库里最多留多少条（20–1000）。超出的先归档最旧的事件；摘要、人物、未解伏笔优先保留。' },
+              h('input', {
+                type: 'number',
+                min: 20,
+                max: 1000,
+                step: 10,
+                value: String(draft.values.globalMemoryMaxFactsPerScope ?? 120),
+                disabled,
+                onChange: (event) => update('globalMemoryMaxFactsPerScope', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '压缩时保留归档', hint: '被压缩掉的事实写进 memory/_global/archive/ 的按月 JSONL，不销毁；需要时可手动找回。默认开。' },
+              h(Toggle, {
+                label: '把压掉的记忆存档',
+                checked: draft.values.globalMemoryArchive !== false,
+                disabled,
+                onChange: (on) => update('globalMemoryArchive', on),
+              })),
+
+            h(Row, { label: '归档保留天数', hint: '归档文件超过这么多天自动删除；0 = 永久保留。默认 180 天。' },
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 3650,
+                step: 30,
+                value: String(draft.values.globalMemoryArchiveKeepDays ?? 180),
+                disabled,
+                onChange: (event) => update('globalMemoryArchiveKeepDays', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
           ]
           : null,
 
@@ -3252,7 +3890,7 @@ window.__ModuleLoader__.load({
             onChange: (on) => update('shadowMode', on),
           })),
 
-        h(Row, { label: '显示在哪', hint: '把陪看的一句话交给外部窗口显示：dsh-pet 是现成的桌面宠物；独立桌宠是 standalone-pet 应用；Webhook 留给自建 Live2D，按 JSON 收。' },
+        h(Row, { label: '显示在哪', hint: '把陪看的一句话交给外部窗口显示：dsh-pet 是现成的桌面宠物；鱼你一起（dsh-fish-withu）是同一进程里的新桌宠；独立桌宠是 standalone-pet 应用；Webhook 留给自建 Live2D，按 JSON 收。' },
           h('select', {
             value: petKind,
             disabled,
@@ -3261,13 +3899,14 @@ window.__ModuleLoader__.load({
           }, [
             { value: 'off', label: '关闭' },
             { value: 'dsh-pet', label: 'dsh-pet 桌宠' },
+            { value: 'fish-withu', label: '鱼你一起（dsh-fish-withu）' },
             { value: 'webhook', label: 'Webhook（自建）' },
             { value: 'standalone', label: '独立桌宠（standalone-pet）' },
           ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
 
         petKind !== 'off'
           ? fieldList(
-            h(Row, { label: '宠物名称', hint: 'dsh-pet 里的宠物 id，默认 main；webhook / 独立桌宠忽略此项。' },
+            h(Row, { label: '宠物名称', hint: 'dsh-pet 里的宠物 id，默认 main；webhook / 独立桌宠 / 鱼你一起忽略此项。' },
               h('input', {
                 type: 'text',
                 value: String(draft.values.petName || 'main'),
@@ -3301,7 +3940,7 @@ window.__ModuleLoader__.load({
                 style: inputStyle(disabled),
               })),
 
-            h(Row, { label: '长回复拆条', hint: '超长回复按句拆成最多几条完整气泡，而不是截断；0 = 退回旧行为（按句子断点裁掉）。' },
+            h(Row, { label: '长回复拆条', hint: '只有一句话超过气泡上限时才按句拆成最多几条完整气泡；没到上限就一句话说完，逗号、引号都不算拆分点。0 = 退回旧行为（按句子断点裁掉）。' },
               h('input', {
                 type: 'number',
                 min: 0,
@@ -3321,12 +3960,20 @@ window.__ModuleLoader__.load({
                 onChange: (on) => update('petOnlyMarked', on),
               })),
 
-            h(Row, { label: '念出来', hint: '让桌宠用自己的语音通道把这句话读出来（dsh-pet / 独立桌宠支持，会占用一点音色合成时间）。' },
+            h(Row, { label: '念出来', hint: '让桌宠用自己的语音通道把这句话读出来（dsh-pet / 独立桌宠支持，会占用一点音色合成时间）；鱼你一起按它自己的「声音」设置念，这里的开关不影响它。' },
               h(Toggle, {
                 label: '用宠物的声音读出来',
                 checked: draft.values.petSpeak !== false,
                 disabled,
                 onChange: (on) => update('petSpeak', on),
+              })),
+
+            h(Row, { label: '聊天回复也上桌宠', hint: '你在陪看时直接打字问的问题，回复也会显示在桌宠气泡里（长回复取前一两句完整的话，Markdown 会去掉；「念出来」开着就一起读）。默认开。' },
+              h(Toggle, {
+                label: '把聊天回复也放到桌宠',
+                checked: draft.values.petChatReplyEnabled !== false,
+                disabled,
+                onChange: (on) => update('petChatReplyEnabled', on),
               })),
 
             h(Row, { label: '人味（实验）', hint: '给 🐟 气泡的正文加一个没用的语气字（啊 / 啦 / 嘛 / 的），像真人说话那样松一点。只加字，不改内容、不碰数字与引号；谜题句、事实句和恐怖/告别场景一律不动；加上去会超字数就整句放弃。同一个节拍永远得到同一句。默认关。' },
@@ -3348,6 +3995,23 @@ window.__ModuleLoader__.load({
                   { value: 'light', label: '轻（默认）' },
                   { value: 'normal', label: '中' },
                 ].map((option) => h('option', { key: option.value, value: option.value }, option.label))))
+              : null,
+
+            draft.values.toneEnabled === true
+              ? h(Row, { label: '语气词禁区', hint: '两道「整句不动」的保护，默认都开。第一道：句子里出现中文引号「」『』、冒号或数字就整句不加语气字——这种形状多半是线索、标签或「角色：台词」；剧情向游戏几乎句句带引号时可以关掉它（代码块和链接始终不动）。第二道：句子里出现 死/杀/血/哭/告别/对不起 这类词就整句不动，免得在悼词后面笑出来。' },
+                h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                  h(Toggle, {
+                    label: '带引号、冒号、数字的句子不动',
+                    checked: draft.values.toneGuardSpans !== false,
+                    disabled,
+                    onChange: (on) => update('toneGuardSpans', on),
+                  }),
+                  h(Toggle, {
+                    label: '死亡、告别类的句子不动',
+                    checked: draft.values.toneGuardSerious !== false,
+                    disabled,
+                    onChange: (on) => update('toneGuardSerious', on),
+                  })))
               : null,
 
             h(Row, { label: '吐槽模式', hint: '按台词：有对白才吐槽；按玩法事实：只对 HUD 中确认的事件开口，替代普通画面唤醒；关闭只停独立吐槽。' },
@@ -3464,7 +4128,7 @@ window.__ModuleLoader__.load({
                   : null)
               : null,
 
-            h(Row, { label: '配合动作', hint: '让我在句尾加（吓）（困）（吃）（乐）（尬）（疑）：dsh-pet 播对应动作，独立桌宠转成对应表情；回「无」时 dsh-pet 偶尔也会自己思考或张望。关掉就只说话不动。' },
+            h(Row, { label: '配合动作', hint: '让我在句尾加（吓）（困）（吃）（乐）（尬）（疑）：dsh-pet 播对应动作，独立桌宠转成对应表情；鱼你一起的情绪及身体指令由「脚本」单独控制。回「无」时 dsh-pet 偶尔也会自己思考或张望。' },
               h(Toggle, {
                 label: '让桌宠配合动作',
                 checked: draft.values.petAnimations !== false,
@@ -3503,7 +4167,32 @@ window.__ModuleLoader__.load({
                     style: inputStyle(disabled),
                   })),
                 h(Row, { label: '连接与测试' }, h(StandalonePanel, null)))
-              : h(Row, { label: '后端地址', hint: '留空自动用本机 http://127.0.0.1:<当前端口>（dsh-pet 就挂在这里）；webhook 后端必须填。' },
+              : petKind === 'fish-withu'
+                ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+                  h(Row, { label: '脚本', hint: '把句尾的（吓）（困）（吃）（乐）（尬）（疑）翻译成她的情绪参数和身体指令：〔＞＜〕〔闭眼〕〔微笑〕〔得意〕〔冷汗〕〔圈圈眼〕；谜题提示会带头〔眼镜 竖食指〕。关掉就只发文字。' },
+                    h(Toggle, {
+                      label: '让鱼你一起按脚本演',
+                      checked: draft.values.fishWithUScript !== false,
+                      disabled,
+                      onChange: (on) => update('fishWithUScript', on),
+                    })),
+                  h(Row, { label: '语气词', hint: '在句子前面加（轻笑）（喘气）（叹气）（清嗓子）这类语气词。只对 MiniMax speech-2.8 系列生效，而且真的会出声；收尾/告别场景建议关。需要先打开上面的脚本开关。' },
+                    h(Toggle, {
+                      label: '给她的声音加语气词',
+                      checked: draft.values.fishWithUTone === true,
+                      disabled: disabled || draft.values.fishWithUScript === false,
+                      onChange: (on) => update('fishWithUTone', on),
+                    })),
+                  h(Row, { label: '严格动作标签', hint: '开启后，自动陪看回复须以 🐟 开头才上桌宠；句尾的动作标签只决定她配哪个动作，缺标签照样播报（2026-12-10 起不再因为缺标签留在聊天）。不影响解谜提示、聊天镜像和固定惊吓台词。独立于「只发有料的」和「脚本」。' },
+                    h(Toggle, {
+                      label: '自动播报只收 🐟 开头的句子',
+                      checked: draft.values.fishWithURequireTag === true,
+                      disabled,
+                      onChange: (on) => update('fishWithURequireTag', on),
+                    })),
+                  h(Row, { label: '连接与测试', hint: '鱼你一起和本插件跑在同一个 DSH 进程里，不用填端口或令牌；这里只看它有没有加载、窗口有没有就绪，也可以发一条测试气泡。没加载时先去「插件」里启用 dsh-fish-withu。' },
+                    h(FishWithUPanel, null)))
+                : h(Row, { label: '后端地址', hint: '留空自动用本机 http://127.0.0.1:<当前端口>（dsh-pet 就挂在这里）；webhook 后端必须填。' },
                 h('input', {
                   type: 'text',
                   value: String(draft.values.petEndpoint || ''),
@@ -3615,10 +4304,16 @@ window.__ModuleLoader__.load({
       // Legacy rows never wrote the backend: BitBlt is what they have always run.
       if (next.windowCaptureBackend !== 'wgc') next.windowCaptureBackend = 'bitblt'
       if (next.autoCrop === undefined) next.autoCrop = true
-      if (next.ocrEngine !== 'windows' && next.ocrEngine !== 'off') next.ocrEngine = 'rapidocr'
+      next.ocrEngine = ocrEngineValue(next.ocrEngine)
+      next.ocrQuality = ocrQualityValue(next.ocrQuality)
+      next.ocrXiaomiPort = ocrXiaomiPortValue(next.ocrXiaomiPort)
+      if (!validOcrXiaomiPort(next.ocrXiaomiPort)) next.ocrXiaomiPort = OCR_XIAOMI_PORT
       if (next.ocrLanguage === undefined) next.ocrLanguage = ''
       if (next.audioSource === undefined) next.audioSource = ''
-      if (!['faster-whisper', 'http-api', 'dsh-speech'].includes(next.asrEngine)) next.asrEngine = ''
+      if (!isAsrEngine(next.asrEngine)) next.asrEngine = ''
+      next.asrQwenDevice = asrQwenDevice(next.asrQwenDevice)
+      next.asrQwenModelPath = asrQwenPath(next.asrQwenModelPath)
+      next.asrQwenPython = asrQwenPath(next.asrQwenPython)
       if (next.asrModel === undefined) next.asrModel = ''
       if (next.asrDevice !== 'cpu') next.asrDevice = 'cuda'
       if (next.asrComputeType === undefined) next.asrComputeType = 'int8_float16'
@@ -3735,8 +4430,14 @@ window.__ModuleLoader__.load({
       if (next.petOnlyMarked === undefined) next.petOnlyMarked = true
       if (next.toneEnabled === undefined) next.toneEnabled = false
       if (!['light', 'normal'].includes(next.toneStrength)) next.toneStrength = 'light'
+      if (next.toneGuardSpans === undefined) next.toneGuardSpans = true
+      if (next.toneGuardSerious === undefined) next.toneGuardSerious = true
       if (next.petSpeak === undefined) next.petSpeak = true
+      if (next.petChatReplyEnabled === undefined) next.petChatReplyEnabled = true
       if (next.petAnimations === undefined) next.petAnimations = true
+      if (next.fishWithUScript === undefined) next.fishWithUScript = true
+      if (next.fishWithUTone === undefined) next.fishWithUTone = false
+      if (next.fishWithURequireTag === undefined) next.fishWithURequireTag = false
       if (next.decisionLog === undefined) next.decisionLog = true
       if (next.petWithFrame === undefined) next.petWithFrame = false
       if (next.petEndpoint === undefined) next.petEndpoint = ''
@@ -3752,6 +4453,17 @@ window.__ModuleLoader__.load({
       if (next.memorySpace === undefined) next.memorySpace = ''
       if (next.memoryByVideoTitle === undefined) next.memoryByVideoTitle = false
       if (!Number.isFinite(next.memoryWritesPer10Min)) next.memoryWritesPer10Min = 3
+      if (next.globalMemoryEnabled === undefined) next.globalMemoryEnabled = false
+      if (next.globalMemoryAutoWrite === undefined) next.globalMemoryAutoWrite = true
+      if (next.globalMemoryInject === undefined) next.globalMemoryInject = true
+      if (!Number.isFinite(next.globalMemoryMaxChars)) next.globalMemoryMaxChars = 360
+      if (!Number.isFinite(next.globalMemoryMaxFacts)) next.globalMemoryMaxFacts = 800
+      if (!Number.isFinite(next.globalMemoryRecallLimit)) next.globalMemoryRecallLimit = 6
+      if (!Number.isFinite(next.globalMemoryRetentionDays)) next.globalMemoryRetentionDays = 0
+      if (next.globalMemoryCompactEnabled === undefined) next.globalMemoryCompactEnabled = true
+      if (!Number.isFinite(next.globalMemoryMaxFactsPerScope)) next.globalMemoryMaxFactsPerScope = 120
+      if (next.globalMemoryArchive === undefined) next.globalMemoryArchive = true
+      if (!Number.isFinite(next.globalMemoryArchiveKeepDays)) next.globalMemoryArchiveKeepDays = 180
       if (next.gameMode === undefined) next.gameMode = 'watch'
       if (next.puzzleGameId === undefined) next.puzzleGameId = ''
       if (next.puzzlePlaythrough === undefined) next.puzzlePlaythrough = ''
@@ -3784,8 +4496,12 @@ window.__ModuleLoader__.load({
      * dirty just because the form normalized the field for display.
      */
     function sameField(key, left, right) {
+      if (key === 'ocrQuality') return ocrQualityValue(left) === ocrQualityValue(right)
+      if (key === 'ocrXiaomiPort') return ocrXiaomiPortValue(left) === ocrXiaomiPortValue(right)
       if (key === 'windowCaptureBackend') return (left === 'wgc') === (right === 'wgc')
       if (key === 'silentReviewEnabled') return (left === true) === (right === true)
+      if (key === 'asrQwenDevice') return asrQwenDevice(left) === asrQwenDevice(right)
+      if (key === 'asrQwenModelPath' || key === 'asrQwenPython') return asrQwenPath(left) === asrQwenPath(right)
       // A legacy row never wrote the standalone fields; their defaults must not
       // make the page look dirty or write them on an unrelated save.
       if (key === 'standalonePort') {
@@ -3799,7 +4515,10 @@ window.__ModuleLoader__.load({
 
     /** Compare the draft against accepted values on the fields this page edits. */
     function isDirty(draft, values) {
-      return FIELDS.some((key) => !sameField(key, draft[key], values[key]))
+      return FIELDS.some((key) => {
+        if (key === 'ocrXiaomiPort' && draft.ocrEngine !== 'xiaomi-ocr' && !validOcrXiaomiPort(ocrXiaomiPortValue(draft[key]))) return false
+        return !sameField(key, draft[key], values[key])
+      })
     }
 
     /** One field's comparable form. */
@@ -3856,10 +4575,17 @@ window.__ModuleLoader__.load({
         if (key === 'autoVideoBox') value = value === true
         if (key === 'captureRect') value = String(value ?? '').trim()
         if (key === 'videoBoxIntervalSec') value = clamp(Number(value), 5, 120, 10)
-        if (key === 'ocrEngine') value = ['windows', 'off'].includes(value) ? value : 'rapidocr'
+        if (key === 'ocrEngine') value = ocrEngineValue(value)
+        if (key === 'ocrQuality') value = ocrQualityValue(value)
+        if (key === 'ocrXiaomiPort') {
+          value = ocrXiaomiPortValue(value)
+          if (!validOcrXiaomiPort(value)) continue // Ignore an inactive, invalid port edit.
+        }
         if (key === 'ocrLanguage') value = String(value ?? '')
         if (key === 'audioSource') value = String(value ?? '')
-        if (key === 'asrEngine') value = ASR_ENGINE_OPTIONS.some(option => option.value === value) ? value : ''
+        if (key === 'asrEngine') value = isAsrEngine(value) ? value : ''
+        if (key === 'asrQwenDevice') value = asrQwenDevice(value)
+        if (key === 'asrQwenModelPath' || key === 'asrQwenPython') value = asrQwenPath(value)
         if (key === 'asrModel' || key === 'asrLanguage' || key === 'asrApiUrl') value = String(value ?? '')
         if (key === 'asrDevice') value = value === 'cpu' ? 'cpu' : 'cuda'
         if (key === 'asrComputeType') value = String(value ?? 'int8_float16')
@@ -3909,7 +4635,7 @@ window.__ModuleLoader__.load({
         if (key === 'wakePromptPreset') value = ['buddy', 'narrator', 'custom'].includes(value) ? value : 'buddy'
         if (key === 'useCustomWakePrompt') value = value === true
         if (key === 'wakePrompt') value = String(value ?? '').slice(0, 1200)
-        if (key === 'petBackend') value = ['dsh-pet', 'webhook', 'standalone'].includes(value) ? value : 'off'
+        if (key === 'petBackend') value = ['dsh-pet', 'webhook', 'standalone', 'fish-withu'].includes(value) ? value : 'off'
         if (key === 'standalonePort') value = clamp(Number(value), 1024, 65535, 17890)
         if (key === 'standaloneToken') value = String(value ?? '').trim().slice(0, 256)
         if (key === 'petName') value = String(value ?? '').trim() || 'main'
@@ -3918,8 +4644,14 @@ window.__ModuleLoader__.load({
         if (key === 'petOnlyMarked') value = value !== false
         if (key === 'toneEnabled') value = value === true
         if (key === 'toneStrength') value = value === 'normal' ? 'normal' : 'light'
+        if (key === 'toneGuardSpans') value = value !== false
+        if (key === 'toneGuardSerious') value = value !== false
         if (key === 'petSpeak') value = value !== false
+        if (key === 'petChatReplyEnabled') value = value !== false
         if (key === 'petAnimations') value = value !== false
+        if (key === 'fishWithUScript') value = value !== false
+        if (key === 'fishWithUTone') value = value === true
+        if (key === 'fishWithURequireTag') value = value === true
         if (key === 'decisionLog') value = value !== false
         if (key === 'petWithFrame') value = value === true
         if (key === 'petEndpoint') value = String(value ?? '').trim()
@@ -3937,6 +4669,17 @@ window.__ModuleLoader__.load({
         if (key === 'memorySpace') value = String(value ?? '').trim().slice(0, 40)
         if (key === 'memoryByVideoTitle') value = value === true
         if (key === 'memoryWritesPer10Min') value = clamp(Number(value), 1, 20, 3)
+        if (key === 'globalMemoryEnabled') value = value === true
+        if (key === 'globalMemoryAutoWrite') value = value !== false
+        if (key === 'globalMemoryInject') value = value !== false
+        if (key === 'globalMemoryMaxChars') value = clamp(Number(value), 120, 1200, 360)
+        if (key === 'globalMemoryMaxFacts') value = clamp(Number(value), 20, 5000, 800)
+        if (key === 'globalMemoryRecallLimit') value = clamp(Number(value), 1, 20, 6)
+        if (key === 'globalMemoryRetentionDays') value = clamp(Number(value), 0, 3650, 0)
+        if (key === 'globalMemoryCompactEnabled') value = value !== false
+        if (key === 'globalMemoryMaxFactsPerScope') value = clamp(Number(value), 20, 1000, 120)
+        if (key === 'globalMemoryArchive') value = value !== false
+        if (key === 'globalMemoryArchiveKeepDays') value = clamp(Number(value), 0, 3650, 180)
         if (key === 'notifyMinGapMs') value = Math.max(0, Math.min(3600000, Number(value) || 0))
         if (key === 'notifyUnlimited') value = value === true
         if (key === 'notifyMaxPer10Min') value = Math.max(0, Math.min(1000, Number(value) || 0))
@@ -3988,7 +4731,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'configForms', 'locale'],
       apply(ctx) {
-        if (ctx.locale) ctx.effect(() => ctx.locale.register(LOCALE_NS, silentReviewCopy), 'game-companion: locale')
+        if (ctx.locale) ctx.effect(() => ctx.locale.register(LOCALE_NS, localeCopy), 'game-companion: locale')
         // One form for this plugin entry, shared by every surface below.
         const form = ctx.configForms.get(ENTRY_ID)
 

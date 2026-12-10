@@ -89,6 +89,23 @@ test('windowCaptureBackend round-trips and never clobbers captureMode', async (t
   }
 })
 
+test('Fish with U strict tags default off and round-trip independently of the script switch', async (t) => {
+  const host = harness(t, { petBackend: 'fish-withu', fishWithUScript: false })
+  try {
+    assert.equal(host.config.parameters.properties.fishWithURequireTag.type, 'boolean')
+    assert.equal((await host.config.execute({ action: 'status' })).values.fishWithURequireTag, false)
+    for (const enable of [true, false]) {
+      const written = await host.config.execute({ action: 'set', fishWithURequireTag: enable })
+      assert.equal(written.applied, true)
+      assert.equal((await host.config.execute({ action: 'status' })).values.fishWithURequireTag, enable)
+      assert.deepEqual(host.writes.at(-1), ['fishWithURequireTag'])
+      assert.equal(host.store.fishWithUScript, false)
+    }
+  } finally {
+    host.cleanup()
+  }
+})
+
 test('changing captureMode leaves a configured backend alone', async (t) => {
   const host = harness(t, { captureMode: 'window', windowCaptureBackend: 'wgc', processName: 'msedge' })
   try {

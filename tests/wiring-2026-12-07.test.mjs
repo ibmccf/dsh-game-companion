@@ -30,7 +30,8 @@ test('memory facts and third-person marks reach the wake', () => {
 })
 
 test('channels, scene facts and the small VLM are wired but off by default', () => {
-  assert.match(source, /dedupeSpeechByChannel\(recentSpeechLines\(\)\)/)
+  assert.match(source, /const speechLines = recentSpeechLines\(\)/)
+  assert.match(source, /item\.channel === 'game' && item\.storyEligible === true/)
   assert.match(source, /const sceneBlock = sceneFactBlock\(\)/)
   assert.match(source, /detach\(maybeCaption\('no-text-change'/)
   assert.match(source, /if \(!config\.enabled\) return null/)
