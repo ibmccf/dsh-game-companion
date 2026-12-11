@@ -52,6 +52,21 @@ test('the silent token and empty text produce no bubble', () => {
   assert.equal(chatReplyToPetSegments('   ').ok, false)
 })
 
+test('a player-initiated answer naming internal state is read out whole; the default still filters it', () => {
+  const text = '位置在决策日志里，条目类型是 action-shadow，OCR 那条记进了线索本。'
+  const blocked = chatReplyToPetSegments(text, { limit: 32, maxSegments: 3, delegate: true })
+  assert.equal(blocked.ok, false)
+  assert.equal(blocked.reason, 'internal-state')
+
+  const delegated = chatReplyToPetSegments(text, { limit: 32, maxSegments: 3, delegate: true, allowInternalState: true })
+  assert.equal(delegated.ok, true)
+  assert.ok(delegated.text.includes('决策日志'))
+
+  const split = chatReplyToPetSegments(text, { limit: 32, maxSegments: 3, allowInternalState: true })
+  assert.equal(split.ok, true)
+  assert.ok(split.text.includes('线索本'))
+})
+
 test('a leading watch marker is stripped, not shown', () => {
   const plan = chatReplyToPetSegments('🐟 她笑了。', { limit: 32 })
   assert.equal(plan.ok, true)

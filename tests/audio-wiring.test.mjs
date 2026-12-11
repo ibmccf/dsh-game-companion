@@ -32,8 +32,10 @@ test('the configuration page can distinguish planned and active routes', () => {
   assert.match(host, /routing: \{ \.\.\.routing, line: describeRouting\(routing\) \}, activeRouting: watcher\.audioRouting/)
 })
 
-test('the story prompt filters by channel before fusion; the diagnostic event is still written', () => {
-  assert.match(host, /recent\.speech\.filter\(\(item\) => item\.channel === 'game' && item\.storyEligible === true\)/)
+test('the story prompt filters by eligibility before fusion; the diagnostic event is still written', () => {
+  // 剧情依据由每个通道自己的 story 开关决定，所以这里只认 storyEligible：
+  // 桌面回环被声明成剧情依据时，它的行同样要能进唤醒。
+  assert.match(host, /recent\.speech\.filter\(\(item\) => item\.storyEligible === true\)/)
   assert.match(host, /watcher\.queue\.add\('speech', \{ text, at, \.\.\.heard \}\)/)
   assert.match(host, /if \(storyEligible\) \{\s*noteTextForWake/)
 })

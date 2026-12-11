@@ -50,3 +50,32 @@ py -3.9 .\dsh-game-companion\tools\test-window-audio-probe.py $probe
 ```
 
 原理参考：[Microsoft 进程回环示例](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/)与 [OBS WASAPI 实现](https://github.com/obsproject/obs-studio/blob/master/plugins/win-wasapi/win-wasapi.cpp)。运行时实测 API，不按构建号先拒绝。
+
+## 音乐旁路（--music-tap）
+
+同一构建产物还有一个 opt-in 的音乐采集模式，供音乐侧车（\`audio/music_service.py\`）使用。
+它和 \`--pcm\` 互斥：两种模式的 stdout 格式不同，必须各起一个进程（契约 2.1）。
+
+\`\`\`powershell
+dotnet $probe --music-tap --hwnd 0x123456 --expect-pid 1234
+\`\`\`
+
+- stdout：原始 **s16le 48 kHz 立体声**，逐 WASAPI packet 写出；不重采样、不整流、不归一化。
+  静音包也照写零值，消费端的样本时钟因此与采集时钟一致。
+- stderr：NDJSON 生命周期，首条必须验格式：
+
+\`\`\`json
+{"type":"ready","mode":"music-tap","target":{"pid":1234,"hwnd":"0x123456","processName":"game.exe"},
+ "format":{"encoding":"pcm_s16le","sampleRate":48000,"channels":2,"bitsPerSample":16}}
+{"type":"stopped","reason":"parent-pipe-closed"}
+{"type":"error","stage":"target-pid-mismatch","hr":"0x80070057","message":"…","target":{…}}
+\`\`\`
+
+- stdin 只作存活租约：父进程一死（或关闭 stdin）助手立即停止，退出码 0。
+- 目标进程退出、窗口丢失、stdout 背压超时都会给出终止原因，不会静默降级成桌面混音。
+- 消费端**不得假设**采样率与声道，必须读 ready.format；本工具当前只支持 48 kHz 立体声，
+  其它格式会报 \`error\` 而不是偷偷转换。
+- 窗口静音时进程回环可能完全不发包；消费端要按墙上时钟补零，才不会把时间轴压缩
+  （\`audio/music_tap.py\` 就是这么做的）。
+
+对照测量：\`--pcm\` 的路（16 kHz 单声道 + 测量模式）代码路径未改，行为与之前一致。

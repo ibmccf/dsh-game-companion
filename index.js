@@ -57,7 +57,7 @@ import { composeFactMessage, createFactTracker } from './lib/banter-facts.js'
 import { composeBanterMessage } from './lib/banter.js'
 import { isNoiseLine as isChromeLine, nextGapMsFromConfig, scoreBeat } from './lib/banter-trigger.js'
 import { createPetQueue } from './lib/pet-queue.js'
-import { PET_FACT_CAP, PET_LINE_CAP, PET_PUZZLE_CAP, graphemeLength, shapePetLine, splitPetText, speechPlan } from './lib/pet-contract.js'
+import { PET_FACT_CAP, PET_LINE_CAP, PET_PUZZLE_CAP, graphemeLength, preparePetText, shapePetLine, splitPetText, speechPlan } from './lib/pet-contract.js'
 import { chatReplyToPetSegments } from './lib/chat-mirror.js'
 import { IDLE_ANIMATIONS, PET_MARKER, PUZZLE_MARKER, TAG_ANIMATIONS, TAG_HINT, STRICT_FISH_TAG_HINT, splitMarker, splitTag, strictFishTagSkip } from './lib/pet-tag.js'
 import { endingMarkerOf } from './lib/ending-marker.js'
@@ -79,6 +79,7 @@ import {
   forgetGlobalFact,
   formatGlobalDigest,
   globalArchiveStats,
+  globalCardKey,
   globalMemoryStorePath,
   globalStoreStats,
   loadGlobalStore,
@@ -86,6 +87,9 @@ import {
   saveGlobalStore,
   searchGlobalFacts,
 } from './lib/global-memory.js'
+import { buildGameCard } from './lib/global-card.js'
+import { evaluateConsolidation, summaryWatermark, CONSOLIDATE_LIMITS } from './lib/memory-consolidate.js'
+import { runConsolidationAttempt } from './lib/consolidate-runner.js'
 import { createSelfEchoRing, isSelfEcho, ECHO_CLAUSE_DEFAULTS } from './lib/echo.js'
 import { clueEligibility, hasClueHostChrome, shortNumberNoticeAllowed } from './lib/clue-eligibility.js'
 import { cleanMemorySpace, memorySpaceFromVideoTitle, videoPartitionFromTitle } from './lib/memory-space.js'
@@ -115,8 +119,9 @@ import {
   textWakeDedupeKey,
 } from './lib/text-wake.js'
 import { classifyScene, isCreditsText, isMenuText } from './lib/scene-style.js'
-import { allowedAsrChannels, channelLabel, channelStartPayload, dedupeChannels, describeRouting, normalizeChannels, resolveRouting, speechPolicy, summarizeChannels } from './lib/audio-channels.js'
+import { allowedAsrChannels, channelLabel, channelStartPayload, dedupeChannels, describeRouting, normalizeChannels, resolveRouting, speechPolicy, storyAudioReady, summarizeChannels } from './lib/audio-channels.js'
 import { matchesWindowAudioBinding, sameWindowAudioTarget, verifiedWindowAudioTarget } from './lib/window-audio.js'
+import { createBranchRuntime } from './lib/branch-runtime.js'
 import { tagToEmotion } from './lib/pet-emotion.js'
 import { DEEPSEEK_ASR_ENGINE as ASR_ENGINE_DEEPSEEK, CLOUD_ASR_MIN_GAP_MS, cloudAsrEnabledForWatch, cloudAsrSegmentFresh, transcribeWithDeepSeek } from './lib/deepseek-asr.js'
 import { DEEPSEEK_KEY_HELP, hasDeepSeekCloudKey } from './lib/deepseek-cloud.js'
@@ -131,7 +136,7 @@ import { createCaptionTracker } from './lib/vision-caption.js'
 import { createXiaomiOcr } from './lib/xiaomi-ocr.js'
 import { createFlashOcr, FLASH_OCR_ENGINE, FLASH_OCR_MAX_BYTES, flashSubtitleCrop, matchesFlashSubtitleCrop } from './lib/deepseek-flash-ocr.js'
 import { intersectionOverUnion, validateCaptureRect } from './lib/rect-fit.js'
-import { DEBRIEF_TEMPLATE, buildDialogue, buildTimeline, filterWindow, framesToCopy, parseJsonl, renderPrompt, summarize } from './lib/debrief.js'
+import { DEBRIEF_TEMPLATE, buildDialogue, buildTimeline, filterWindow, framesToCopy, parseJsonl, renderPrompt, renderStats, summarize } from './lib/debrief.js'
 import { createSceneEvidence } from './lib/scene-evidence.js'
 import { isBoundaryState, sceneStateOf } from './lib/scene-state.js'
 import { createVisualEvents } from './lib/visual-events.js'
@@ -173,7 +178,7 @@ import {
 } from './lib/puzzle-state.js'
 import { isScareMuted, isScareSound, isScareVoice, noteScare, pickScareReactionLine, scareReactionAllowed, tensionFromAudio, buildFlashWakeText, buildScareWakeText } from './lib/scare.js'
 import { SCARE_FRAME_WINDOW_MS, createScareGate } from './lib/scare-gate.js'
-import { deliveryTag, formatSpeechBlock, normalizeWakeReply } from './lib/wake-input.js'
+import { deliveryTag, formatSpeechBlock, normalizeWakeReply, sourceTag } from './lib/wake-input.js'
 import { effectiveWakePrompt, VISUAL_ENTITY_CHECK, WAKE_PROMPT_PRESETS, resolveWakePrompt, resolveWakePromptPreset } from './lib/wake-prompts.js'
 import { resolveCaptureRect } from './lib/capture-rect.js'
 import { findBox, fractionsOf, nextRelocation } from './lib/video-box.js'
@@ -235,7 +240,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 60
+export const BUILD = 62
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -358,6 +363,31 @@ export const Config = z === undefined
     asrSounds: z.boolean().default(true).volatile(),
     asrTagModel: z.string().default('').volatile(),
     asrSoundModel: z.string().default('').volatile(),
+    /**
+     * 动作候选支路（2026-12-11 计划）。off 不启动任何工作进程、不申请低清帧；
+     * shadow 只写决策日志与证据引用，零玩家输出、零配额消耗；assist 只把候选
+     * 附加给既有交付，不改变原仲裁结论。
+     */
+    actionMode: z.union([z.const('off'), z.const('shadow'), z.const('assist')]).default('off').volatile(),
+    actionModel: z.union([z.const('baseline'), z.const('movinet_a0'), z.const('movinet_a2')]).default('baseline').volatile(),
+    actionFps: z.number().default(5).volatile(),
+    actionWindowMs: z.number().default(3000).volatile(),
+    actionStrideMs: z.number().default(1000).volatile(),
+    actionQueueBlocks: z.number().default(2).volatile(),
+    actionRetainDebugFrames: z.boolean().default(false).volatile(),
+    actionWorkerTimeoutMs: z.number().default(5000).volatile(),
+    /**
+     * 音乐描述支路（2026-12-11 计划）。取源是原生助手的 48 kHz 并行旁路，
+     * 不是 16 kHz 转写流的重采样。off 时不启动侧车、不加载权重。
+     */
+    musicMode: z.union([z.const('off'), z.const('shadow'), z.const('assist')]).default('off').volatile(),
+    musicModel: z.union([z.const('mert_v1_95m'), z.const('baseline_mfcc')]).default('mert_v1_95m').volatile(),
+    musicWindowMs: z.number().default(5000).volatile(),
+    musicStrideMs: z.number().default(2500).volatile(),
+    musicServicePort: z.number().default(8770).volatile(),
+    musicMinScore: z.number().default(0.55).volatile(),
+    /** 逗号分隔的标签 id 白名单；空表示没有可校准的标签（probe 模式）。 */
+    musicLabels: z.string().default('').volatile(),
     /** Comma-separated names the transcriber should hear correctly (and that
      *  auto-character memory treats as cast on first sighting). */
     asrHotwords: z.string().default('').volatile(),
@@ -458,6 +488,11 @@ export const Config = z === undefined
     banterPace: z.string().default('adaptive').volatile(),
     /** Split a long reply into at most N bubbles instead of cutting it; 0 keeps cutting. */
     petSplitSegments: z.number().default(3).volatile(),
+    /**
+     * 裁切与排队都交给桌宠自己：整段原样递过去，由它按自己的气泡宽度拆条并
+     * 入队。只对能在自己那一侧拆条的后端（鱼你一起）生效。
+     */
+    petDelegateToPet: z.boolean().default(false).volatile(),
     /** How many remembered facts ride next to each character in the digest. */
     memoryFactsPerCharacter: z.number().default(2).volatile(),
     /** Audio channels: a legacy source string, or JSON [{channel,source,enabled,weight}]. */
@@ -531,6 +566,8 @@ export const Config = z === undefined
     /** Use the real capture-window title as the memory space; window mode only. */
     memoryByVideoTitle: z.boolean().default(false).volatile(),
     memoryWritesPer10Min: z.number().default(3).volatile(),
+    /** Automatic recap at a story boundary: one background call, off by default. */
+    memoryConsolidate: z.boolean().default(false).volatile(),
     /** Global memory: cross-game, cross-session facts; optional, off by default. */
     globalMemoryEnabled: z.boolean().default(false).volatile(),
     globalMemoryAutoWrite: z.boolean().default(true).volatile(),
@@ -543,6 +580,9 @@ export const Config = z === undefined
     globalMemoryMaxFactsPerScope: z.number().default(120).volatile(),
     globalMemoryArchive: z.boolean().default(true).volatile(),
     globalMemoryArchiveKeepDays: z.number().default(180).volatile(),
+    /** raw = mirror every game_memory write; card = only recaps; off = nothing. */
+    globalMemoryMirrorMode: z.string().default('card').volatile(),
+    globalMemoryDigestCards: z.number().default(2).volatile(),
     /** Wake instruction preset: buddy | narrator | custom. Empty uses legacy flags. */
     wakePromptPreset: z.string().default('').volatile(),
     /** Legacy custom flag kept for old profiles. */
@@ -770,8 +810,8 @@ const WATCH_PARAMETERS = {
   properties: {
     action: {
       type: 'string',
-      enum: ['status'],
-      description: 'Only `status` is available: report the sampler state without changing it. Turning 盯屏 on or off is the player\'s own switch in the sidebar.',
+      enum: ['status', 'bind'],
+      description: 'status = report the sampler state without changing it. bind = bind the calling session as the destination for automatic watch notices (call this first when the player says 陪我看 / 开始陪看 / 陪我看这个, so notices come back to this session instead of creating a fallback 肥鱼实况 session; without a binding the current fallback behaviour creates one). Turning 盯屏 on or off is still the player\'s own switch in the sidebar — bind never starts or stops the sampler.',
     },
   },
   required: ['action'],
@@ -874,6 +914,10 @@ const WATCH_OUTPUT = {
   additionalProperties: false,
   properties: {
     running: { type: 'boolean' },
+    /** Present only for action=bind: whether the calling session is now the watch destination. */
+    bound: { type: 'boolean' },
+    boundSessionId: { type: 'string' },
+    bindMessage: { type: 'string' },
     mode: { type: 'string' },
     actualWindowTitle: { type: 'string' },
     capture: { type: 'object', additionalProperties: true },
@@ -1102,6 +1146,7 @@ const CONFIG_PARAMETERS = {
     banterEverySec: { type: 'number', description: 'Minimum gap between two banter beats, in seconds (30–600).' },
     banterPace: { type: 'string', enum: ['adaptive', 'fixed'], description: 'adaptive spaces beats by scene, recent player activity and the last line length; fixed keeps banterEverySec exactly.' },
     petSplitSegments: { type: 'number', description: 'Split a reply into at most N complete bubbles only when it does not fit one bubble; a line under the limit stays whole, and commas or quotes are never split points. 0 keeps the historical cut.' },
+    petDelegateToPet: { type: 'boolean', description: 'Fish with U only, off by default: hand the whole reply over and let the pet split and queue it. The companion then trims nothing and keeps no bubble queue of its own — her bubbleMaxChars and her queue decide. Prompt/role-leak rejection still applies.' },
     banterWindowSec: { type: 'number', description: 'How much recent dialogue a beat is built from, in seconds (10–120).' },
     banterTrigger: { type: 'string', enum: ['lines', 'events'], description: 'Beat rhythm. lines = chatty: two lines of real dialogue is enough. events = quiet: the moment must clear banterMinScore (dialogue volume + picture change + a spike in the audio).' },
     banterMinScore: { type: 'number', description: 'Only for banterTrigger=events: the 0–100 salience threshold a beat must clear (20–100). Default 50.' },
@@ -1112,6 +1157,7 @@ const CONFIG_PARAMETERS = {
     memoryByVideoTitle: { type: 'boolean', description: 'Use the real capture-window title as the memory partition. Window mode only; intended for videos whose titles change less often than game titles. Default false.' },
     memoryFactsPerCharacter: { type: 'number', description: 'How many remembered facts ride next to each character in the digest (0–2). 0 keeps the four-line digest.' },
     memoryWritesPer10Min: { type: 'number', description: 'How many NEW memory entries may be created per 10 minutes (1–20). Updates and thread closures are always allowed.' },
+    memoryConsolidate: { type: 'boolean', description: 'Memory consolidation (experimental, off by default): at an ending card, after about six new story beats, when the game is left, or after half an hour without a recap, make ONE background model call that folds the new material into a 120–400 character recap and updates the global game card. Never speaks, never competes with the player\'s turn, and does nothing when the switch is off.' },
     globalMemoryEnabled: { type: 'boolean', description: 'Global memory (off by default): cross-game, cross-session facts. When on, each game\'s summary and facts are also written to memory/_global/global-memory.json so a question about an older game can be answered from a newer one.' },
     globalMemoryAutoWrite: { type: 'boolean', description: 'When global memory is on, mirror every successful game_memory write into the global store automatically. Turn off to only keep what the model writes with global_memory.' },
     globalMemoryInject: { type: 'boolean', description: 'Inject a short global digest (latest summary per game + a few recent facts) in front of every wake. Budget is governed by globalMemoryMaxChars.' },
@@ -1123,6 +1169,8 @@ const CONFIG_PARAMETERS = {
     globalMemoryMaxFactsPerScope: { type: 'number', description: 'How many facts one game may keep in the hot global store before the oldest events go to the archive (20–1000, default 120).' },
     globalMemoryArchive: { type: 'boolean', description: 'Keep compressed-away facts in memory/_global/archive/archive-YYYY-MM.jsonl so nothing is destroyed. Default on.' },
     globalMemoryArchiveKeepDays: { type: 'number', description: 'Delete archive files older than this many days (0 = keep forever, default 180).' },
+    globalMemoryMirrorMode: { type: 'string', enum: ['card', 'raw', 'off'], description: 'What each game_memory write copies into the global store: card = only recaps, one card per game (default), raw = every fact (0.18 behaviour), off = nothing. With card, game_memory action=consolidate and the backfill tools still write the card.' },
+    globalMemoryDigestCards: { type: 'number', description: 'How many game cards the injected global digest may show (0–4, default 2). Cards are one line per game; facts only fill in for games without a card.' },
     semanticEnabled: { type: 'boolean', description: 'Semantic memory (experiment): cosine de-duplication and recall. Off by default; when off nothing starts and behaviour matches the old version.' },
     semanticShadow: { type: 'boolean', description: 'Shadow mode: score and log what would have been dropped or recalled, never change the output.' },
     semanticDedup: { type: 'boolean', description: 'Drop an automatic pet line whose cosine to a recent line is at or above the threshold. Chat replies and 🧩 puzzle lines are never dropped.' },
@@ -1182,6 +1230,21 @@ const CONFIG_PARAMETERS = {
     puzzleSpoilerGuard: { type: 'boolean', description: 'Filter answer leaks from outgoing lines once the spoiler vault exists (watch lines included).' },
     puzzleShareQuota: { type: 'boolean', description: 'Share notifyMinGapMs and the per-10-minute notice cap between watch wakes and puzzle notices.' },
     puzzleTotalWritesPer10Min: { type: 'number', description: 'Hard cap shared by clue and puzzle writes per 10 minutes (1–200).' },
+    actionMode: { type: 'string', enum: ['off', 'shadow', 'assist'], description: 'Action-candidate branch: off (default; starts nothing, requests no frames), shadow (log candidates, evidence refs and what it would have decided; no player output, no quota), or assist (attach a candidate to an existing delivery only). Its candidates are model output, never a fact.' },
+    actionModel: { type: 'string', enum: ['baseline', 'movinet_a0', 'movinet_a2'], description: 'Which action model the worker loads. baseline is local frame differencing (no weights, must be beaten before a model ships); movinet_a0/a2 are streaming MoViNet variants and fall back to baseline when weights are missing.' },
+    actionFps: { type: 'number', description: 'Low-resolution frame rate the action branch requests from the capture agent (1–10, default 5). Independent of the change-detection sampler.' },
+    actionWindowMs: { type: 'number', description: 'Action window length in milliseconds (2000–6000, default 3000). The window is scored as it fills; a half-filled window never nominates.' },
+    actionStrideMs: { type: 'number', description: 'Step between action windows in milliseconds (500–2000, default 1000). Overlapping windows are recomputed each stride and that cost counts against the budget.' },
+    actionQueueBlocks: { type: 'number', description: 'How many pending frame blocks the action branch may hold (1–6, default 2). Overflow drops the oldest block and records a time gap instead of copying frames.' },
+    actionRetainDebugFrames: { type: 'boolean', description: 'Keep the low-resolution frames a candidate cites as evidence (default false). Debug samples need a separate authorization, a retention period and a delete path.' },
+    actionWorkerTimeoutMs: { type: 'number', description: 'How long one frame block may take before the block is dropped and the branch backs off (1000–30000, default 5000).' },
+    musicMode: { type: 'string', enum: ['off', 'shadow', 'assist'], description: 'Music-description branch: off (default), shadow (log labels, scores, latency and decisions; never speaks) or assist (append one description to an existing delivery only). Never an independent wake.' },
+    musicModel: { type: 'string', enum: ['mert_v1_95m', 'baseline_mfcc'], description: 'mert_v1_95m uses the frozen MERT-v1-95M encoder plus a lightweight head; baseline_mfcc is the cheap-feature control that must be beaten before music features justify their cost.' },
+    musicWindowMs: { type: 'number', description: 'Audio window length for the music branch (3000–8000 ms, default 5000).' },
+    musicStrideMs: { type: 'number', description: 'Step between music windows (1000–5000 ms, default 2500).' },
+    musicServicePort: { type: 'number', description: 'Loopback port of the music sidecar (1024–65535, default 8770).' },
+    musicMinScore: { type: 'number', description: 'Score a music label needs before it may be reported as a specific type (0–1, default 0.55). Below it the branch says it cannot tell instead of guessing.' },
+    musicLabels: { type: 'string', description: 'Comma-separated label ids the music head was calibrated for (at most six). Empty keeps probe mode: only music presence and feature summaries, with labelsCalibrated=false.' },
   },
   required: ['action'],
 }
@@ -1961,6 +2024,70 @@ export function apply(ctx, rawConfig) {
   const visionSalient = () => readOption(config, 'visionSalient', false) === true && visionConfig().enabled
   const visionAmbient = () => readOption(config, 'visionAmbient', false) === true && visionConfig().enabled
   const goreFastChannel = () => readOption(config, 'goreFastChannel', false) === true
+  /**
+   * 两条影子支路的开关（2026-12-11 计划）。默认 off：不 spawn、不申请帧、不加载
+   * 权重。shadow 只写决策日志；assist 只允许附加到既有交付。取值非法一律回落 off，
+   * 因为一个拼错的档位不该悄悄把分支打开。
+   */
+  const branchMode = (key) => {
+    const value = String(readOption(config, key, 'off') ?? 'off').trim().toLowerCase()
+    return value === 'shadow' || value === 'assist' ? value : 'off'
+  }
+  const actionMode = () => branchMode('actionMode')
+  const musicMode = () => branchMode('musicMode')
+  const actionRawFrames = () => actionMode() !== 'off'
+  // Keep profile names here: runtime.start maps actionQueueBlocks to maxQueueBlocks.
+  // Feeding that mapped object back into start would silently reset the queue limit.
+  const branchConfigValues = () => ({
+    actionMode: actionMode(),
+    actionModel: readOption(config, 'actionModel', 'baseline'),
+    actionFps: readOption(config, 'actionFps', 5),
+    actionWindowMs: readOption(config, 'actionWindowMs', 3000),
+    actionStrideMs: readOption(config, 'actionStrideMs', 1000),
+    actionQueueBlocks: readOption(config, 'actionQueueBlocks', 2),
+    actionRetainDebugFrames: readOption(config, 'actionRetainDebugFrames', false),
+    actionWorkerTimeoutMs: readOption(config, 'actionWorkerTimeoutMs', 5000),
+    musicMode: musicMode(),
+    musicModel: readOption(config, 'musicModel', 'mert_v1_95m'),
+    musicWindowMs: readOption(config, 'musicWindowMs', 5000),
+    musicStrideMs: readOption(config, 'musicStrideMs', 2500),
+    musicServicePort: readOption(config, 'musicServicePort', 8770),
+    musicMinScore: readOption(config, 'musicMinScore', 0.55),
+    musicLabels: readOption(config, 'musicLabels', ''),
+  })
+  let branchRuntime = null
+  const ensureBranchRuntime = () => {
+    if (branchRuntime !== null) return branchRuntime
+    const root = dirname(fileURLToPath(import.meta.url))
+    branchRuntime = createBranchRuntime({
+      root,
+      python: join(root, 'ml', 'venv', 'Scripts', 'python.exe'),
+      log: (kind, payload) => appendDecision({ t: Date.now(), kind, ...payload }),
+      onAssist: (branch, payload) => appendDecision({
+        t: Date.now(),
+        kind: 'branch-assist',
+        branch,
+        // assist 的第一阶段只记录「本来会附加什么」，投递仍走原仲裁，避免
+        // 一条未经复核的候选直接变成玩家看到的台词。
+        delivered: false,
+        payload,
+      }),
+      // Shadow 的「本来会怎样」必须基于真实时间：普通通道最近一次唤醒的时刻。
+      // 写死成 true 会让每条候选都变成 would-merge，等于没有判定。
+      baselineWakeAt: () => watcher.notifyAt,
+    })
+    return branchRuntime
+  }
+  const verifiedBranchCapture = () => verifiedWindowAudioTarget(captureScope.snapshot())
+  const startShadowBranches = async () => {
+    const values = branchConfigValues()
+    if (values.actionMode === 'off' && values.musicMode === 'off') return null
+    return ensureBranchRuntime().start(values, verifiedBranchCapture())
+  }
+  const stopShadowBranches = async (reason) => {
+    if (branchRuntime === null) return null
+    return branchRuntime.stop(reason)
+  }
   const salientMaxPer10Min = () => Math.round(numberOption(readOption(config, 'visionSalientMaxPer10Min', SALIENT_DEFAULTS.maxPer10Min), 1, 60, SALIENT_DEFAULTS.maxPer10Min))
   const salientGapMs = () => Math.round(numberOption(readOption(config, 'visionSalientGapSec', 8), 2, 120, 8) * 1000)
   const salientHoldMs = () => Math.round(numberOption(readOption(config, 'visionSalientHoldSec', 6), 0, 60, 6) * 1000)
@@ -4071,7 +4198,7 @@ export function apply(ctx, rawConfig) {
   }
 
   // ---- isolated audio capture and speech recognition -----------------------
-  const audioService = { child: null, ready: null, engine: '', windowHelper: '', lastError: '', polling: null }
+  const audioService = { child: null, ready: null, engine: '', windowHelper: '', windowDotnet: '', lastError: '', polling: null }
   const windowAudioToken = randomUUID()
   let cloudAsrPoll = null
   let cloudAsrStarted = false
@@ -4981,6 +5108,18 @@ export function apply(ctx, rawConfig) {
   const petOnlyMarked = () => readOption(config, 'petOnlyMarked', true) !== false
   /** Also mirror the model's answer to a player-typed question onto the pet. */
   const petChatReplyEnabled = () => readOption(config, 'petChatReplyEnabled', true) !== false
+  /**
+   * 裁切与排队交给桌宠自己。
+   *
+   * 鱼你一起自己就会按 `bubbleMaxChars` 拆条、自己排队；这一侧再切一次（28 字、
+   * 最多三条）只是先把内容丢掉一段，再排一次队就是把同一件事做两遍。打开后整段
+   * 原文直接递过去，本地的气泡预算与 FIFO 都空转。
+   *
+   * 只对能在自己那一侧拆条并排队的后端生效：dsh-pet 与 webhook 没有这个概念，
+   * 关掉预算的话一句 300 字会一次糊在它们的气泡上。
+   */
+  const petDelegateToPet = () => readOption(config, 'petDelegateToPet', false) === true
+  const petDelegatesNative = () => petDelegateToPet() && petBackendKind() === 'fish-withu'
   /** 气泡「人味」：默认关；只作用于 🐟 正文，不碰谜题句和事实句。 */
   const toneEnabled = () => readOption(config, 'toneEnabled', false) === true
   const toneStrength = () => {
@@ -5044,6 +5183,23 @@ export function apply(ctx, rawConfig) {
         ?? (sessionIdOf(watcher.notifyAgent) === id ? watcher.notifyAgent : null)
     } catch { return null }
   }
+  /**
+   * Which chat model answers a wake.
+   *
+   * The player switches models mid-day, so a latency number is only meaningful
+   * next to the model that produced it. The label is read from the session that
+   * received the notice; without a selection it stays '' rather than a guess.
+   */
+  function modelLabelOf(agent) {
+    try {
+      const selection = agent?.model?.current?.() ?? null
+      const provider = String(selection?.provider || '')
+      const model = String(selection?.model || '')
+      if (model === '') return ''
+      return provider === '' ? model : provider + '/' + model
+    } catch { return '' }
+  }
+  const notifyModelLabel = () => modelLabelOf(watcher.notifyAgent)
   const silentReview = createSilentReview({
     getContext: () => {
       const agent = reviewAgent()
@@ -5051,7 +5207,7 @@ export function apply(ctx, rawConfig) {
         enabled: reviewActive(), sourceKey: reviewKey(),
         busy: reviewForeground > 0 || agent?.status === 'running' || inboxDepth(agent).total > 0
           || watcher.busyWake.text !== '' || watcher.heldWakes.size > 0 || noticeTimer !== null
-          || (watcher.textWake.timer !== null && !textWakeShadow()),
+          || (watcher.textWake.timer !== null && !textWakeShadow()) || consolidateState.inFlight,
       }
     },
     run: (request) => {
@@ -5268,8 +5424,7 @@ export function apply(ctx, rawConfig) {
   // ---- story memory ---------------------------------------------------------
   const memoryEnabled = () => readOption(config, 'memoryEnabled', true) !== false
   const memoryByVideoTitle = () => readOption(config, 'memoryByVideoTitle', false) === true
-  const memoryWritesPer10Min = () => Math.round(numberOption(readOption(config, 'memoryWritesPer10Min', 3), 1, 20, 3))
-  /** One folder per game or video; the name has to be safe as a path segment. */
+  const memoryWritesPer10Min = () => Math.round(numberOption(readOption(config, 'memoryWritesPer10Min', 3), 1, 20, 3))  /** One folder per game or video; the name has to be safe as a path segment. */
   const memorySpace = () => {
     // An explicit space always wins. Otherwise video mode can use the real window
     // title; the puzzle layer nests under whatever story space is active here.
@@ -5320,6 +5475,12 @@ export function apply(ctx, rawConfig) {
   const globalMemoryMaxFactsPerScope = () => Math.round(numberOption(readOption(config, 'globalMemoryMaxFactsPerScope', 120), 20, 1000, 120))
   const globalMemoryArchive = () => readOption(config, 'globalMemoryArchive', true) !== false
   const globalMemoryArchiveKeepDays = () => Math.round(numberOption(readOption(config, 'globalMemoryArchiveKeepDays', 180), 0, 3650, 180))
+  /** Mirror policy for new writes; unknown values fall back to card mode. */
+  const globalMemoryMirrorMode = () => {
+    const value = String(readOption(config, 'globalMemoryMirrorMode', 'card')).trim().toLowerCase()
+    return value === 'off' || value === 'raw' ? value : 'card'
+  }
+  const globalMemoryDigestCards = () => Math.round(numberOption(readOption(config, 'globalMemoryDigestCards', 2), 0, 4, 2))
   /**
    * Compaction owns retention when enabled: it archives instead of discarding,
    * and keeps one summary per game plus a per-game budget.
@@ -5337,6 +5498,8 @@ export function apply(ctx, rawConfig) {
       retentionDays: globalMemoryRetentionDays(),
       archive: globalMemoryArchive(),
       archiveKeepDays: globalMemoryArchiveKeepDays(),
+      // Card mode owns the store's shape: one record per game, the rest archived.
+      cardFirst: globalMemoryMirrorMode() === 'card',
     })
     await saveGlobalStore(root, store)
     return result
@@ -5350,7 +5513,8 @@ export function apply(ctx, rawConfig) {
       pruneGlobalStore(store, globalMemoryPruneOptions())
       return formatGlobalDigest(store, {
         maxChars: globalMemoryMaxChars(),
-        maxFacts: 8,
+        maxFacts: 3,
+        maxCards: globalMemoryDigestCards(),
         currentScope: memorySpace(),
         skipScope,
       })
@@ -5366,8 +5530,35 @@ export function apply(ctx, rawConfig) {
   async function mirrorToGlobalMemory(input, space) {
     if (!globalMemoryEnabled() || !globalMemoryAutoWrite()) return
     const kind = String((input && input.kind) || 'event')
+    // `card` keeps one record per game: the recap, rebuilt from the saved state so
+    // the cast and the open questions ride in its meta. Raw events are exactly what
+    // the card replaces; raw mode below is the 0.18 behaviour, kept for debugging.
+    const mode = globalMemoryMirrorMode()
+    if (mode === 'off') return
     let fact = null
-    if (kind === 'character') {
+    if (mode === 'card') {
+      if (kind !== 'summary') return
+      let state = null
+      try {
+        state = await loadMemory(join(memoryRootDir(), space))
+      } catch {
+        return
+      }
+      const card = buildGameCard({
+        scope: space,
+        scopeTitle: String(agentState.title || space),
+        state,
+        source: 'manual',
+      })
+      if (card === null) return
+      fact = {
+        kind: 'summary',
+        key: card.key,
+        text: card.text,
+        meta: card.meta,
+        characters: Array.isArray(card.meta.cast) ? card.meta.cast : [],
+      }
+    } else if (kind === 'character') {
       const name = String((input && input.name) || '').trim()
       if (name === '') return
       const role = String((input && input.role) || '').trim()
@@ -5375,7 +5566,13 @@ export function apply(ctx, rawConfig) {
     } else if (kind === 'summary') {
       const text = String((input && (input.text ?? input.summary)) || '').trim()
       if (text === '') return
-      fact = { kind: 'summary', text }
+      const coversAt = Number(input && input.coversAt)
+      fact = {
+        kind: 'summary',
+        key: globalCardKey(space),
+        text,
+        meta: { source: 'manual', ...(Number.isFinite(coversAt) && coversAt > 0 ? { coversAt: Math.round(coversAt) } : {}) },
+      }
     } else if (kind === 'thread' || kind === 'resolve') {
       const question = String((input && input.question) || '').trim()
       if (question === '') return
@@ -5397,6 +5594,279 @@ export function apply(ctx, rawConfig) {
       /* a global mirror write must never fail the game memory write */
     }
   }
+
+  // ---- memory consolidation: fold a stretch of story into one recap ---------
+  //
+  // Policy lives in lib/memory-consolidate.js; this block owns the clock, the one
+  // background call and the file writes. Everything is gated on memoryConsolidate
+  // (off by default), so with the switch off no timer is ever armed and every
+  // write path stays exactly as 0.18 had it.
+  const memoryConsolidate = () => readOption(config, 'memoryConsolidate', false) === true
+  const consolidateState = {
+    timer: null, dueAt: 0, inFlight: false, disabled: false, failures: 0,
+    rateLog: [], lastAttemptAt: 0, lastMaterialAt: 0, lastEndingAt: 0,
+    watchStartedAt: 0, attempts: 0, lastResult: '',
+  }
+  const consolidateActive = () => memoryConsolidate() && !shadowMode() && memoryEnabled() && captureValid()
+  const silentReviewBusy = () => (typeof silentReview.isRunning === 'function' ? silentReview.isRunning() : false)
+
+  /** Same definition of "the player's turn" the silent review uses. */
+  function consolidateFrontBusy() {
+    try {
+      const agent = reviewAgent()
+      return reviewForeground > 0 || agent?.status === 'running' || inboxDepth(agent).total > 0
+        || watcher.busyWake.text !== '' || watcher.heldWakes.size > 0 || noticeTimer !== null
+        || (watcher.textWake.timer !== null && !textWakeShadow())
+    } catch {
+      return true
+    }
+  }
+
+  function clearConsolidateTimer() {
+    if (consolidateState.timer !== null) {
+      clearTimeout(consolidateState.timer)
+      loopTimers.delete(consolidateState.timer)
+    }
+    consolidateState.timer = null
+    consolidateState.dueAt = 0
+  }
+
+  /** One timer for all five triggers: an earlier due time wins, a later one waits. */
+  function scheduleConsolidate(delayMs = 0) {
+    if (!consolidateActive() || consolidateState.disabled) return
+    const now = Date.now()
+    const due = now + Math.max(0, Math.round(Number(delayMs) || 0))
+    if (consolidateState.timer !== null && consolidateState.dueAt <= due) return
+    clearConsolidateTimer()
+    consolidateState.dueAt = due
+    const handle = setTimeout(() => {
+      consolidateState.timer = null
+      consolidateState.dueAt = 0
+      loopTimers.delete(handle)
+      void consolidateTick()
+    }, Math.max(0, due - now))
+    consolidateState.timer = handle
+    loopTimers.add(handle)
+  }
+
+  function resetConsolidateSession() {
+    clearConsolidateTimer()
+    consolidateState.disabled = false
+    consolidateState.failures = 0
+    consolidateState.rateLog = []
+    consolidateState.attempts = 0
+    consolidateState.lastAttemptAt = 0
+    consolidateState.watchStartedAt = Date.now()
+    consolidateState.lastMaterialAt = Date.now()
+    consolidateState.lastEndingAt = 0
+    consolidateState.lastResult = ''
+  }
+
+  /** A story write landed: the buffer trigger may now be one event closer. */
+  function noteConsolidateMaterial() {
+    if (!consolidateActive() || consolidateState.disabled) return
+    consolidateState.lastMaterialAt = Date.now()
+    scheduleConsolidate(2500)
+  }
+
+  /** An ending card reached a delivered wake: leave room for the staff/title lines. */
+  function noteConsolidateEnding() {
+    if (!consolidateActive() || consolidateState.disabled) return
+    consolidateState.lastEndingAt = Date.now()
+    consolidateState.lastMaterialAt = Date.now()
+    scheduleConsolidate(8000)
+  }
+
+  /** Beats the current recap does not cover yet. */
+  function consolidateWindow(state) {
+    const watermark = summaryWatermark(state.summary)
+    const rows = (Array.isArray(state.events) ? state.events : [])
+      .filter((item) => item && item.summary && item.layer !== 'hypothesis' && item.known !== false)
+      .filter((item) => !(Number(item.at) > 0 && Number(item.at) <= watermark))
+    return { uncovered: rows.length, keyUncovered: rows.filter((item) => item.importance === 'key').length }
+  }
+
+  async function consolidateTick() {
+    if (!consolidateActive() || consolidateState.disabled || consolidateState.inFlight) return
+    const space = memorySpace()
+    if (space === '') return
+    const dir = join(memoryRootDir(), space)
+    let state
+    try {
+      state = await loadMemory(dir)
+    } catch {
+      return
+    }
+    // The space may have changed while the files were read; a recap written into
+    // the wrong game is worse than a missed opportunity.
+    if (!consolidateActive() || memorySpace() !== space) return
+    if (silentReviewBusy()) {
+      scheduleConsolidate(4000)
+      return
+    }
+    if (consolidateFrontBusy()) {
+      scheduleConsolidate(5000)
+      return
+    }
+    const now = Date.now()
+    const { uncovered, keyUncovered } = consolidateWindow(state)
+    const decision = evaluateConsolidation({
+      now,
+      endingFresh: consolidateState.lastEndingAt > 0 && now - consolidateState.lastEndingAt < 20_000,
+      uncovered,
+      keyUncovered,
+      sessionAttempts: consolidateState.attempts,
+      lastAttemptAt: consolidateState.lastAttemptAt,
+      lastSummaryAt: Number(state.summary?.at) || 0,
+      watchedMs: consolidateState.watchStartedAt > 0 ? now - consolidateState.watchStartedAt : 0,
+      idleMs: consolidateState.lastMaterialAt > 0 ? now - consolidateState.lastMaterialAt : 0,
+      rateLog: consolidateState.rateLog,
+      inFlight: consolidateState.inFlight,
+      shadow: shadowMode(),
+      captureValid: captureValid(),
+      contentType: 'main_story',
+      limits: CONSOLIDATE_LIMITS,
+    })
+    if (!decision.fire) {
+      if (decision.waitMs > 0) scheduleConsolidate(Math.min(decision.waitMs, 60_000))
+      return
+    }
+    await runConsolidation({ space, dir, state, reason: decision.reason })
+  }
+
+  /** One attempt. Never throws: a failed recap must stay invisible to the player. */
+  async function runConsolidation({ space, dir, state, reason }) {
+    if (consolidateState.inFlight || consolidateState.disabled) return false
+    if (!memoryConsolidate() || shadowMode() || !memoryEnabled()) return false
+    // One background call at a time: the silent review owns the lane if it is mid-flight.
+    if (silentReviewBusy()) return false
+    // The front turn may have started between the tick's check and this call.
+    if (reason !== 'exit' && consolidateFrontBusy()) {
+      scheduleConsolidate(5000)
+      return false
+    }
+    let llm
+    let selection
+    try {
+      llm = ctx.get('llm')
+      selection = reviewAgent()?.model?.current?.() ?? ctx.get('agentDefaultModel')?.currentSelection?.()
+    } catch {
+      return false
+    }
+    if (!llm || !selection) {
+      consolidationFailure('no-route')
+      return false
+    }
+    consolidateState.inFlight = true
+    consolidateState.lastAttemptAt = Date.now()
+    consolidateState.attempts += 1
+    consolidateState.rateLog = consolidateState.rateLog
+      .filter((stamp) => consolidateState.lastAttemptAt - stamp < 600_000)
+      .concat(consolidateState.lastAttemptAt)
+    try {
+      const result = await runConsolidationAttempt({
+        call: (request) => runSilentReviewCall({ ...request, llm, selection }),
+        state,
+        space,
+        title: String(agentState.title || space),
+        reason,
+        leaks: puzzleMode() && puzzleSpoilerGuard() ? (text) => vault.leaks(text).leak : null,
+        model: selection?.provider && selection?.model ? selection.provider + '/' + selection.model : '',
+        limits: CONSOLIDATE_LIMITS,
+      })
+      if (!result.ok) {
+        consolidationFailure(result.reason)
+        return false
+      }
+      await mkdir(dir, { recursive: true })
+      await writeFile(join(dir, 'summary.json'), JSON.stringify(result.summary, null, 2), 'utf8')
+      const card = buildGameCard({
+        scope: space,
+        scopeTitle: String(agentState.title || space),
+        state: { ...state, summary: result.summary },
+        source: 'auto',
+        phase: reason === 'exit' ? 'finished' : '',
+      })
+      if (card !== null && globalMemoryEnabled()) {
+        try {
+          await addGlobalFact(globalMemoryRootDir(), {
+            scope: card.scope,
+            scopeTitle: card.scopeTitle,
+            kind: 'summary',
+            key: card.key,
+            text: card.text,
+            meta: card.meta,
+            characters: Array.isArray(card.meta.cast) ? card.meta.cast : [],
+            layer: 'observation',
+          }, globalMemoryPruneOptions())
+          if (globalMemoryCompactEnabled()) await compactGlobalMemory()
+        } catch {
+          /* the recap is already safe on disk; the card can be rebuilt */
+        }
+      }
+      consolidateState.failures = 0
+      consolidateState.lastResult = 'ok'
+      void appendDecision({
+        t: Date.now(), kind: 'memory-consolidate', status: 'ok', reason, space,
+        covered: result.snapshot.stats.uncovered, chars: result.summary.text.length, card: card !== null,
+      })
+      return true
+    } catch (error) {
+      consolidationFailure(error?.status === 429 ? 'rate-limit' : 'error')
+      return false
+    } finally {
+      consolidateState.inFlight = false
+    }
+  }
+
+  /** 120 s → 300 s → 600 s; three in a row turn automation off for this session. */
+  function consolidationFailure(reason) {
+    consolidateState.failures += 1
+    consolidateState.lastResult = String(reason || 'unknown').slice(0, 80)
+    const wait = reason === 'rate-limit'
+      ? 120_000
+      : [120_000, 300_000, 600_000][Math.min(2, Math.max(0, consolidateState.failures - 1))]
+    if (consolidateState.failures >= 3) {
+      consolidateState.disabled = true
+      clearConsolidateTimer()
+    } else if (consolidateActive()) {
+      scheduleConsolidate(wait)
+    }
+    void appendDecision({
+      t: Date.now(), kind: 'memory-consolidate', status: 'failed', reason: consolidateState.lastResult,
+      failures: consolidateState.failures, disabled: consolidateState.disabled,
+    })
+  }
+
+  /**
+   * Last chance for a run that is about to disappear: load the old space's files,
+   * fold whatever the recap does not cover, and write there. Called before the
+   * space is reset and before capture stops, so it never depends on the watcher
+   * still running.
+   */
+  async function flushConsolidation(space = memorySpace(), reason = 'exit') {
+    if (!memoryConsolidate() || shadowMode() || !memoryEnabled() || space === '') return false
+    if (consolidateState.inFlight || consolidateState.disabled) return false
+    // The exit recap counts against the same six-per-session ceiling: a long run
+    // must not end up with seven calls because the last one had a special name.
+    if (consolidateState.attempts >= CONSOLIDATE_LIMITS.maxPerSession) return false
+    const dir = join(memoryRootDir(), space)
+    let state
+    try {
+      state = await loadMemory(dir)
+    } catch {
+      return false
+    }
+    if (consolidateWindow(state).uncovered < 1) return false
+    return runConsolidation({ space, dir, state, reason })
+  }
+
+  const consolidateScopeFields = new Set(['memoryConsolidate', 'memoryEnabled', 'shadowMode', 'globalMemoryEnabled'])
+  ctx.on('loader/volatile-update', (paths) => {
+    if (!paths.some(([key]) => consolidateScopeFields.has(key))) return
+    if (!memoryConsolidate() || shadowMode()) clearConsolidateTimer()
+    else scheduleConsolidate(1500)
+  })
 
   function memoryIdentity() {
     const hand = String(readOption(config, 'memorySpace', '')).trim()
@@ -5431,6 +5901,9 @@ export function apply(ctx, rawConfig) {
   }
 
   function resetMemoryScopedState(previousTitle, nextTitle, reason = 'title-change') {
+    // Fold the outgoing space before the title/space changes underneath it; the
+    // write goes to the space captured here, not to whatever comes next.
+    void flushConsolidation(memorySpace(), 'exit')
     resetSilentReview()
     const space = memorySpace()
     void appendDecision({
@@ -5760,6 +6233,7 @@ export function apply(ctx, rawConfig) {
   function configSnapshot() {
     const key = (name) => readOption(config, name, '')
     return {
+      ...branchConfigValues(),
       captureMode: key('captureMode'),
       windowCaptureBackend: normalizeWindowCaptureBackend(key('windowCaptureBackend')),
       windowTitle: String(key('windowTitle') || ''),
@@ -5774,6 +6248,7 @@ export function apply(ctx, rawConfig) {
       fishWithUScript: key('fishWithUScript') !== false,
       fishWithUTone: key('fishWithUTone') === true,
       fishWithURequireTag: fishWithURequireTag(),
+      petDelegateToPet: petDelegatesNative(),
       petOnlyMarked: key('petOnlyMarked') !== false,
       audioSource: String(key('audioSource') || ''),
       audioChannels: audioChannelSetting(),
@@ -6431,7 +6906,9 @@ export function apply(ctx, rawConfig) {
       // durSec decides how far ahead a subtitle may sit and still belong to this
       // line. Writing 0 here collapsed that window to the 1.5s lookahead, so a
       // long utterance lost its own subtitle and kept the raw transcript.
-      recent.speech.filter((item) => item.channel === 'game' && item.storyEligible === true).map((item) => ({
+      // 每个通道的 story 开关已经在 storyEligible 里判过了：这里不再按 channel
+      // 写死 game，否则桌面回环即便被声明成剧情依据也进不了唤醒。
+      recent.speech.filter((item) => item.storyEligible === true).map((item) => ({
         t: Number(item.at) || 0,
         durSec: Number(item.durSec) || 0,
         text: item.text,
@@ -6463,6 +6940,9 @@ export function apply(ctx, rawConfig) {
       .map((item) => ({
         clock: clockOf(Number(item.t) || Date.now()),
         text: String(item.text).trim().slice(0, 48),
+        // 来源跟着行一起走：桌面回环也能被声明成剧情依据，不标来源就分不清
+        // 这句是游戏里的人说的，还是同一路混音里别的东西。
+        ...(item.channel ? { channel: item.channel } : {}),
         // Delivery travels with the line: "害怕" and "喊" change the reaction, and
         // the fused subtitle keeps the fields because fusion spreads the event.
         ...(item.emotion ? { emotion: item.emotion } : {}),
@@ -6482,10 +6962,11 @@ export function apply(ctx, rawConfig) {
     if (watcher.queue === null) return []
     const events = watcher.queue.read({ lastSec: seconds, limit: 40 }).events || []
     return events
-      .filter((event) => event.kind === 'ocr' || (event.kind === 'speech' && observedAudioTrusted() && event.channel === 'game' && event.storyEligible === true))
+      .filter((event) => event.kind === 'ocr' || (event.kind === 'speech' && event.storyEligible === true))
       .map((event) => ({
         at: Number(event.at) || 0,
         text: String(event.text || '').trim(),
+        ...(event.channel ? { channel: event.channel } : {}),
         ...(event.lowConfidence ? { lowConfidence: true } : {}),
       }))
       .filter((line) => line.text !== '')
@@ -6560,7 +7041,7 @@ export function apply(ctx, rawConfig) {
     // Keep the stamps: the most useful joke is usually the contrast between two
     // of these lines, and a flat blob hides which one came first.
     const material = lines.slice(-8)
-      .map((line) => (line.at > 0 ? '[' + clockOf(line.at) + '] ' : '') + line.text)
+      .map((line) => (line.at > 0 ? '[' + clockOf(line.at) + '] ' : '') + sourceTag(line.channel) + line.text)
       .join(' / ')
     const earlier = watcher.recentBanter.slice(-5)
     const instruction = (useCustomBanterPrompt() ? banterPrompt() : '') + ' ' + classifyScene({ text: material }).style
@@ -6922,6 +7403,9 @@ export function apply(ctx, rawConfig) {
         wantScript: fishWithUScriptEnabled(),
         wantTone: fishWithUToneEnabled(),
         first: entry.scriptFirst !== false,
+        // 托管时整段原文比她一个气泡长得多：那层的「装不下就丢手势」会把提示
+        // 谜题句的手势一律判掉。拆条已经在她的 splitText 里，这里只负责加前缀。
+        enforceBudget: !petDelegatesNative(),
       })
       payload.text = script.text
       payload.emotion = script.emotion
@@ -7495,12 +7979,16 @@ export function apply(ctx, rawConfig) {
    * has no beat and used to stay in the chat window only. The bubble gets the
    * first one or two complete sentences (markdown removed) and the same speak
    * switch as every other line (petSpeak).
+   *
+   * 玩家主动问答例外：内部状态词（决策日志/OCR/线索本…）放行整段念出——他问的
+   * 就是这些细节，应答不该被当成模型自言自语拦掉；提示词/角色头等泄漏模式仍拦截。
    */
   async function mirrorChatReplyToPet(message, text) {
     if (petBackendKind() === 'off' || !petChatReplyEnabled()) return false
     const limit = petBubbleBudget('fish')
     const segmentMax = petSplitSegments() > 1 ? Math.min(3, petSplitSegments()) : 1
-    const plan = chatReplyToPetSegments(text, { limit, maxSegments: segmentMax })
+    // 托管时不在这里挑前一两句：整段交给鱼你一起，它自己按 bubbleMaxChars 拆。
+    const plan = chatReplyToPetSegments(text, { limit, maxSegments: segmentMax, delegate: petDelegatesNative(), allowInternalState: true })
     if (!plan.ok) {
       void appendDecision({
         t: Date.now(),
@@ -7540,22 +8028,29 @@ export function apply(ctx, rawConfig) {
       ? PET_PUZZLE_CAP
       : marker === 'fact' ? Math.min(PET_FACT_CAP, petMaxChars()) : Math.min(PET_LINE_CAP, petMaxChars())
     const limit = Math.min(Number(options.limit) || cap, cap)
+    // 托管：不设预算、不拆条，只清洗和判泄漏。事实句（HUD 读数）例外——它是
+    // 一行数字，本来就不该有长度以外的形态。
+    const delegate = petDelegatesNative() && marker !== 'fact'
     // Fish with U hides a 〔cue〕 in the bubble but still counts it toward her
     // bubbleMaxChars, so a watch line is shaped smaller before the cue goes on.
     // A puzzle line keeps its budget on purpose: she splits the hint rather than
     // dropping words.
-    const shapedLimit = petBackendKind() === 'fish-withu'
-      ? fishWithuLineLimit({
-        limit,
-        petLimit: fishWithuBubbleLimit(),
-        animation: options.animation || null,
-        marker,
-        wantScript: fishWithUScriptEnabled(),
-        wantTone: fishWithUToneEnabled(),
-        first: options.scriptFirst !== false,
-      })
-      : limit
-    const shaped = shapeForPet(text, shapedLimit)
+    const shapedLimit = delegate
+      ? 0
+      : petBackendKind() === 'fish-withu'
+        ? fishWithuLineLimit({
+          limit,
+          petLimit: fishWithuBubbleLimit(),
+          animation: options.animation || null,
+          marker,
+          wantScript: fishWithUScriptEnabled(),
+          wantTone: fishWithUToneEnabled(),
+          first: options.scriptFirst !== false,
+        })
+        : limit
+    const shaped = delegate
+      ? { ...preparePetText(text), limit: 0, shortened: false }
+      : shapeForPet(text, shapedLimit)
     if (!shaped.ok) {
       void appendDecision({
         t: Date.now(),
@@ -7595,6 +8090,19 @@ export function apply(ctx, rawConfig) {
       // A cue belongs to the first bubble only: later segments of one reply are
       // continuations, and repeating the gesture on each looks like a twitch.
       scriptFirst: options.scriptFirst !== false,
+    }
+    if (delegate) {
+      // 不排队：直接交给鱼你一起自己的队列。她的 enqueue 只是 push，只有显式
+      // interrupt 才会清队，而这条路径永远不带 interrupt，所以到达顺序即播放顺序。
+      void appendDecision({
+        t: Date.now(),
+        kind: 'pet-delegate',
+        beatId: entry.beatId,
+        marker,
+        chars: clean.length,
+        segments: 1,
+      })
+      return deliverPetLine(entry)
     }
     const outcome = petQueueFor().push(entry, Date.now())
     // A queued line is not "replaced" any more (2026-12-10): only an expired
@@ -8153,8 +8661,8 @@ export function apply(ctx, rawConfig) {
         const frames = watcher.frames.filter(frame => frame.at > from && frame.at <= start)
           .map(({ at, path, change }) => ({ at, path, change }))
         const speech = observedAudioTrusted() ? (watcher.queue?.read({ lastSec: Math.max(1, (start - from) / 1000), limit: 500 }).events ?? [])
-          .filter(event => event.kind === 'speech' && event.channel === 'game' && event.storyEligible === true && event.at > from && event.at <= start)
-          .map(({ at, text }) => ({ at, text })) : []
+          .filter(event => event.kind === 'speech' && event.storyEligible === true && event.at > from && event.at <= start)
+          .map(({ at, text, channel }) => ({ at, text, ...(channel ? { channel } : {}) })) : []
         segment = ledger.stage({ from, to: start, frames, speech, channels: channelStates() }, memoryDir())
         await writeWatchRecord(segment.directory, { kind: 'facts', id: segment.id, t: start, ...segment.facts })
         watchRecordError = ''
@@ -8244,7 +8752,10 @@ export function apply(ctx, rawConfig) {
       if (!valid()) return false
       const messageId = randomUUID()
       const notice = { messageId, token, beatId: options.beatId || '', expiresAt: options.expiresAt || 0,
-        sourceAt: options.sourceAt || Date.now(), kind: options.fact ? 'fact' : 'notice' }
+        sourceAt: options.sourceAt || Date.now(), kind: options.fact ? 'fact' : 'notice',
+        // The model that took this wake, captured once: a reply can arrive after
+        // the player switched models, and a debrief wants the one that answered.
+        model: modelLabelOf(agent) }
       pendingDeliveries.stage(messageId, notice)
       const reviewBlock = options.withSilentReview ? silentReviewBlock(token) : ''
       try {
@@ -8416,7 +8927,7 @@ export function apply(ctx, rawConfig) {
     // "someone knocked". They arrive as their own timeline kind.
     if (observedAudioTrusted() && watcher.queue !== null) {
       const heard = watcher.queue.read({ lastSec: Math.max(5, wakeSpeechSec()), limit: 40 }).events
-        .filter((event) => event.kind === 'sound' && event.channel === 'game' && event.storyEligible === true)
+        .filter((event) => event.kind === 'sound' && event.storyEligible === true)
         .map((event) => String(event.text || '').trim())
         .filter((name) => name !== '')
       if (heard.length > 0) bits.push('响声：' + [...new Set(heard.slice(-3))].join('/'))
@@ -8571,6 +9082,7 @@ export function apply(ctx, rawConfig) {
       watcher.lastWakeScreen = screenKey
       watcher.lastWakeScreenAt = now
       if (endingFresh) { watcher.lastEndingWakeAt = now; watcher.lastEndingMarker = String(ending.marker) }
+      if (endingFresh) noteConsolidateEnding()
       if (wrapUp) {
         watcher.wrapUpPending = false
         watcher.wrapUpSent = true
@@ -8582,6 +9094,8 @@ export function apply(ctx, rawConfig) {
         t: now,
         kind: 'wake',
         beatId,
+        // The model that will answer this beat: the debrief groups latency by it.
+        model: notifyModelLabel(),
         reason: bits.join('；'),
         screen: uiText.slice(0, 200),
         speech: speechLines.map((line) => line.clock + ' ' + line.text).join(' | ').slice(0, 400),
@@ -8606,6 +9120,7 @@ export function apply(ctx, rawConfig) {
       watcher.lastWakeScreen = screenKey
       watcher.lastWakeScreenAt = now
       if (endingFresh) { watcher.lastEndingWakeAt = now; watcher.lastEndingMarker = String(ending.marker) }
+      if (endingFresh) noteConsolidateEnding()
       if (wrapUp) {
         watcher.wrapUpPending = false
         watcher.wrapUpSent = true
@@ -8615,6 +9130,7 @@ export function apply(ctx, rawConfig) {
         t: now,
         kind: 'wake-shadow',
         beatId,
+        model: notifyModelLabel(),
         reason: bits.join('；'),
         screen: uiText.slice(0, 200),
         image: wakeWithImage(),
@@ -8681,14 +9197,14 @@ export function apply(ctx, rawConfig) {
     activeDelivery = null
     let value = block.text.trim()
     if (receipt.expiresAt && Date.now() >= receipt.expiresAt) {
-      void appendDecision({ t: Date.now(), kind: 'notice-outcome', beatId: receipt.beatId, noticeMessageId: receipt.messageId, assistantMessageId: message.id, status: 'expired', delayMs: Date.now() - receipt.sourceAt })
+      void appendDecision({ t: Date.now(), kind: 'notice-outcome', beatId: receipt.beatId, noticeMessageId: receipt.messageId, assistantMessageId: message.id, status: 'expired', model: receipt.model || '', delayMs: Date.now() - receipt.sourceAt })
       return
     }
     // A note glued to 「无」 is still a no-op line: 「无」 is one token, and the
     // explanation belongs in the chat, not in a pet bubble.
     const normalized = normalizeWakeReply(value)
     if (normalized.kind === 'none') {
-      void appendDecision({ t: Date.now(), kind: 'notice-outcome', beatId: receipt.beatId, noticeMessageId: receipt.messageId, assistantMessageId: message.id, status: 'model-silent', delayMs: Date.now() - receipt.sourceAt })
+      void appendDecision({ t: Date.now(), kind: 'notice-outcome', beatId: receipt.beatId, noticeMessageId: receipt.messageId, assistantMessageId: message.id, status: 'model-silent', model: receipt.model || '', delayMs: Date.now() - receipt.sourceAt })
       // A wordless beat may still nod, but never over a confirmed scare.
       if (!isScareMutedNow()) maybeIdleAnim()
       return
@@ -8707,7 +9223,7 @@ export function apply(ctx, rawConfig) {
     const marked = splitMarker(value)
     const strictSkip = strictFishTag ? strictFishTagSkip(marked.marker, animation) : ''
     if (strictSkip !== '') {
-      void appendDecision({ t: Date.now(), kind: 'notice-outcome', beatId: receipt.beatId, noticeMessageId: receipt.messageId, assistantMessageId: message.id, status: 'chat-only', reason: strictSkip, delayMs: Date.now() - receipt.sourceAt })
+      void appendDecision({ t: Date.now(), kind: 'notice-outcome', beatId: receipt.beatId, noticeMessageId: receipt.messageId, assistantMessageId: message.id, status: 'chat-only', reason: strictSkip, model: receipt.model || '', delayMs: Date.now() - receipt.sourceAt })
       return
     }
     /** Which marker opened the line: 'fish', 'puzzle', or null (logged with reply). */
@@ -8734,12 +9250,15 @@ export function apply(ctx, rawConfig) {
     const petLimit = replyMarker === 'puzzle'
       ? petBubbleBudget('puzzle')
       : receipt.kind === 'fact' ? Math.min(PET_FACT_CAP, petBubbleBudget('fish')) : petBubbleBudget('fish')
+    // 托管：不拆条、不按预算裁，整段原样交给鱼你一起；她的 bubbleMaxChars 与
+    // 她自己的队列决定怎么排。事实句仍然是 HUD 读数，照旧走预算。
+    const delegate = petDelegatesNative() && receipt.kind !== 'fact'
     // 人味（可选，默认关）：只给 🐟 正文挂一两个语气字。谜题句、事实句、
     // 惊吓/情绪场景和带数字/引号的句子一律不动；超预算就整句原样保留。
     if (toneEnabled() && replyMarker === 'fish' && receipt.kind !== 'fact'
       && !isScareMutedNow() && currentScene() === 'dialogue'
       && classifyScene({ text: value, tension: watcher.puzzle.tension }).kind === 'dialogue') {
-      const toned = toneLine(value, { strength: toneStrength(), seed: seedFromBeat(receipt.beatId || receipt.messageId || ''), limit: petLimit, guardSpans: toneGuardSpans(), guardSerious: toneGuardSerious() })
+      const toned = toneLine(value, { strength: toneStrength(), seed: seedFromBeat(receipt.beatId || receipt.messageId || ''), limit: delegate ? 0 : petLimit, guardSpans: toneGuardSpans(), guardSerious: toneGuardSerious() })
       if (toned !== value) {
         void appendDecision({ t: Date.now(), kind: 'tone', beatId: receipt.beatId || '', chars: value.length, added: toned.length - value.length, strength: toneStrength() })
         value = toned
@@ -8747,14 +9266,16 @@ export function apply(ctx, rawConfig) {
     }
     // A long reply used to be cut at the budget; the player saw half a sentence.
     // Now it becomes up to N complete bubbles instead.
-    const splitMax = petSplitSegments()
+    const splitMax = delegate ? 0 : petSplitSegments()
     const split = splitMax > 1 ? splitPetText(value, { limit: petLimit, maxSegments: splitMax }) : null
     const pieces = split !== null && split.ok && split.segments.length > 1 ? split.segments : null
-    const shaped = split !== null && split.ok
-      ? { ok: true, text: split.segments[0] || '', reason: '', limit: petLimit, shortened: split.shortened, chars: split.chars }
-      : shapeForPet(value, petLimit)
+    const shaped = delegate
+      ? { ...preparePetText(value), limit: 0, shortened: false }
+      : split !== null && split.ok
+        ? { ok: true, text: split.segments[0] || '', reason: '', limit: petLimit, shortened: split.shortened, chars: split.chars }
+        : shapeForPet(value, petLimit)
     if (!shaped.ok) {
-      void appendDecision({ t: Date.now(), kind: 'reply', beatId: receipt.beatId, status: 'filtered', reason: shaped.reason, chars: 0, marker: replyMarker })
+      void appendDecision({ t: Date.now(), kind: 'reply', beatId: receipt.beatId, status: 'filtered', reason: shaped.reason, chars: 0, marker: replyMarker, model: receipt.model || '' })
       return
     }
     value = shaped.text
@@ -8834,6 +9355,9 @@ export function apply(ctx, rawConfig) {
       beatId: receipt.beatId,
       noticeMessageId: receipt.messageId,
       assistantMessageId: message.id,
+      // Model and latency in the same record: a debrief can then answer "which
+      // model replied how fast" from one file instead of a timestamp join.
+      model: receipt.model || '',
       delayMs: Date.now() - receipt.sourceAt,
       text: value.slice(0, 80),
       chars: value.length,
@@ -8946,9 +9470,21 @@ export function apply(ctx, rawConfig) {
    * came from; everything downstream (evidence, timeline, tension, memory and
    * the speech log) must stay identical, so both call this.
    */
-  // Only the explicitly selected, confirmed game route is trusted. Legacy global
-  // trust cannot promote a mixed or unknown source into story evidence.
-  function observedAudioTrusted() { return activeAudioRoute('game')?.isolated === true }
+  /**
+   * 有任何一个「剧情依据」通道正在采集。
+   *
+   * 2026-12-10：剧情依据不再是「游戏通道必须是隔离的虚拟输入」这一条写死的规则，
+   * 而是每个通道自己的 story 开关（默认只有游戏通道开）。游戏通道经常拿不到——
+   * 网页版游戏、没装虚拟线缆、窗口回环绑不上——这时玩家可以把桌面回环声明成
+   * 剧情依据，由他承担「这一路确实装着这款游戏」的判断，插件负责在事件里标好来源。
+   *
+   * 游戏通道自己仍然要求 isolated：那是机器能证明的唯一一件事，开关替代不了它。
+   */
+  function observedAudioTrusted() { return storyAudioReady(activeAudioRoutes) }
+  /** 游戏通道不仅在线，还确实是隔离的那一路。惊吓判定仍然只认它。 */
+  const gameAudioIsolated = () => activeAudioRoute('game')?.isolated === true
+  /** 玩家声明为剧情依据的通道（中文标签），用于状态行与排错。 */
+  const storyChannelLabels = () => audioChannels().channels.filter((route) => route.story === true).map((route) => channelLabel(route.channel))
   /** Debounce for the microphone-driven interrupt (A3, B path). */
   let lastVoiceInterruptAt = 0
   function handleSpeechEvent(event) {
@@ -9182,6 +9718,30 @@ export function apply(ctx, rawConfig) {
     return ''
   }
 
+  /**
+   * The desktop Host may run with a PATH that predates a .NET install, so the
+   * sidecar cannot rely on the bare `dotnet` command. Resolve the launcher once
+   * and pass it as an absolute path; the helper is a framework-dependent DLL.
+   */
+  async function windowAudioDotnetPath() {
+    if (process.platform !== 'win32') return ''
+    const candidates = []
+    const configured = String(process.env.DSH_GAME_COMPANION_DOTNET || '').trim()
+    if (configured !== '') candidates.push(configured)
+    for (const dir of String(process.env.PATH || '').split(';')) {
+      if (dir.trim() !== '') candidates.push(join(dir.trim(), 'dotnet.exe'))
+    }
+    candidates.push(
+      join(process.env.ProgramFiles || 'C:\\Program Files', 'dotnet', 'dotnet.exe'),
+      join(process.env.LOCALAPPDATA || '', 'Microsoft', 'dotnet', 'dotnet.exe'),
+    )
+    for (const path of candidates) {
+      if (isAbsolute(path) && /\.exe$/i.test(path)
+        && await stat(path).then((file) => file.isFile(), () => false)) return path
+    }
+    return ''
+  }
+
   /** Start the audio sidecar once and resolve when /health answers. */
   async function ensureAudioService() {
     if (audioService.ready !== null) return audioService.ready
@@ -9220,11 +9780,14 @@ export function apply(ctx, rawConfig) {
           .join(';')
       }
       const helper = await windowAudioHelperPath(root)
+      const dotnet = helper === '' ? '' : await windowAudioDotnetPath()
       if (audioService.ready !== ready) throw new Error('Audio sidecar startup cancelled')
       audioService.windowHelper = helper
-      if (helper) env.FGC_WINDOW_AUDIO_TOKEN = windowAudioToken
+      audioService.windowDotnet = dotnet
+      if (helper && dotnet) env.FGC_WINDOW_AUDIO_TOKEN = windowAudioToken
       const child = spawn(python, [serviceScript, '--port', String(audioServicePort()),
-        ...(helper ? ['--parent-pid', String(process.pid), '--window-audio-helper', helper] : [])], { windowsHide: true, stdio: 'ignore', env })
+        ...(helper ? ['--parent-pid', String(process.pid), '--window-audio-helper', helper] : []),
+        ...(dotnet ? ['--window-audio-dotnet', dotnet] : [])], { windowsHide: true, stdio: 'ignore', env })
       audioService.child = child
       child.on('error', (error) => {
         if (audioService.child !== child) return
@@ -9277,6 +9840,7 @@ export function apply(ctx, rawConfig) {
     audioService.ready = null
     audioService.engine = ''
     audioService.windowHelper = ''
+    audioService.windowDotnet = ''
     if (child !== null) {
       try { child.kill() } catch { /* already gone */ }
     }
@@ -9407,7 +9971,8 @@ export function apply(ctx, rawConfig) {
   async function probeAudioRouting(plan) {
     const devices = await fetch(`${audioUrl()}/devices`, { signal: AbortSignal.timeout(4000) })
       .then((response) => response.ok ? response.json() : null).catch(() => null)
-    return resolveRouting({ ...plan, devices, windowMode: watcher.settings?.mode === 'window', windowHelper: Boolean(audioService.windowHelper) })
+    return resolveRouting({ ...plan, devices, windowMode: watcher.settings?.mode === 'window',
+      windowHelper: Boolean(audioService.windowHelper && audioService.windowDotnet) })
   }
 
   function startAudioCapture(override) {
@@ -9566,7 +10131,7 @@ export function apply(ctx, rawConfig) {
               // A scream or shattering glass is a candidate, not a scare: the
               // gate confirms it only when the audio source is trusted and a
               // frame from the same moment exists.
-              if (puzzleMode() && storyEligible && isScareSound(names) && observedAudioTrusted()) {
+              if (puzzleMode() && storyEligible && isScareSound(names) && gameAudioIsolated()) {
                 noteScareSignal(Number(event.t) || Date.now(), 'sound', { soundIsScare: true })
               }
             }
@@ -10191,6 +10756,8 @@ export function apply(ctx, rawConfig) {
   }
   async function onAgentFrame(frame) {
     noteCapture(frame)
+    // 切窗、裁剪版本变化或超长断帧都会让旧候选失去意义：支路自己清队列并 epoch+1。
+    if (actionMode() !== 'off') void branchRuntime?.handleCaptureChange(captureScope.snapshot())
     const token = captureToken()
     if (!captureAccepted(frame, token)) return
     const boxChanged = observeVideoBox(frame)
@@ -10313,13 +10880,37 @@ export function apply(ctx, rawConfig) {
   /** Start native sampling for the given settings; throws when the agent fails. */
   async function startNativeWatch(settings) {
     const agent = await getAgent(settings.backend === 'wgc' ? 'wgc' : 'bitblt')
+    if (typeof agent.cleanupExpiredRawFrames === 'function') {
+      try { await agent.cleanupExpiredRawFrames(join(framesDir(), 'raw-frames')) } catch { /* expiry cleanup is best-effort */ }
+    }
+    if (typeof agent.onRawDebug === 'function') {
+      if (agentState.offRawDebug) agentState.offRawDebug()
+      agentState.offRawDebug = agent.onRawDebug((event) => {
+        void appendDecision({ t: Date.now(), kind: 'action-debug-retained', count: event.count,
+          expiresAt: event.expiresAt, directory: event.dir })
+      })
+    }
     const generation = watcher.generation
     if (agentState.offCaptureStatus) agentState.offCaptureStatus()
     agentState.offCaptureStatus = agent.onCaptureStatus((meta) => {
       if (generation === watcher.generation) noteCapture(meta)
     })
+    // 低清连续帧只在动作支路开启时申请：off 时一个参数都不传，agent 走原路径。
+    const rawFrameStart = actionRawFrames()
+      ? {
+        rawFrameDir: join(framesDir(), 'raw-frames'),
+        rawFrameRetainDebug: readOption(config, 'actionRetainDebugFrames', false) === true,
+        // Only the manual crop is a native start option. Dynamic player boxes are
+        // per-save Host decisions; without a manual crop this branch sees the window.
+        rawFrameRect: readOption(config, 'captureRect', ''),
+        rawFrameFps: Math.round(numberOption(readOption(config, 'actionFps', 5), 1, 10, 5)),
+        rawFrameMaxW: 320,
+        rawFrameKeepSec: readOption(config, 'actionRetainDebugFrames', false) === true ? 30 : 6,
+      }
+      : {}
     const started = await agent.start({ ...agentOptions(settings, settings.fps, 12),
-      videoBoxIntervalMs: videoBoxSource() === 'off' ? 0 : videoBoxIntervalMs() })
+      videoBoxIntervalMs: videoBoxSource() === 'off' ? 0 : videoBoxIntervalMs(),
+      ...rawFrameStart })
     if (generation !== watcher.generation) return started
     if (agentState.offFrame !== null) agentState.offFrame()
     agentState.offFrame = agent.onFrame((frame) => {
@@ -10335,6 +10926,13 @@ export function apply(ctx, rawConfig) {
         })
       })
     })
+    if (actionRawFrames() && typeof agent.onRawFrame === 'function') {
+      if (agentState.offRawFrame) agentState.offRawFrame()
+      agentState.offRawFrame = agent.onRawFrame((line) => {
+        if (generation !== watcher.generation) return
+        try { branchRuntime?.onRawFrame(line) } catch { /* 支路自身出错不能影响采样 */ }
+      })
+    }
     agentState.dimension = { width: started.w, height: started.h }
     watcher.runningAgent = true
     watcher.engine = settings.backend === 'wgc' ? 'wgc' : 'native'
@@ -10393,14 +10991,27 @@ export function apply(ctx, rawConfig) {
       agentState.offFrame()
       agentState.offFrame = null
     }
+    if (agentState.offRawFrame) {
+      agentState.offRawFrame()
+      agentState.offRawFrame = null
+    }
+    // The debug-ring receipt is emitted while the WGC host closes, so its
+    // listener has to outlive disposeAgent(); the logged directory is what the
+    // player uses to find the retained frames afterwards.
+    const detachRawDebug = () => {
+      if (!agentState.offRawDebug) return
+      agentState.offRawDebug()
+      agentState.offRawDebug = null
+    }
     const agent = agentState.agent
     if (agent !== null) {
       // The WGC host process is the sampler itself; dispose stops and releases
       // it so the next start re-stages and re-spawns instead of reusing a dead
       // protocol. The BitBlt agent is kept for the life of the plugin.
-      if (agentState.kind === 'wgc') void disposeAgent()
-      else if (watcher.runningAgent) void agent.stop().catch(() => {})
-    }
+      if (agentState.kind === 'wgc') void disposeAgent().finally(detachRawDebug)
+      else if (watcher.runningAgent) void Promise.resolve().then(() => agent.stop()).catch(() => {}).finally(detachRawDebug)
+      else detachRawDebug()
+    } else detachRawDebug()
     watcher.runningAgent = false
     if (watcher.engine === 'native' || watcher.engine === 'wgc') watcher.engine = ''
   }
@@ -10751,6 +11362,8 @@ export function apply(ctx, rawConfig) {
         customPrompt: useCustomBanterPrompt() && banterPrompt() !== '',
       },
       ...(lastChangeAge === null ? {} : { lastChangeAgeSeconds: Math.round(lastChangeAge / 1000) }),
+      // 两条影子支路的运行状态：off 的两条分支不上报，免得每次状态都长出一段空壳。
+      ...(actionMode() === 'off' && musicMode() === 'off' ? {} : { branches: branchRuntime ? { ...branchRuntime.snapshot(), settings: branchRuntime.settings() } : { running: false, action: { state: 'off' }, music: { state: 'off' } } }),
       ...overlayState(),
       ...(watcher.error ? { error: watcher.error } : {}),
     }
@@ -11207,6 +11820,7 @@ export function apply(ctx, rawConfig) {
     factsReadyAt = 0
     watcher.running = true
     watchStartAt = Date.now()
+    resetConsolidateSession()
     ocrAttempts = 0
     visionBaseline = { ...watcher.visionStats }
     // Pay the model load now, not inside the first wake.
@@ -11272,6 +11886,15 @@ export function apply(ctx, rawConfig) {
         watcher.audioError = error instanceof Error ? error.message : String(error)
       }
     }
+    // 两条影子支路：两档都 off 时这里什么都不做，连模块都不会被导入。
+    if (watcher.running && generation === watcher.generation) {
+      try {
+        await startShadowBranches()
+      } catch (error) {
+        watcher.error = '影子支路启动失败：' + (error instanceof Error ? error.message : String(error))
+        void appendDecision({ t: Date.now(), kind: 'branch-state', branch: 'both', state: 'failed', error: String(watcher.error).slice(0, 180) })
+      }
+    }
     // Puzzle mode adds a slow scan channel on top of the change-driven sampler:
     // a number painted on a wall is a clue even when nothing moves. The clue and
     // puzzle tables are loaded first, so the scan can merge into them; the answer
@@ -11284,6 +11907,9 @@ export function apply(ctx, rawConfig) {
 
   /** The master switch, off side: stop sampling, audio, and speech. */
   async function stopWatching() {
+    // The run is about to stop being current: fold what the recap does not cover
+    // while the space and the provider route are still known.
+    void flushConsolidation(memorySpace(), 'exit')
     resetSilentReview()
     resetCloudAsr()
     resetSubtitleOcr()
@@ -11295,6 +11921,7 @@ export function apply(ctx, rawConfig) {
     stopPuzzleScan()
     stopNoticeQueue()
     stopSolverSidecar()
+    await stopShadowBranches('watch-stopped')
     stopNativeWatch()
     stopWatcher()
     const audioStopped = stopAudioCapture()
@@ -11322,7 +11949,9 @@ export function apply(ctx, rawConfig) {
       'Inspect the background screen sampler. It can only be switched on or off by the player from the sidebar 盯屏 switch, so this tool never starts or '
       + 'stops it — while the switch is off nothing is sampled at all. While running the sampler compares a coarse colour grid every few seconds '
       + 'and saves a frame only when the scene actually changes, so an idle menu screen costs nothing. '
-      + 'Status reports the target, how long ago the scene last moved, and which frame is newest; read that frame with read_image.',
+      + 'Status reports the target, how long ago the scene last moved, and which frame is newest; read that frame with read_image. '
+      + 'When the player asks you to watch along (e.g. says 陪我看), call action=bind first to bind this session as the notice destination; '
+      + 'with no binding (and the dedicated-dialogue switch off) the first notice creates a fallback 肥鱼实况 session instead.',
     parameters: WATCH_PARAMETERS,
     output: {
       schema: WATCH_OUTPUT,
@@ -11419,21 +12048,35 @@ export function apply(ctx, rawConfig) {
           ? `\n采样周期：实测不足${estimated ? `（估算 ${estimated.periodMs}ms）` : ''}`
           : `\n采样周期：实测中位 ${cadence.medianMs}ms · ${cadence.hz}Hz（${cadence.samples} 个间隔）`
         const warningNote = value.warning ? `\n注意：${value.warning}` : ''
+        const bindNote = value.bindMessage ? `\n会话绑定：${value.bindMessage}` : ''
         return [{
           type: 'text',
           text: (value.running
             ? `正在盯屏（${where}${engineLabel ? ' · ' + engineLabel : ''}）：采样 ${value.samples} 次、场景变化 ${value.changes} 次${cutNote}${textLabel}，最近一次变化 ${lastChange}${lastTick}。${latest}${failure}`
             : `未在盯屏（${where}，累计采样 ${value.samples} 次、变化 ${value.changes} 次${cutNote}${textLabel}）。${latest}${failure}`)
-            + ` · build ${value.build}` + targetNote + cadenceNote + coverageNote + segmentNote + channelNote + (value.lookGate === 'exhausted' ? '\n看图闸门：连续未取图，已暂停新交付；成功取图可恢复。' : value.lookGate === 'hold' ? '\n看图闸门：等待上一轮取图。' : '') + identityNote + backlog + imageNote + petNote + banterNote + memoryNote + cropNote + overlayNote + warningNote + recentText,
+            + ` · build ${value.build}` + targetNote + cadenceNote + coverageNote + segmentNote + channelNote + (value.lookGate === 'exhausted' ? '\n看图闸门：连续未取图，已暂停新交付；成功取图可恢复。' : value.lookGate === 'hold' ? '\n看图闸门：等待上一轮取图。' : '') + identityNote + backlog + imageNote + petNote + banterNote + memoryNote + cropNote + overlayNote + warningNote + bindNote + recentText,
         }]
       },
     },
     async execute(args, exec) {
+      // rememberAgent already binds the calling session; action=bind makes
+      // that an explicit, reportable step instead of a side effect.
       rememberAgent(exec)
-      // 盯屏只由玩家在左侧栏手动开关：这个工具只能查状态，不能启停。
-      if (args.action !== 'status') {
+      // 盯屏只由玩家在左侧栏手动开关：bind 只绑定会话、status 只查状态，都不能启停。
+      if (args.action !== 'status' && args.action !== 'bind') {
         throw new Error('盯屏只能由玩家在左侧栏手动开启或关闭，工具无法启停。')
       }
+      const bindSessionId = sessionIdOf(exec && exec.agent)
+      const bindEligible = !!(exec && exec.agent && typeof exec.agent.followup === 'function'
+        && typeof bindSessionId === 'string' && bindSessionId && bindSessionId !== 'session-game-companion-watch')
+      const boundNow = args.action === 'bind' && bindEligible && !dedicatedWatchDialogue()
+        && watchDialogue.targetId() === bindSessionId
+      const bindMessage = args.action !== 'bind' ? undefined
+        : dedicatedWatchDialogue()
+          ? '已记录当前会话，但专用盯屏对话开着，自动提醒仍发到专用会话「肥鱼实况」'
+          : boundNow
+            ? `已绑定当前会话 ${bindSessionId}，盯屏自动提醒将发回这里`
+            : '未能绑定当前会话，盯屏提醒将沿用兜底新建会话'
 
       const lastChangeAge = ageMs(watcher.lastChangeAt)
       const newestFrameAge = ageMs(watcher.lastFrameAt)
@@ -11482,6 +12125,7 @@ export function apply(ctx, rawConfig) {
         ...(newestFrameAge === null ? {} : { newestFrameAgeSeconds: Math.round(newestFrameAge / 1000) }),
         ...(lastTickAge === null ? {} : { lastTickAgeSeconds: Math.round(lastTickAge / 1000) }),
         build: BUILD,
+        ...(args.action === 'bind' ? { bound: boundNow, boundSessionId: boundNow ? bindSessionId : '', bindMessage } : {}),
         ...(captureWarning() === '' ? {} : { warning: captureWarning() }),
         ...overlayState(),
         ...(watcher.error ? { error: watcher.error } : {}),
@@ -11572,12 +12216,14 @@ export function apply(ctx, rawConfig) {
       + 'use it to decide whether a recurring word is a person name, a place, or just an ordinary word before recording it. '
       + 'action=spaces lists existing game/video memory folders and marks the current one. '
       + 'action=hotwords reads or sets the current game/video hotword list when asrHotwordsByVideo is on. '
+      + 'action=consolidate folds what happened into the global game card (no model call): use it when the player asks '
+      + 'to save a recap of this run, or before switching to another game. '
       + 'Only record what the game actually showed — no guesses, and nothing the player has not seen yet.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['read', 'remember', 'candidates', 'spaces', 'hotwords'], description: 'read (default) returns the digest and full records; remember writes one entry; candidates lists proper-noun candidates; spaces lists memory folders; hotwords reads/sets the current video hotwords.' },
+        action: { type: 'string', enum: ['read', 'remember', 'candidates', 'spaces', 'hotwords', 'consolidate'], description: 'read (default) returns the digest and full records; remember writes one entry; candidates lists proper-noun candidates; spaces lists memory folders; hotwords reads/sets the current video hotwords; consolidate writes the game card to global memory.' },
         kind: { type: 'string', enum: ['character', 'event', 'thread', 'resolve', 'summary'], description: 'Only for action=remember.' },
         name: { type: 'string', description: 'kind=character: the name as the game shows it.' },
         role: { type: 'string', description: 'kind=character: one short role, e.g. 所长 / 实习生 / 委托人.' },
@@ -11610,6 +12256,7 @@ export function apply(ctx, rawConfig) {
           created: { type: 'boolean' },
           suspected: { type: 'string' },
           summary: { type: 'object', additionalProperties: true },
+          card: { type: 'object', additionalProperties: true },
           reason: { type: 'string' },
         },
         required: ['ok'],
@@ -11646,6 +12293,11 @@ export function apply(ctx, rawConfig) {
             text: '候选专有名词（按证据从强到弱；请读样本判断语义）\n' + lines.join('\n')
               + '\n\n确认是人名就 game_memory action=remember kind=character；地名/道具可以写进 event 或 summary。普通词不用记。',
           }]
+        }
+        if (value.action === 'consolidate') {
+          if (!value.card) return [{ type: 'text', text: value.reason || '这个空间还没有可整理的内容。' }]
+          const quality = value.card.meta?.quality === 'model' ? '含前情' : '仅骨架'
+          return [{ type: 'text', text: '已写入全局游戏卡（' + quality + '）：\n' + String(value.card.text || '') }]
         }
         if (value.action === 'remember') {
           if (value.summary) {
@@ -11695,11 +12347,41 @@ export function apply(ctx, rawConfig) {
           })),
         }
       }
+      if (args && args.action === 'consolidate') {
+        // Deterministic: no model call. The card is the residue that still answers
+        // "what happened in that game" after the per-game files are long gone.
+        if (!memoryEnabled()) return { ok: false, action: 'consolidate', reason: '记忆关着：先在设置里打开记忆' }
+        if (!globalMemoryEnabled()) return { ok: false, action: 'consolidate', reason: '全局记忆关着：先在设置里打开全局记忆' }
+        const space = memorySpace()
+        const state = await loadMemory()
+        const card = buildGameCard({
+          scope: space,
+          scopeTitle: String(agentState.title || space),
+          state,
+          source: 'manual',
+        })
+        if (card === null) {
+          return { ok: true, action: 'consolidate', space, card: null, reason: '这个空间还没有可整理的内容（前情、事件、未解都是空的）' }
+        }
+        await addGlobalFact(globalMemoryRootDir(), {
+          scope: card.scope,
+          scopeTitle: card.scopeTitle,
+          kind: 'summary',
+          key: card.key,
+          text: card.text,
+          meta: card.meta,
+          characters: Array.isArray(card.meta.cast) ? card.meta.cast : [],
+          layer: 'observation',
+        }, globalMemoryPruneOptions())
+        if (globalMemoryCompactEnabled()) await compactGlobalMemory()
+        return { ok: true, action: 'consolidate', space, card, digest: formatDigest(state) }
+      }
       const action = args && args.action === 'remember' ? 'remember' : 'read'
       if (action === 'remember') {
         const space = memorySpace()
         const result = await applyMemoryWrite(args, space, companionTurnToken)
         if (result.ok) detach(mirrorToGlobalMemory(args, space), 'global-memory-mirror')
+        if (result.ok && result.created !== false) noteConsolidateMaterial()
         const state = await loadMemory()
         return {
           ok: result.ok,
@@ -11885,6 +12567,7 @@ export function apply(ctx, rawConfig) {
       + 'speech, a merged timeline, one row per reply with the beat that asked for it, the raw frames, and a filled task '
       + 'sheet (复盘任务书.md) that states what to check — wake timing, picture/story/relationship understanding, naturalness, '
       + 'missed clues, misread lines, plus a story summary and the content type. '
+      + 'It also reports average reply latency and turn latency, and groups them by the model that answered. '
       + 'Reads only what the plugin already logged; it never captures the screen. '
       + 'Call it when the player asks for a 复盘/debrief, then read the files it returns.',
     parameters: {
@@ -11909,6 +12592,7 @@ export function apply(ctx, rawConfig) {
           taskSheet: { type: 'string' },
           counts: { type: 'object', additionalProperties: true },
           window: { type: 'object', additionalProperties: true },
+          latency: { type: 'object', additionalProperties: true },
           reason: { type: 'string' },
         },
         required: ['ok'],
@@ -11916,12 +12600,21 @@ export function apply(ctx, rawConfig) {
       render: (_args, value) => {
         if (!value.ok) return [{ type: 'text', text: '没打包成：' + (value.reason || 'unknown') + '。' }]
         const counts = value.counts || {}
+        const latency = value.latency || {}
+        const models = Array.isArray(latency.models) ? latency.models : []
+        const modelText = models.length === 0
+          ? '无（本条日志早于模型字段）'
+          : models.map((row) => row.model + ' ' + (row.avgMs || 0) + ' ms（n=' + (row.turns || 0) + '）').join('、')
         return [{
           type: 'text',
           text: '复盘素材包：' + value.path + '\n'
             + '决策 ' + (counts.decisions || 0) + ' / 证据 ' + (counts.evidence || 0) + ' / 语音 ' + (counts.speech || 0)
             + ' / 回复 ' + (counts.replies || 0) + ' / 帧 ' + (counts.framesCopied || 0)
             + (counts.framesMissing ? '（缺 ' + counts.framesMissing + '）' : '') + '\n'
+            + '平均回复时延 ' + (latency.avgReplyMs || 0) + ' ms（中位 ' + (latency.medianReplyMs || 0)
+            + ' / P90 ' + (latency.p90ReplyMs || 0) + '，n=' + (latency.replySamples || 0) + '）\n'
+            + '平均回合时延 ' + (latency.avgTurnMs || 0) + ' ms（n=' + (latency.turnSamples || 0) + ' 回合，含静默）\n'
+            + '模型：' + modelText + '\n'
             + '任务书：' + value.taskSheet,
         }]
       },
@@ -11979,7 +12672,7 @@ export function apply(ctx, rawConfig) {
         return /[",\n]/.test(value) ? '"' + value.replaceAll('"', '""') + '"' : value
       }).join(','))].join('\n') + '\n'
       await put('timeline.csv', csv(timeline, ['time', 'type', 'ref', 'text']))
-      await put('dialogue.csv', csv(dialogue, ['time', 'trigger', 'beatId', 'text', 'chars', 'marker', 'tag', 'shortened', 'delayMs', 'status', 'reason']))
+      await put('dialogue.csv', csv(dialogue, ['time', 'trigger', 'beatId', 'model', 'text', 'chars', 'marker', 'tag', 'shortened', 'delayMs', 'status', 'reason']))
       const wanted = framesToCopy(evidence, { max: Math.round(numberOption(args && args.maxFrames, 1, 500, 200)) })
       let framesCopied = 0
       let framesMissing = 0
@@ -12006,20 +12699,7 @@ export function apply(ctx, rawConfig) {
         '- data/stats.json — 本次口径统计',
         ...(segmentIds.size ? ['- data/watch-record.md — 逐段观看事实与模型分析'] : []),
       ].join('\n')
-      const statsBlock = [
-        '| 项 | 数值 |', '| --- | --- |',
-        '| 窗口 | ' + stats.window.start + ' – ' + stats.window.end + ' |',
-        '| 决策 | ' + stats.decisions + ' |',
-        '| 唤醒 / 吐槽 | ' + stats.wakes + ' / ' + stats.banters + ' |',
-        '| 回复（鱼/谜） | ' + stats.replies + '（' + stats.fish + '/' + stats.puzzle + '） |',
-        '| 静默 | ' + stats.silences + '（分母：' + stats.wakes + ' 次唤醒） |',
-        '| 截断 | ' + stats.shortened + '（分母：' + stats.replies + ' 条回复） |',
-        '| OCR / ASR | ' + stats.ocr + ' / ' + stats.asr + ' |',
-        '| 帧 | ' + stats.frames + '（证据引用去重） |',
-        '| 平均字数 / 最长 | ' + stats.avgChars + ' / ' + stats.maxChars + ' |',
-        '| 平均时延 | ' + stats.avgDelayMs + ' ms |',
-        '| 标签分布 | ' + (stats.tags.length === 0 ? '无' : stats.tags.map(([key, count]) => key + ' ' + count).join('、')) + ' |',
-      ].join('\n')
+      const statsBlock = renderStats(stats)
       const session = [
         '| 项 | 值 |', '| --- | --- |',
         '| 游戏/视频 | ' + (String((args && args.game) || '').trim() || '（未填，从日志与帧里判断）') + ' |',
@@ -12031,7 +12711,20 @@ export function apply(ctx, rawConfig) {
       await writeFile(taskSheet, renderPrompt(template, { session, files, stats: statsBlock }), 'utf8')
       await writeFile(join(outDir, 'README.md'), '# 复盘素材包 · ' + stats.window.start + '–' + stats.window.end + '\n\n由 game_debrief 从插件日志生成，只读不采集。\n\n## 目录\n\n' + files + '\n', 'utf8')
       void appendDecision({ t: Date.now(), kind: 'debrief', path: outDir, from, to, decisions: decisions.length, frames: framesCopied })
-      return { ok: true, path: outDir, taskSheet, counts: { decisions: decisions.length, evidence: evidence.length, speech: speech.length, replies: dialogue.length, framesCopied, framesMissing }, window: { from, to, start: stats.window.start, end: stats.window.end } }
+      return { ok: true, path: outDir, taskSheet, counts: { decisions: decisions.length, evidence: evidence.length, speech: speech.length, replies: dialogue.length, framesCopied, framesMissing }, window: { from, to, start: stats.window.start, end: stats.window.end },
+        // The numbers ride back with the pack: a debrief otherwise re-reads
+        // stats.json just to quote the average it is supposed to discuss.
+        latency: {
+          avgReplyMs: stats.avgDelayMs,
+          medianReplyMs: stats.medianDelayMs,
+          p90ReplyMs: stats.p90DelayMs,
+          replySamples: stats.replySamples,
+          avgTurnMs: stats.avgTurnMs,
+          medianTurnMs: stats.medianTurnMs,
+          turnSamples: stats.turnSamples,
+          modelUnknown: stats.modelUnknown,
+          models: stats.modelLatency,
+        } }
     },
   })
 
@@ -13316,9 +14009,10 @@ export function apply(ctx, rawConfig) {
             : `保留：自定义 · 磁盘 ${value.values?.keepFrames ?? '?'} 帧 · 内存 ${value.values?.frameHistory ?? '?'} 帧 · 事件 ${value.values?.eventCapacity ?? '?'} 条 · 文字 ${value.values?.keepTextEvents ?? '?'} 条 · OCR 每次 ${value.values?.ocrBatchSize ?? '?'} 帧（缓冲 ${value.values?.keepOcrBands ?? '?'}）· 静音 ${value.values?.muteAfter ?? '?'} 次`,
           `唤醒：${value.values?.autoNotify ? '开' : '关'} · ${WAKE_PROMPT_PRESETS[value.values?.wakePromptPreset]?.label || (value.values?.useCustomWakePrompt ? '自定义' : '搭子')}提示词${value.values?.wakePromptPreset === 'custom' && value.values?.wakePrompt ? '（' + String(value.values.wakePrompt).slice(0, 24) + '…）' : ''} · 实际 ${String(value.values?.wakePromptEffective ?? '').length} 字 · 间隔 ${Math.round(notifyMinGapMs() / 1000)} 秒${value.values?.shadowMode ? ' · 全局影子运行（不发）' : ''} · 文本唤醒 ${value.values?.textWakeEnabled === false ? '关' : '开'}（阈值 ${value.values?.textWakeMinScore ?? 45}、间隔 ${value.values?.textWakeGapSec ?? 60} 秒、${value.values?.textWakeMaxPer10Min ?? 6} 条/10 分钟）${value.values?.changeDrift === false ? '' : ' · 长基线 ' + (value.values?.changeDriftSec ?? 4) + ' 秒'}${value.values?.wakeMergeWhileBusy === false ? '' : ' · 忙时合并'}`,
           `静默整理：${value.values?.silentReviewEnabled ? '开（不发言，只记线索和回复复盘）' : '关'}`,
+          `记忆整理：${value.values?.memoryConsolidate ? '开 · 后台单次调用写前情，失败退避 · 已尝试 ' + consolidateState.attempts + ' 次' + (consolidateState.disabled ? ' · 本局已停用' : '') : '关'}`,
           `人味：${value.values?.toneEnabled ? '开（' + (value.values?.toneStrength === 'normal' ? '中' : '轻') + '，只给 🐟 气泡加语气字；禁区 引号/数字 ' + (value.values?.toneGuardSpans === false ? '关' : '开') + '、沉重词 ' + (value.values?.toneGuardSerious === false ? '关' : '开') + '）' : '关'}`,
           `语音进唤醒 ${value.values?.wakeSpeechSec ?? '?'} 秒 / ${value.values?.wakeSpeechLines ?? '?'} 句 · 播报上限 ${value.values?.wakeMaxChars ?? '?'} 字 · OCR band ${value.values?.ocrBandRect ? value.values.ocrBandRect : (value.values?.ocrBandTop ?? '?') + '~' + (value.values?.ocrBandBottom ?? '?')} · 遮罩 ${JSON.stringify(value.values?.maskWindows ?? '')} · 锁窗 ${value.values?.lockWindow ? '开' : '关'} · 热词 ${(value.values?.asrHotwords || '(空)').slice(0, 40)}${value.values?.asrHotwordsByVideo ? '（按视频）' : ''} · 置信度 ≥${value.values?.asrMinConfidence ?? 0.55}`,
-          `听觉：情绪打标 ${value.values?.asrTags === false ? '关' : '开'} · 声音事件 ${value.values?.asrSounds === false ? '关' : '开'} · 静音判定 ${value.values?.asrVad ?? 'auto'} · 编造过滤 ${value.values?.asrArtifactFilter === false ? '关' : '开'}`,
+          `听觉：情绪打标 ${value.values?.asrTags === false ? '关' : '开'} · 声音事件 ${value.values?.asrSounds === false ? '关' : '开'} · 静音判定 ${value.values?.asrVad ?? 'auto'} · 编造过滤 ${value.values?.asrArtifactFilter === false ? '关' : '开'} · 剧情依据 ${storyChannelLabels().length === 0 ? '(没有通道开)' : storyChannelLabels().join('/')}`,
           `唤醒权重：疑问 ${value.values?.textWakeQuestionScore ?? TEXT_WAKE_DEFAULTS.questionScore} / 惊恐 ${value.values?.textWakeSurpriseScore ?? TEXT_WAKE_DEFAULTS.surpriseScore} / 自问自答 ${value.values?.textWakeSelfAskScore ?? TEXT_WAKE_DEFAULTS.selfAskScore} 分 · 插队 ${value.values?.textWakeUrgentBypass === false ? '关' : '开（门槛 ' + (value.values?.textWakeUrgentMinScore ?? TEXT_WAKE_DEFAULTS.urgentMinScore) + ' 分、间隔 ≥' + (value.values?.textWakeUrgentMinGapSec ?? TEXT_WAKE_DEFAULTS.urgentMinGapSec) + ' 秒）'}`,
           `回声过滤：${value.values?.echoSplitSentences === false ? '整句比对' : '先分句（片段 ≥' + (value.values?.echoMinClauseLength ?? ECHO_CLAUSE_DEFAULTS.minClauseLength) + ' 字、相似度 ≥' + (value.values?.echoMinClauseSimilarity ?? ECHO_CLAUSE_DEFAULTS.minClauseSimilarity) + '）'}`,
           `惊吓通道：闪屏 ${value.values?.flashWakeEnabled === false ? '关' : '开（间隔 ≥' + (value.values?.flashWakeGapSec ?? 60) + ' 秒、每 10 分钟 ≤' + (value.values?.flashWakeMaxPer10Min ?? 4) + ' 次' + (watcher.flashWake.count > 0 ? '、已用 ' + watcher.flashWake.count : '') + '）'} · 确认惊吓 ${value.values?.scareWakeEnabled === false ? '固定台词' : '模型说（兜底 ' + (value.values?.scareWakeFallbackSec ?? 4) + ' 秒）'}`,
@@ -13336,7 +14030,7 @@ export function apply(ctx, rawConfig) {
         const configValues = value.values ?? {}
         lines.push(`采样：全屏常驻代理 ${configValues.screenProbeAgent ? '开' : '关'} · 积分 ${configValues.onlineSampling ? '开' : '关'}（下次盯屏：积分 ${configValues.sampleChangeUnits}，补帧 ${configValues.sampleMaxGapMs}ms，上限 ${configValues.sampleFrameLimit || '不限'}）`)
         lines.push(`交付：拼图 ${configValues.sheetColumnsPolicy} · 双图唤醒 ${configValues.wakeSheet ? '开' : '关'} · 看图闸门 ${configValues.requireLook ? '开' : '关'} · 逐段结论 ${configValues.requireSegmentAnalysis ? '开' : '关'}`)
-        if (configValues.petBackend === 'fish-withu') lines.push(`鱼你一起 · 自动播报严格标签：${configValues.fishWithURequireTag ? '开' : '关'}`)
+        if (configValues.petBackend === 'fish-withu') lines.push(`鱼你一起 · 自动播报严格标签：${configValues.fishWithURequireTag ? '开' : '关'} · 裁切/排队：${configValues.petDelegateToPet ? '交给桌宠（本地不裁不排队）' : '本地处理'}`)
         if (value.applied === true) lines.unshift('配置已保存。积分参数在下次开启盯屏时生效。')
         if (value.message) lines.push(value.message)
         return [{ type: 'text', text: lines.join('\n') }]
@@ -13346,6 +14040,7 @@ export function apply(ctx, rawConfig) {
       rememberAgent(exec)
       /** Current plain values of the fields this tool knows. */
       const current = () => ({
+        ...branchConfigValues(),
         captureMode: readOption(config, 'captureMode', 'screen') === 'window' ? 'window' : 'screen',
         windowCaptureBackend: normalizeWindowCaptureBackend(readOption(config, 'windowCaptureBackend', DEFAULT_WINDOW_CAPTURE_BACKEND)),
         windowTitle: String(readOption(config, 'windowTitle', '')),
@@ -13393,6 +14088,7 @@ export function apply(ctx, rawConfig) {
         petMaxChars: petMaxChars(),
         petOnlyMarked: petOnlyMarked(),
         fishWithURequireTag: fishWithURequireTag(),
+        petDelegateToPet: petDelegatesNative(),
         toneEnabled: toneEnabled(),
         toneStrength: toneStrength(),
         toneGuardSpans: toneGuardSpans(),
@@ -13427,6 +14123,7 @@ export function apply(ctx, rawConfig) {
         memorySpace: memorySpace(),
         memoryByVideoTitle: memoryByVideoTitle(),
         memoryWritesPer10Min: memoryWritesPer10Min(),
+        memoryConsolidate: memoryConsolidate(),
         notifyMinGapMs: notifyMinGapMs(),
         notifyUnlimited: notifyUnlimited(),
         notifyMaxPer10Min: notifyMaxPer10Min(),
@@ -13608,6 +14305,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.fishWithUScript === 'boolean') patch.fishWithUScript = args.fishWithUScript
       if (typeof args.fishWithUTone === 'boolean') patch.fishWithUTone = args.fishWithUTone
       if (typeof args.fishWithURequireTag === 'boolean') patch.fishWithURequireTag = args.fishWithURequireTag
+      if (typeof args.petDelegateToPet === 'boolean') patch.petDelegateToPet = args.petDelegateToPet
       if (typeof args.decisionLog === 'boolean') patch.decisionLog = args.decisionLog
       if (typeof args.petWithFrame === 'boolean') patch.petWithFrame = args.petWithFrame
       if (typeof args.petChatReplyEnabled === 'boolean') patch.petChatReplyEnabled = args.petChatReplyEnabled
@@ -13632,6 +14330,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.memorySpace === 'string') patch.memorySpace = args.memorySpace.trim().slice(0, 40)
       if (typeof args.memoryByVideoTitle === 'boolean') patch.memoryByVideoTitle = args.memoryByVideoTitle
       if (typeof args.memoryWritesPer10Min === 'number') patch.memoryWritesPer10Min = Math.round(numberOption(args.memoryWritesPer10Min, 1, 20, 3))
+      if (typeof args.memoryConsolidate === 'boolean') patch.memoryConsolidate = args.memoryConsolidate
       if (typeof args.globalMemoryEnabled === 'boolean') patch.globalMemoryEnabled = args.globalMemoryEnabled
       if (typeof args.globalMemoryAutoWrite === 'boolean') patch.globalMemoryAutoWrite = args.globalMemoryAutoWrite
       if (typeof args.globalMemoryInject === 'boolean') patch.globalMemoryInject = args.globalMemoryInject
@@ -13643,6 +14342,11 @@ export function apply(ctx, rawConfig) {
       if (typeof args.globalMemoryMaxFactsPerScope === 'number') patch.globalMemoryMaxFactsPerScope = Math.round(numberOption(args.globalMemoryMaxFactsPerScope, 20, 1000, 120))
       if (typeof args.globalMemoryArchive === 'boolean') patch.globalMemoryArchive = args.globalMemoryArchive
       if (typeof args.globalMemoryArchiveKeepDays === 'number') patch.globalMemoryArchiveKeepDays = Math.round(numberOption(args.globalMemoryArchiveKeepDays, 0, 3650, 180))
+      if (typeof args.globalMemoryMirrorMode === 'string') {
+        const mode = args.globalMemoryMirrorMode.trim().toLowerCase()
+        patch.globalMemoryMirrorMode = mode === 'off' || mode === 'card' ? mode : 'raw'
+      }
+      if (typeof args.globalMemoryDigestCards === 'number') patch.globalMemoryDigestCards = Math.round(numberOption(args.globalMemoryDigestCards, 0, 4, 2))
       if (typeof args.notifyMinGapMs === 'number') patch.notifyMinGapMs = Math.round(numberOption(args.notifyMinGapMs, 0, 3600000, 45000))
       if (typeof args.notifyUnlimited === 'boolean') patch.notifyUnlimited = args.notifyUnlimited
       if (typeof args.notifyMaxPer10Min === 'number') patch.notifyMaxPer10Min = Math.round(numberOption(args.notifyMaxPer10Min, 0, 1000, 10))
@@ -13655,6 +14359,22 @@ export function apply(ctx, rawConfig) {
       if (typeof args.asrSounds === 'boolean') patch.asrSounds = args.asrSounds
       if (typeof args.asrTagModel === 'string') patch.asrTagModel = args.asrTagModel.trim()
       if (typeof args.asrSoundModel === 'string') patch.asrSoundModel = args.asrSoundModel.trim()
+      // 两条影子支路（2026-12-11）：默认全关，开关本身不动原链路
+      if (['off', 'shadow', 'assist'].includes(args.actionMode)) patch.actionMode = args.actionMode
+      if (['baseline', 'movinet_a0', 'movinet_a2'].includes(args.actionModel)) patch.actionModel = args.actionModel
+      if (Number.isFinite(args.actionFps)) patch.actionFps = Math.round(numberOption(args.actionFps, 1, 10, 5))
+      if (Number.isFinite(args.actionWindowMs)) patch.actionWindowMs = Math.round(numberOption(args.actionWindowMs, 2000, 6000, 3000))
+      if (Number.isFinite(args.actionStrideMs)) patch.actionStrideMs = Math.round(numberOption(args.actionStrideMs, 500, 2000, 1000))
+      if (Number.isFinite(args.actionQueueBlocks)) patch.actionQueueBlocks = Math.round(numberOption(args.actionQueueBlocks, 1, 6, 2))
+      if (typeof args.actionRetainDebugFrames === 'boolean') patch.actionRetainDebugFrames = args.actionRetainDebugFrames
+      if (Number.isFinite(args.actionWorkerTimeoutMs)) patch.actionWorkerTimeoutMs = Math.round(numberOption(args.actionWorkerTimeoutMs, 1000, 30000, 5000))
+      if (['off', 'shadow', 'assist'].includes(args.musicMode)) patch.musicMode = args.musicMode
+      if (['mert_v1_95m', 'baseline_mfcc'].includes(args.musicModel)) patch.musicModel = args.musicModel
+      if (Number.isFinite(args.musicWindowMs)) patch.musicWindowMs = Math.round(numberOption(args.musicWindowMs, 3000, 8000, 5000))
+      if (Number.isFinite(args.musicStrideMs)) patch.musicStrideMs = Math.round(numberOption(args.musicStrideMs, 1000, 5000, 2500))
+      if (Number.isFinite(args.musicServicePort)) patch.musicServicePort = Math.round(numberOption(args.musicServicePort, 1024, 65535, 8770))
+      if (Number.isFinite(args.musicMinScore)) patch.musicMinScore = numberOption(args.musicMinScore, 0, 1, 0.55)
+      if (typeof args.musicLabels === 'string') patch.musicLabels = args.musicLabels.trim()
       if (typeof args.ocrBandTop === 'number') patch.ocrBandTop = numberOption(args.ocrBandTop, 0, 1, 0.55)
       if (typeof args.ocrBandBottom === 'number') patch.ocrBandBottom = numberOption(args.ocrBandBottom, 0, 1, 0.9)
       if (typeof args.ocrBandRect === 'string') patch.ocrBandRect = args.ocrBandRect.trim()
@@ -13740,7 +14460,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.toneGuardSpans === 'boolean') patch.toneGuardSpans = args.toneGuardSpans
       if (typeof args.toneGuardSerious === 'boolean') patch.toneGuardSerious = args.toneGuardSerious
       if (Object.keys(patch).length === 0) {
-        throw new Error('nothing to set: pass captureMode, windowCaptureBackend, windowTitle, processName, standalonePort, standaloneToken, intervalMs, changeThreshold, minGapMs, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, textWakeEnabled, textWakeMinScore, textWakeGapSec, textWakeMaxPer10Min, textWakeKinds, textWakeStaticSec, textWakeDedupeSec, textWakeShadow, wakeMergeWhileBusy, changeDrift, changeDriftSec, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, globalMemoryEnabled, globalMemoryAutoWrite, globalMemoryInject, globalMemoryMaxChars, globalMemoryMaxFacts, globalMemoryRecallLimit, globalMemoryRetentionDays, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, shadowMode, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, captureRect, autoVideoBox, videoBoxIntervalSec, visionSalient, visionSalientMaxPer10Min, visionSalientGapSec, visionSalientHoldSec, visionAmbient, visionAmbientSec, visionAmbientAfterWakeSec, visionAmbientMaxPer10Min, goreFastChannel, videoBoxSource, captureRectModelMaxPer10Min, captureRectModelMinIoU, captureRectModelMinArea, captureRectModelMaxArea, captureRectModelAspectMin, captureRectModelAspectMax, captureRectModelHoldSec, captureRectModelAllowClear, captureRectModelHistory, captureRectModelVerifySec, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota, petInterruptOnAsk, petInterruptOnVoice or puzzleTotalWritesPer10Min')
+        throw new Error('nothing to set: pass captureMode, windowCaptureBackend, windowTitle, processName, standalonePort, standaloneToken, intervalMs, changeThreshold, minGapMs, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, textWakeEnabled, textWakeMinScore, textWakeGapSec, textWakeMaxPer10Min, textWakeKinds, textWakeStaticSec, textWakeDedupeSec, textWakeShadow, wakeMergeWhileBusy, changeDrift, changeDriftSec, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, globalMemoryEnabled, globalMemoryAutoWrite, globalMemoryInject, globalMemoryMaxChars, globalMemoryMaxFacts, globalMemoryRecallLimit, globalMemoryRetentionDays, globalMemoryMirrorMode, globalMemoryDigestCards, memoryConsolidate, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, shadowMode, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, captureRect, autoVideoBox, videoBoxIntervalSec, visionSalient, visionSalientMaxPer10Min, visionSalientGapSec, visionSalientHoldSec, visionAmbient, visionAmbientSec, visionAmbientAfterWakeSec, visionAmbientMaxPer10Min, goreFastChannel, videoBoxSource, captureRectModelMaxPer10Min, captureRectModelMinIoU, captureRectModelMinArea, captureRectModelMaxArea, captureRectModelAspectMin, captureRectModelAspectMax, captureRectModelHoldSec, captureRectModelAllowClear, captureRectModelHistory, captureRectModelVerifySec, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota, petInterruptOnAsk, petInterruptOnVoice or puzzleTotalWritesPer10Min')
       }
 
       const editor = ctx.get('configEditor')
@@ -13754,6 +14474,15 @@ export function apply(ctx, rawConfig) {
       // 换了裁剪来源就清掉旧框：heuristic 的框套在 model 模式下没有意义，反之亦然。
       if (changed.includes('videoBoxSource') || changed.includes('autoVideoBox')) resetVideoBox()
       // 巡场是按间隔跑的，配置改了要按新间隔重建，否则要等下一次开表才生效。
+      if (watcher.running && changed.some((key) => key.startsWith('action') || key.startsWith('music'))) {
+        // 支路改了档位或参数：先按新配置重建，旧帧与旧候选一律作废。
+        await stopShadowBranches('settings-changed')
+        if (actionMode() !== 'off' || musicMode() !== 'off') {
+          try { await startShadowBranches() } catch (error) {
+            void appendDecision({ t: Date.now(), kind: 'branch-state', branch: 'both', state: 'failed', error: String(error?.message ?? error).slice(0, 180) })
+          }
+        }
+      }
       if (watcher.running && changed.some((key) => key === 'visionAmbient' || key === 'visionAmbientSec' || key === 'visionAmbientAfterWakeSec' || key === 'visionSalient')) {
         startAmbientLoop()
       }
@@ -14174,8 +14903,9 @@ export function apply(ctx, rawConfig) {
             const response2 = await fetch(`${audioUrl()}/devices`, { signal: AbortSignal.timeout(10000) })
             if (!response2.ok) throw new Error(`audio sidecar answered HTTP ${response2.status}`)
             const payload = await response2.json()
+            const helper = await windowAudioHelperPath()
             const routing = resolveRouting({ ...audioChannels(), devices: payload, windowMode: resolveTarget(config).mode === 'window',
-              windowHelper: Boolean(await windowAudioHelperPath()) })
+              windowHelper: Boolean(helper && await windowAudioDotnetPath()) })
             sendJson(200, { ...payload, routing: { ...routing, line: describeRouting(routing) }, activeRouting: watcher.audioRouting })
           } catch (error) {
             sendJson(500, {
@@ -14553,7 +15283,9 @@ export function apply(ctx, rawConfig) {
   /** What the sampler was started with; a change here needs a fresh start(). */
   const captureSignature = () => {
     const target = resolveTarget(config)
-    return [target.mode, target.backend, target.windowTitle, target.processName, String(target.region || ''), target.mode === 'screen' && readOption(config, 'screenProbeAgent', true) === true, maskWindows().join('+'), lockWindow() ? '1' : '0', autoVideoBox() ? videoBoxIntervalMs() : 0].join('|')
+    // Raw-frame crop and cadence are start options, unlike per-save captureRect.
+    const rawKey = actionRawFrames() ? JSON.stringify([readOption(config, 'captureRect', ''), readOption(config, 'actionFps', 5)]) : ''
+    return [target.mode, target.backend, target.windowTitle, target.processName, String(target.region || ''), target.mode === 'screen' && readOption(config, 'screenProbeAgent', true) === true, maskWindows().join('+'), lockWindow() ? '1' : '0', autoVideoBox() ? videoBoxIntervalMs() : 0, rawKey].join('|')
   }
   let appliedCaptureKey = captureSignature()
   /** The crop string the current anchor belongs to; editing it re-anchors. */

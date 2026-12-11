@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  buildDialogue, buildTimeline, clockOf, filterWindow, framesToCopy, parseJsonl, renderPrompt, summarize,
+  buildDialogue, buildTimeline, clockOf, filterWindow, framesToCopy, parseJsonl, renderPrompt, renderStats, summarize,
 } from '../lib/debrief.js'
 
 const t0 = Date.parse('2026-12-07T21:00:00+08:00')
@@ -49,6 +49,64 @@ test('a reply is paired with the beat that asked for it', () => {
   assert.equal(rows.length, 2)
   assert.deepEqual([rows[0].trigger, rows[0].reason], ['wake', '换镜 48%'])
   assert.equal(rows[1].trigger, 'unmatched')
+})
+
+test('the dialogue keeps the model that answered each beat', () => {
+  const rows = buildDialogue([
+    { t: at(0), kind: 'wake', beatId: 'b-1', model: 'p/one' },
+    { t: at(2), kind: 'reply', beatId: 'b-1', text: '嗯', marker: 'fish', model: 'p/one', delayMs: 2000 },
+  ])
+  assert.equal(rows[0].model, 'p/one')
+})
+
+test('latency is grouped by the model that answered', () => {
+  const decisions = [
+    { t: at(0), kind: 'wake', beatId: 'b-1', model: 'a/one' },
+    { t: at(3), kind: 'reply', beatId: 'b-1', model: 'a/one', marker: 'fish', chars: 10, delayMs: 3000, status: 'accepted' },
+    { t: at(4), kind: 'reply', beatId: 'b-2', model: 'b/two', marker: 'fish', chars: 10, delayMs: 9000, status: 'accepted' },
+    { t: at(5), kind: 'notice-outcome', beatId: 'b-3', model: 'b/two', status: 'model-silent', delayMs: 5000 },
+  ]
+  const stats = summarize({ decisions })
+  // Two denominators: words only, and every model answer including 「无」.
+  assert.equal(stats.replySamples, 2)
+  assert.equal(stats.avgDelayMs, 6000)
+  assert.equal(stats.medianDelayMs, 6000)
+  assert.equal(stats.turnSamples, 3)
+  assert.equal(stats.avgTurnMs, 5667)
+  assert.deepEqual(stats.models, [['b/two', 2], ['a/one', 1]])
+  assert.deepEqual(stats.modelLatency.map((row) => [row.model, row.turns, row.avgMs, row.medianMs]), [
+    ['b/two', 2, 7000, 7000],
+    ['a/one', 1, 3000, 3000],
+  ])
+  assert.equal(stats.modelUnknown, 0)
+})
+
+test('logs older than the model field stay visible instead of being dropped', () => {
+  const stats = summarize({ decisions: [{ t: at(1), kind: 'reply', chars: 5, delayMs: 1000, status: 'accepted' }] })
+  assert.equal(stats.replySamples, 1)
+  assert.equal(stats.turnSamples, 1)
+  assert.deepEqual(stats.models, [])
+  assert.equal(stats.modelUnknown, 1)
+  const table = renderStats(stats)
+  assert.match(table, /模型分布 \| 无（本条日志早于模型字段）/)
+  assert.match(table, /平均回复时延 \| 1000 ms/)
+})
+
+test('the stats table carries sample sizes and per-model latency', () => {
+  const stats = summarize({
+    decisions: [
+      { t: at(0), kind: 'reply', model: 'b/two', marker: 'fish', chars: 10, delayMs: 9000, status: 'accepted' },
+      { t: at(1), kind: 'reply', model: 'b/two', marker: 'fish', chars: 10, delayMs: 5000, status: 'accepted' },
+      { t: at(2), kind: 'wake' },
+      { t: at(3), kind: 'notice-outcome', status: 'model-silent', delayMs: 4000 },
+    ],
+    window: { from: at(0), to: at(60) },
+  })
+  const table = renderStats(stats)
+  assert.match(table, /平均回复时延 \| 7000 ms（中位 7000 \/ P90 8600，n=2 条有正文回复）/)
+  assert.match(table, /平均回合时延 \| 6000 ms（中位 5000，n=3 回合：含静默与过期）/)
+  assert.match(table, /每模型时延 \| b\/two 7000 ms（中位 7000，n=2）/)
+  assert.match(table, /模型分布 \| b\/two 2（另有 1 回合未记录）/)
 })
 
 test('the timeline merges three logs in order and drops records without a time', () => {

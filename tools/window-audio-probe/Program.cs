@@ -10,12 +10,26 @@ internal static class Program
 {
     private const string Usage = "Usage: WindowAudioProbe (--pid <decimal> | --hwnd <0xHEX-or-decimal>) [--interval-ms <250..60000>] [--measurements <positive-count>]";
     private const string PcmUsage = "Usage: WindowAudioProbe --pcm (--hwnd <0xHEX-or-decimal> [--expect-pid <decimal>] | --pid <decimal>)";
+    private const string MusicTapUsage = "Usage: WindowAudioProbe --music-tap (--hwnd <0xHEX-or-decimal> [--expect-pid <decimal>] | --pid <decimal>)";
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
     internal static int Main(string[] args)
     {
-        // Keep the measurement parser and stdout protocol unchanged. Even malformed PCM
-        // invocations never send JSON (or anything else except PCM) to stdout.
+        // Keep the measurement parser and --pcm stdout protocol unchanged. Even malformed
+        // PCM invocations never send JSON (or anything else except PCM) to stdout.
+        // The music tap is a second, independent binary mode (48 kHz stereo s16le); it
+        // must never share one stdout with --pcm, so asking for both is an error.
+        if (args.Contains("--pcm", StringComparer.Ordinal) && args.Contains("--music-tap", StringComparer.Ordinal))
+        {
+            try
+            {
+                Console.Error.WriteLine(JsonSerializer.Serialize(ErrorRow(new ProbeException("arguments",
+                    unchecked((int)0x80070057), $"--pcm and --music-tap have different stdout formats; run two processes. {PcmUsage} {MusicTapUsage}")), JsonOptions));
+            }
+            catch (IOException) { }
+            return 2;
+        }
+        if (args.Contains("--music-tap", StringComparer.Ordinal)) return StartMusicTap(args);
         if (args.Contains("--pcm", StringComparer.Ordinal)) return StartPcm(args);
         Console.OutputEncoding = new UTF8Encoding(false);
         if (args is ["--help"] or ["-h"])
@@ -25,6 +39,8 @@ internal static class Program
             Console.WriteLine("Stdout is newline-delimited JSON with aggregate levels only; no raw audio is recorded or sent.");
             Console.WriteLine(PcmUsage);
             Console.WriteLine("PCM mode requires piped stdout: raw signed little-endian 16-bit mono at 16000 Hz; lifecycle NDJSON goes to stderr.");
+            Console.WriteLine(MusicTapUsage);
+            Console.WriteLine("Music tap mode requires piped stdout: raw signed little-endian 16-bit stereo at 48000 Hz, written packet by packet (no resampling, gain or normalisation); lifecycle NDJSON goes to stderr.");
             return 0;
         }
         if (!TryParse(args, out var options, out var issue))
@@ -84,6 +100,134 @@ internal static class Program
         Console.CancelKeyPress += cancel;
         try { return RunPcm(options, stop.Token, pipes, Status); }
         finally { Console.CancelKeyPress -= cancel; }
+    }
+
+    private static int StartMusicTap(string[] args)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            try
+            {
+                Console.Error.WriteLine(JsonSerializer.Serialize(ErrorRow(new ProbeException("platform",
+                    unchecked((int)0x80070032), "WASAPI process loopback requires Windows.")), JsonOptions));
+            }
+            catch (IOException) { }
+            return 1;
+        }
+        return StartMusicTapOnWindows(args);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static int StartMusicTapOnWindows(string[] args)
+    {
+        // One 20 ms block of 48 kHz stereo per write keeps backpressure granularity
+        // equal to the 16 kHz path without touching it.
+        var pipes = new PcmPipes(MusicTapEncoder.BlockBytes);
+        try { pipes.ConfigureStatus(); }
+        catch (ParentPipeClosedException) { return 0; }
+        catch (ProbeException) { return 1; }
+        void Status(object row)
+        {
+            if (!pipes.TryWriteStatus(JsonSerializer.Serialize(row, JsonOptions))) throw new ParentPipeClosedException();
+        }
+        if (!TryParseMusicTap(args, out var options, out var issue))
+        {
+            try { Status(ErrorRow(new ProbeException("arguments", unchecked((int)0x80070057), $"{issue} {MusicTapUsage}"))); }
+            catch (ParentPipeClosedException) { }
+            return 2;
+        }
+        using var stop = new CancellationTokenSource();
+        ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
+        Console.CancelKeyPress += cancel;
+        try { return RunMusicTap(options, stop.Token, pipes, Status); }
+        finally { Console.CancelKeyPress -= cancel; }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static int RunMusicTap(Options options, CancellationToken stop, PcmPipes pipes, Action<object> status)
+    {
+        Target? target = null;
+        Totals totals = new();
+        bool comInitialized = false;
+        void CheckRunning()
+        {
+            stop.ThrowIfCancellationRequested();
+            if (!pipes.ParentConnected()) throw new ParentPipeClosedException();
+            if (target is not null && TargetEndRow(target, totals) is { } row) throw new TargetEndedException(row);
+        }
+
+        try
+        {
+            pipes.ConfigureAudio();
+            CheckRunning();
+            target = Target.Open(options);
+            CheckRunning();
+            ProbeException.Check(NativeMethods.CoInitializeEx(0, 0), "CoInitializeEx"); // COINIT_MULTITHREADED
+            comInitialized = true;
+            using var session = ProcessLoopback.Open(target.Info.Pid!.Value, stop, CheckRunning);
+            var encoder = new MusicTapEncoder();
+            CheckRunning();
+            session.Start();
+            CheckRunning();
+            // The consumer must not assume a format: the tap announces its own.
+            status(new
+            {
+                type = "ready", mode = "music-tap", hr = "0x00000000", target = target.Info, includeProcessTree = true,
+                osVersion = Environment.OSVersion.Version.ToString(),
+                format = new { encoding = "pcm_s16le", sampleRate = MusicTapEncoder.SampleRate,
+                    channels = MusicTapEncoder.Channels, bitsPerSample = MusicTapEncoder.BitsPerSample }
+            });
+
+            WaitHandle[] handles = [stop.WaitHandle, target.ExitSignal, session.SamplesReady];
+            while (true)
+            {
+                WaitHandle.WaitAny(handles, 50);
+                CheckRunning();
+                while (session.ReadPacket(encoder.Encode, out uint frames))
+                {
+                    totals.Packets++;
+                    totals.Frames += frames;
+                    pipes.WriteAudio(encoder.Packet, CheckRunning);
+                    CheckRunning();
+                }
+            }
+        }
+        catch (ParentPipeClosedException)
+        {
+            End(StoppedRow("parent-pipe-closed", target?.Info, totals));
+            return 0;
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            End(StoppedRow("interrupted", target?.Info, totals));
+            return 0;
+        }
+        catch (TargetEndedException ex)
+        {
+            End(ex.Row);
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            if (target is not null && TargetEndRow(target, totals) is { } row)
+            {
+                End(row);
+                return 0;
+            }
+            End(ErrorRow(ex, target?.Info, options));
+            return 1;
+        }
+        finally
+        {
+            if (comInitialized) NativeMethods.CoUninitialize();
+            target?.Dispose();
+        }
+
+        void End(object row)
+        {
+            try { status(row); }
+            catch (ParentPipeClosedException) { }
+        }
     }
 
     [SupportedOSPlatform("windows")]
@@ -368,6 +512,50 @@ internal static class Program
                 return false;
             }
             if (flag == "--pcm") continue;
+            if (++i >= args.Length)
+            {
+                issue = $"Missing value for {flag}.";
+                return false;
+            }
+            string value = args[i];
+            switch (flag)
+            {
+                case "--pid" when TryPid(value, out uint pid):
+                    options = options with { Pid = pid };
+                    break;
+                case "--hwnd" when TryHwnd(value, out nint hwnd):
+                    options = options with { Hwnd = hwnd };
+                    break;
+                case "--expect-pid" when TryPid(value, out uint expected):
+                    options = options with { ExpectedPid = expected };
+                    break;
+                default:
+                    issue = $"Unknown option or invalid value for {flag}.";
+                    return false;
+            }
+        }
+        if (options.ExpectedPid.HasValue && options.Hwnd == 0)
+        {
+            issue = "--expect-pid requires --hwnd.";
+            return false;
+        }
+        return options.Pid.HasValue ^ (options.Hwnd != 0);
+    }
+
+    private static bool TryParseMusicTap(string[] args, out Options options, out string issue)
+    {
+        options = new Options(null, 0, 1000, null);
+        issue = "Choose exactly one target with --pid or --hwnd.";
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < args.Length; ++i)
+        {
+            string flag = args[i];
+            if (!seen.Add(flag))
+            {
+                issue = $"Repeated option: {flag}.";
+                return false;
+            }
+            if (flag == "--music-tap") continue;
             if (++i >= args.Length)
             {
                 issue = $"Missing value for {flag}.";

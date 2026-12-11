@@ -34,8 +34,9 @@ class WindowPcmStream:
     Python is killed) and detects broken output pipes too.
     """
 
-    def __init__(self, helper, hwnd, pid, on_failure):
+    def __init__(self, helper, hwnd, pid, on_failure, dotnet=None):
         self.helper = helper
+        self.dotnet = dotnet or "dotnet"
         self.hwnd = hwnd
         self.pid = pid
         self.on_failure = on_failure
@@ -61,12 +62,14 @@ class WindowPcmStream:
                 raise RuntimeError("window audio helper is not configured by the Host")
             try:
                 child = subprocess.Popen(
-                    ["dotnet", self.helper, "--pcm", "--hwnd", self.hwnd, "--expect-pid", str(self.pid)],
+                    [self.dotnet, self.helper, "--pcm", "--hwnd", self.hwnd, "--expect-pid", str(self.pid)],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     close_fds=True, bufsize=0, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except OSError as error:
-                raise RuntimeError(f"cannot launch window audio helper: {error}") from error
+                raise RuntimeError(
+                    f"cannot launch window audio helper with {self.dotnet!r}: {error}"
+                ) from error
             self._child = child
             for reader in (self._drain_status, self._drain_pcm):
                 thread = threading.Thread(target=reader, args=(child,), daemon=True, name=reader.__name__)

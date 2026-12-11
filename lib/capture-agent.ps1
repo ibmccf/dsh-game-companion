@@ -26,7 +26,22 @@
 # both sides of the pixel copy. It does not require that window to be foreground:
 # whatever covers it is captured along with it.
 # Explicit desktop/region capture intentionally has no window provenance.
-param([Parameter(Mandatory = $true)][string]$StateFile)
+#
+# Optional raw-frame ring for the action branch:
+# -RawFrameDir turns it on; with no directory the sampler does exactly the old work.
+# On each due tick the already-grabbed surface is written as one small JPEG
+# (quality 60, longest edge -RawFrameMaxW) before the host's change filter runs:
+#   {"type":"rawframe","seq":17,"ms":184000,"w":320,"h":180,"path":"...","cropRev":2,"streamId":"0x1A2B"}
+#   {"type":"rawframe-error","error":"...","seq":17}
+# The ring holds -RawFrameKeepSec seconds; a late frame carries "gapMs" for the
+# time it could not cover. A raw-frame failure never stops the sampling loop.
+param(
+    [Parameter(Mandatory = $true)][string]$StateFile,
+    [string]$RawFrameDir = '',
+    [int]$RawFrameFps = 5,
+    [int]$RawFrameMaxW = 320,
+    [int]$RawFrameKeepSec = 6
+)
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -797,11 +812,125 @@ $state = @{
     frames = 0; startedAt = 0; previous = $null; previous2 = $null; lastDiff = 0.0
     surface = $null; sampleId = 0; announced = ''
     videoBoxIntervalMs = 0; nextVideoBoxAt = 0
+    raw = $null
 }
 
 function Emit($obj) {
     $stdout.WriteLine(($obj | ConvertTo-Json -Compress))
     $stdout.Flush()
+}
+
+# ---- Optional raw low-res frame ring (contract §3.1) ------------------------
+# Everything here is dormant unless -RawFrameDir is a non-empty path: the
+# sampling loop then only pays one boolean test per tick. Frames come from the
+# already-grabbed surface, so they describe exactly the same capture rect as the
+# change statistics and never wait for the host's change decision.
+$script:rawEnabled = ($null -ne $RawFrameDir) -and ($RawFrameDir.Trim().Length -gt 0)
+$script:rawFps = [math]::Max(1, [math]::Min(10, [int]$RawFrameFps))
+$script:rawMaxW = [math]::Max(128, [math]::Min(480, [int]$RawFrameMaxW))
+$script:rawKeepSec = [math]::Max(2, [math]::Min(60, [int]$RawFrameKeepSec))
+$script:rawTmpDir = Join-Path $env:TEMP ('dsh-gc-raw-' + $PID)
+$state.raw = @{
+    ok = (-not $script:rawEnabled); dir = ''; encoder = $null; encoderParams = $null
+    seq = 0; frames = 0; errors = 0; lastMs = [long]0; lastAttemptMs = [long]0; nextDueMs = [long]0
+    intervalMs = 0.0; keep = 0; cropRev = 0; streamId = ''
+}
+
+function Initialize-RawFrames {
+    if (-not $script:rawEnabled) { return }
+    $raw = $state.raw
+    $raw.seq = 0; $raw.frames = 0; $raw.errors = 0
+    $raw.lastMs = [long]0; $raw.lastAttemptMs = [long]0; $raw.nextDueMs = [long]0
+    $raw.intervalMs = 1000.0 / [math]::Max(1, $script:rawFps)
+    $raw.keep = [int][math]::Ceiling($script:rawFps * $script:rawKeepSec) + 2
+    $raw.cropRev = 0
+    $raw.streamId = ''
+    try {
+        $full = [System.IO.Path]::GetFullPath($RawFrameDir)
+        if (-not (Test-Path -LiteralPath $full)) { New-Item -ItemType Directory -Force -Path $full | Out-Null }
+        # A new start is a new epoch: never let an earlier session's frames pose as
+        # current evidence.
+        Get-ChildItem -LiteralPath $full -Filter 'raw-*.jpg' -File -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path -LiteralPath $script:rawTmpDir)) { New-Item -ItemType Directory -Force -Path $script:rawTmpDir | Out-Null }
+        $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() |
+            Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+        if ($null -eq $codec) { throw 'no JPEG encoder is available' }
+        $params = New-Object System.Drawing.Imaging.EncoderParameters 1
+        $params.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter -ArgumentList ([System.Drawing.Imaging.Encoder]::Quality), ([long]60)
+        $raw.encoder = $codec
+        $raw.encoderParams = $params
+        $raw.dir = $full
+        $raw.ok = $true
+    } catch {
+        $raw.ok = $false
+        $raw.dir = ''
+        $raw.encoder = $null
+        $raw.encoderParams = $null
+        Emit @{ ev = 'rawframe-error'; type = 'rawframe-error'; seq = 0; error = ('ring setup failed: ' + $_.Exception.Message) }
+    }
+}
+
+# Write one JPEG from the retained surface when a raw-frame slot is due.
+# Returns nothing; failures become a single rawframe-error line and never throw
+# into the sampling loop.
+function Write-RawFrame {
+    if (-not $script:rawEnabled) { return }
+    $raw = $state.raw
+    if ($null -eq $raw -or -not $raw.ok) { return }
+    $surface = $state.surface
+    if ($null -eq $surface) { return }
+    $now = [long]$sampleClock.ElapsedMilliseconds
+    # Slot pacing instead of "last + interval": the sampler tick (1000/fps) rarely
+    # divides the raw interval, so a naive test would halve the requested rate.
+    if ($raw.nextDueMs -gt 0 -and $now -lt $raw.nextDueMs) { return }
+    $slot = [long][math]::Round($raw.intervalMs)
+    if ($raw.nextDueMs -le 0) { $raw.nextDueMs = $now + $slot }
+    else {
+        $raw.nextDueMs += $slot
+        # A long stall must not produce a catch-up burst of near-identical frames.
+        if ($raw.nextDueMs -le $now) { $raw.nextDueMs = $now + $slot }
+    }
+    $raw.lastAttemptMs = $now
+    $seq = $raw.seq + 1
+    $name = 'raw-' + $seq.ToString('D6')
+    $jpeg = Join-Path $raw.dir ($name + '.jpg')
+    $png = Join-Path $script:rawTmpDir ($name + '.png')
+    $w = 0; $h = 0
+    try {
+        $target = $surface.target
+        if (-not [Grabber]::SavePngRect($png, 0, 0, [int]$target.W, [int]$target.H, $script:rawMaxW, [ref]$w, [ref]$h)) {
+            throw 'cannot copy the sampled surface into a raw frame'
+        }
+        $image = [System.Drawing.Image]::FromFile($png)
+        try { $image.Save($jpeg, $raw.encoder, $raw.encoderParams) } finally { $image.Dispose() }
+        Remove-Item -LiteralPath $png -Force -ErrorAction SilentlyContinue
+        $raw.seq = $seq
+        $raw.frames += 1
+        $ms = [long]$sampleClock.ElapsedMilliseconds
+        $hwnd = [long]$target.Hwnd
+        $stream = if ($raw.streamId) { [string]$raw.streamId } elseif ($hwnd -gt 0) { '0x' + $hwnd.ToString('X') } else { '0x0' }
+        $message = @{
+            ev = 'rawframe'; type = 'rawframe'; seq = $seq; ms = $ms; w = $w; h = $h; path = $jpeg
+            cropRev = [int]$raw.cropRev; streamId = $stream
+        }
+        if ($raw.lastMs -gt 0) {
+            $slot = [long][math]::Round($raw.intervalMs)
+            $gap = $ms - $raw.lastMs - $slot
+            if ($gap -gt [long][math]::Round($slot / 2)) { $message.gapMs = $gap }
+        }
+        $raw.lastMs = $ms
+        Emit $message
+        $drop = $seq - $raw.keep
+        if ($drop -ge 1) {
+            $old = Join-Path $raw.dir ('raw-' + $drop.ToString('D6') + '.jpg')
+            Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+        }
+    } catch {
+        Remove-Item -LiteralPath $png -Force -ErrorAction SilentlyContinue
+        $raw.errors += 1
+        try { Emit @{ ev = 'rawframe-error'; type = 'rawframe-error'; seq = $seq; error = $_.Exception.Message } } catch { }
+    }
 }
 
 function With-Provenance($obj) {
@@ -975,6 +1104,9 @@ while ($true) {
         try {
             switch ($command.cmd) {
                 'exit' {
+                    if ($script:rawEnabled -and (Test-Path -LiteralPath $script:rawTmpDir)) {
+                        Remove-Item -LiteralPath $script:rawTmpDir -Recurse -Force -ErrorAction SilentlyContinue
+                    }
                     Emit @{ ev = 'bye'; id = $id }
                     exit 0
                 }
@@ -1009,6 +1141,11 @@ while ($true) {
                     $frameInterval = 1000.0 / $state.fps
                     $state.frames = 0; $state.lastDiff = 0.0
                     $state.startedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                    if ($script:rawEnabled) {
+                        Initialize-RawFrames
+                        $state.raw.cropRev = if ($null -ne $command.cropRev) { [int]$command.cropRev } else { 0 }
+                        $state.raw.streamId = if ($command.streamId) { [string]$command.streamId } else { '' }
+                    }
                     $content = 0
                     if (Take-Sample) {
                         $state.previous = [Grabber]::GridFromSurface($state.gridW, $state.gridH)
@@ -1115,6 +1252,7 @@ while ($true) {
             $nextSampleAt = $sampleClock.ElapsedMilliseconds + $frameInterval
             $startedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
             if (Take-Sample) {
+                if ($script:rawEnabled) { Write-RawFrame }
                 $grid = [Grabber]::GridFromSurface($state.gridW, $state.gridH)
                 if ($null -eq $state.previous) {
                     # First sample after a re-bind ('start', 'target_changed', 'idle'):

@@ -14,7 +14,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { DEBRIEF_TEMPLATE, buildDialogue, buildTimeline, clockOf, filterWindow, framesToCopy, parseJsonl, renderPrompt, summarize } from '../lib/debrief.js'
+import { DEBRIEF_TEMPLATE, buildDialogue, buildTimeline, clockOf, filterWindow, framesToCopy, parseJsonl, renderPrompt, renderStats, summarize } from '../lib/debrief.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const plugin = resolve(here, '..')
@@ -86,7 +86,7 @@ const csv = (rows, columns) => [columns.join(','), ...rows.map((row) => columns.
   return /[",\n]/.test(value) ? '"' + value.replaceAll('"', '""') + '"' : value
 }).join(','))].join('\n') + '\n'
 write('timeline.csv', csv(timeline, ['time', 'type', 'ref', 'text']))
-write('dialogue.csv', csv(dialogue, ['time', 'trigger', 'beatId', 'text', 'chars', 'marker', 'tag', 'shortened', 'delayMs', 'status', 'reason']))
+write('dialogue.csv', csv(dialogue, ['time', 'trigger', 'beatId', 'model', 'text', 'chars', 'marker', 'tag', 'shortened', 'delayMs', 'status', 'reason']))
 
 const wanted = framesToCopy(evidence, { max: maxFrames })
 const frameRows = []
@@ -115,20 +115,7 @@ const files = [
   '- data/stats.json — 本次口径统计',
 ].join('\n')
 
-const statsBlock = [
-  '| 项 | 数值 |', '| --- | --- |',
-  '| 窗口 | ' + stats.window.start + ' – ' + stats.window.end + ' |',
-  '| 决策 | ' + stats.decisions + ' |',
-  '| 唤醒 / 吐槽 | ' + stats.wakes + ' / ' + stats.banters + ' |',
-  '| 回复（鱼/谜） | ' + stats.replies + '（' + stats.fish + '/' + stats.puzzle + '） |',
-  '| 静默 | ' + stats.silences + '（分母：' + stats.wakes + ' 次唤醒） |',
-  '| 截断 | ' + stats.shortened + '（分母：' + stats.replies + ' 条回复） |',
-  '| OCR / ASR | ' + stats.ocr + ' / ' + stats.asr + ' |',
-  '| 帧 | ' + stats.frames + '（证据引用去重） |',
-  '| 平均字数 / 最长 | ' + stats.avgChars + ' / ' + stats.maxChars + ' |',
-  '| 平均时延 | ' + stats.avgDelayMs + ' ms |',
-  '| 标签分布 | ' + (stats.tags.length === 0 ? '无' : stats.tags.map(([key, count]) => key + ' ' + count).join('、')) + ' |',
-].join('\n')
+const statsBlock = renderStats(stats)
 
 const session = [
   '| 项 | 值 |', '| --- | --- |',

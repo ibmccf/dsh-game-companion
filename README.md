@@ -10,7 +10,7 @@
 - **有记忆**：谁是谁、发生过什么、还有什么没解开，每段剧情都记得住。
 - **能复盘**：一句命令把一局陪看导出成可回看的 HTML 时间线 + 采样帧 + 语音转写。
 
-> 目前仅支持 **Windows**。导航：[详细说明](docs/DETAIL.md) · [安装 OCR/ASR 侧车](docs/INSTALL.md) · [音频通道](docs/AUDIO-CHANNELS.md)
+> 目前仅支持 **Windows**。导航：[详细说明](docs/DETAIL.md) · [安装 OCR/ASR 侧车](docs/INSTALL.md) · [音频通道](docs/AUDIO-CHANNELS.md) · [影子支路（实验）](docs/SHADOW-BRANCHES.zh-CN.md)
 
 ---
 
@@ -309,8 +309,11 @@
 
 - 所有事件（`motion` / `ocr` / `speech` / `sound`，解谜模式下还有 `clue`）进同一个环形队列，`game_events` 按时间戳读，
   判断「刚刚发生了什么」只需一次调用。
-- 决策日志 `logs/decisions-YYYY-MM-DD.jsonl` 记录每次唤醒/回复的输入、字数、是否附图、记忆长度；
+- 决策日志 `logs/decisions-YYYY-MM-DD.jsonl` 记录每次唤醒/回复的输入、字数、是否附图、记忆长度，
+  以及 `model`（这次唤醒由哪个会话模型回答）和 `delayMs`（收到通知到回复完成，含排队）；
   语音日志 `logs/speech-YYYY-MM-DD.jsonl` 记录逐句转写。
+- `game_debrief` / `tools/review-pack.mjs` 会在任务书里给出「平均回复时延（中位 / P90，只算有正文的回复）」
+  「平均回合时延（含「无」的静默回合）」和按 `model` 分组的时延；`data/stats.json` 里是同一份 `modelLatency`。
 - `tools/debrief.mjs` 把一局会话变成复盘包：
 
 ```bash

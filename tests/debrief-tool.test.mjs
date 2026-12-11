@@ -16,6 +16,31 @@ test('the plugin exposes game_debrief and reads the data layer', () => {
   assert.match(source, /renderPrompt\(template, \{ session, files, stats: statsBlock \}\)/)
 })
 
+test('every automatic answer records the model that produced it', () => {
+  // The label is read from the session that received the notice, never guessed.
+  assert.match(source, /const notifyModelLabel = \(\) => modelLabelOf\(watcher\.notifyAgent\)/)
+  assert.match(source, /model: modelLabelOf\(agent\) \}/)
+  assert.match(source, /const notice = \{ messageId, token/)
+  // Wake, silent answer and text answer all carry it, so latency can be grouped.
+  assert.match(source, /kind: 'wake',\n        beatId,\n        \/\/ The model that will answer this beat/)
+  assert.match(source, /model: receipt\.model \|\| '', delayMs: Date\.now\(\) - receipt\.sourceAt/)
+  assert.match(source, /model: receipt\.model \|\| '',\n      delayMs: Date\.now\(\) - receipt\.sourceAt,/)
+})
+
+test('tool and CLI build the stats table from one function', () => {
+  assert.match(source, /const statsBlock = renderStats\(stats\)/)
+  assert.match(source, /import \{[^}]*renderStats[^}]*\} from '\.\/lib\/debrief\.js'/)
+  const cli = readFileSync(join(here, '..', 'tools', 'review-pack.mjs'), 'utf8')
+  assert.match(cli, /const statsBlock = renderStats\(stats\)/)
+  assert.match(cli, /'dialogue\.csv', csv\(dialogue, \['time', 'trigger', 'beatId', 'model'/)
+})
+
+test('the task sheet asks for latency and model per model', () => {
+  assert.match(sheet, /回复处理时间/)
+  assert.match(sheet, /按模型分组/)
+  assert.match(sheet, /含「无」的回合/)
+})
+
 test('the tool is read-only with respect to capture', () => {
   const start = source.indexOf("name: 'game_debrief'")
   const end = source.indexOf("name: 'game_events'", start)

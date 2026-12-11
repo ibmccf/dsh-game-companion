@@ -31,7 +31,9 @@ window.__ModuleLoader__.load({
         audioRouting: '音频通道',
         audioRoutingHint: '选择画面来源不会自动隔离声音。未配置时不采集；首次保存音频设置会应用下方开关（预选启用桌面回环，游戏和玩家麦克风预选关闭）。',
         audioGame: '游戏音频',
-        audioGameHint: '可跟随实际匹配的盯屏窗口，或在 Windows 音量混合器中把游戏单独输出到虚拟线缆（如 CABLE Input），再选录音端（CABLE Output）。启用并确认后才会作为剧情素材；更换音源或关闭通道会清除确认和授权。游戏音源不可用时不会改用桌面混音。',
+        audioGameHint: '可跟随实际匹配的盯屏窗口，或在 Windows 音量混合器中把游戏单独输出到虚拟线缆（如 CABLE Input），再选录音端（CABLE Output）。启用并确认后才会作为剧情素材；更换音源或关闭通道会清除确认和授权。游戏音源不可用时不会自动改用桌面混音——需要桌面顶上时，打开它自己的「作为剧情依据」开关。',
+        audioStory: '作为剧情依据',
+        audioStoryHint: '三个通道各自决定：这一路的转写算不算剧情。默认只有游戏通道开。游戏通道不可用（网页版游戏、没装虚拟线缆、窗口回环绑不上）时，可以打开桌面回环——它会连同桌面上的所有声音一起被当成剧情，由你确认这一路确实装着这款游戏。玩家麦克风打开后，你自己的话也会进剧情。每一句进事件时都会标好来源（游戏/桌面/玩家）。',
         audioGameSource: '音源',
         audioGameChoose: '选择游戏音源',
         audioGameSetup: '可选跟随盯屏窗口或专用输入（如 CABLE Output）；不要用麦克风代替。',
@@ -113,7 +115,9 @@ window.__ModuleLoader__.load({
         audioRouting: 'Audio channels',
         audioRoutingHint: 'Choosing what to watch does not isolate audio automatically. A new setup does not capture audio before the first audio save, which applies the switches below. Desktop loopback is preselected on; game and player microphone are off.',
         audioGame: 'Game audio',
-        audioGameHint: 'Follow the matched Watch window, or route only the game to a virtual cable in Windows Volume Mixer (e.g. CABLE Input) and select its recording endpoint (CABLE Output). Enable and confirm it to use the audio as story material. Changing the source or turning the channel off clears confirmation and permission. An unavailable game source never falls back to the desktop mix.',
+        audioGameHint: 'Follow the matched Watch window, or route only the game to a virtual cable in Windows Volume Mixer (e.g. CABLE Input) and select its recording endpoint (CABLE Output). Enable and confirm it to use the audio as story material. Changing the source or turning the channel off clears confirmation and permission. An unavailable game source never falls back to the desktop mix on its own — turn on that channel\'s "story material" switch instead.',
+        audioStory: 'Use as story material',
+        audioStoryHint: 'Per channel: does this transcript count as story? Only the game channel is on by default. When the game channel is unavailable (browser game, no virtual cable, window loopback cannot bind), turn on desktop loopback — everything on the desktop is treated as story then, so you are declaring that this mix really carries the game. Turning on the player microphone also puts your own words into the story. Every line is tagged with its source (game/desktop/player).',
         audioGameSource: 'Source',
         audioGameChoose: 'Select a game audio source',
         audioGameSetup: 'Choose the Watch window or a dedicated input (e.g. CABLE Output). Do not use a microphone instead.',
@@ -206,18 +210,24 @@ window.__ModuleLoader__.load({
      * replies at a much longer length than the Host allowed).
      */
     FIELDS.push('silentReviewEnabled')
+    FIELDS.push('memoryConsolidate')
     FIELDS.push('toneEnabled', 'toneStrength', 'toneGuardSpans', 'toneGuardSerious')
     // The semantic group writes through the same save path as every other row.
     FIELDS.push('semanticEnabled', 'semanticShadow', 'semanticDedup', 'semanticDedupThreshold', 'semanticDedupWindowSec', 'semanticRecall', 'semanticRecallThreshold', 'semanticRecallTopN', 'semanticRecallBudget', 'semanticModelPath', 'semanticTimeoutMs', 'semanticServicePort')
     // 主体被破坏的主动唤醒、定时巡场、血腥快通道
     FIELDS.push('visionSalient', 'visionSalientMaxPer10Min', 'visionSalientGapSec', 'visionSalientHoldSec')
     FIELDS.push('visionAmbient', 'visionAmbientSec', 'visionAmbientAfterWakeSec', 'visionAmbientMaxPer10Min', 'goreFastChannel')
+    // 两条影子支路（2026-12-11）：默认 off，开关与数值都走同一保存路径。
+    FIELDS.push('actionMode', 'actionModel', 'actionFps', 'actionWindowMs', 'actionStrideMs', 'actionRetainDebugFrames')
+    FIELDS.push('musicMode', 'musicModel', 'musicWindowMs', 'musicStrideMs', 'musicMinScore')
     // 裁剪框来源与模型写入的约束
     FIELDS.push('videoBoxSource', 'captureRectModelMaxPer10Min', 'captureRectModelMinIoU', 'captureRectModelMinArea', 'captureRectModelMaxArea')
     FIELDS.push('captureRectModelAspectMin', 'captureRectModelAspectMax', 'captureRectModelHoldSec', 'captureRectModelAllowClear')
     // 鱼你一起：脚本（默认开）、语气词和严格标签（默认关）。
     FIELDS.push('fishWithUScript', 'fishWithUTone')
     FIELDS.push('fishWithURequireTag')
+    // 裁切/排队交给桌宠自己做（鱼你一起）。
+    FIELDS.push('petDelegateToPet')
     FIELDS.push('captureRectModelHistory', 'captureRectModelVerifySec')
     FIELDS.push('asrQwenDevice', 'asrQwenModelPath', 'asrQwenPython')
 
@@ -270,6 +280,8 @@ window.__ModuleLoader__.load({
           ...(deviceName ? { deviceName } : {}),
           ...(channel === 'game' ? { confirmed: enabled && (!!deviceName || isWindowAudioRoute(channel, source)) && row?.confirmed === true } : {}),
           allowCloud: enabled && row?.allowCloud === true,
+          // 剧情依据：默认只有游戏通道开；旧配置没有这个键，按通道默认值补。
+          story: typeof row?.story === 'boolean' ? row.story : channel === 'game',
           ...(typeof row?.weight === 'number' && Number.isFinite(row.weight) ? { weight: row.weight } : {}),
         }
       })
@@ -681,6 +693,8 @@ window.__ModuleLoader__.load({
         group('采样间隔与变化识别', '采样间隔（毫秒）|存帧最小间隔（毫秒）|变化阈值（%）|局部突变也唤醒|面积变化也唤醒', { advanced: true }),
         group('字幕精度与缓冲', '一次读几帧|对话带缓冲|重复静音阈值', { advanced: true, requires: '开启文字识别（OCR）。' }),
         group('非文字画面', '小 VLM 描述|小 VLM 主动唤醒|小 VLM 巡场|血腥/闪光快通道', { advanced: true }),
+        // 两条影子支路（2026-12-11）：默认关，所以放在高级项里。
+        group('影子支路（实验）', '动作候选支路（实验）|动作调试帧|音乐描述支路（实验）', { advanced: true }),
       ],
       '声音与转写': [
         group('声音来源', 'audioRouting|audioGame|audioDesktop|audioPlayer'),
@@ -688,12 +702,12 @@ window.__ModuleLoader__.load({
         group('模型与转写精度', '运行设备|模型路径|asrQwenDevice|asrQwenModelPath|asrQwenPython|按视频保存热词|转写置信度|静音判定|响度阈值（dB）|情绪打标|声音事件|编造过滤', { advanced: true, requires: '开启语音转写（ASR）。' }),
       ],
       '提醒与桌宠': [
-        group('提醒频率', '变化时主动提醒|最短提醒间隔（秒）|不限提醒条数（实时模式）|每 10 分钟提醒上限（条）|台词/线索也提醒|silentReviewEnabled'),
+        group('提醒频率', '变化时主动提醒|最短提醒间隔（秒）|不限提醒条数（实时模式）|每 10 分钟提醒上限（条）|台词/线索也提醒|silentReviewEnabled|memoryConsolidate'),
         group('回复风格', '唤醒提示词|自定义唤醒指令', { requires: '开启「变化时主动提醒」。' }),
         group('语音唤醒与回声', '疑问 / 惊讶 / 自问自答的权重|这类事件可插队|回声过滤（自己的声音）'),
         group('提示词预览与唤醒细节', '实际发送的提示词|文本唤醒的节奏|唤醒时附带画面|带上多少语音|复用专用盯屏对话|全局影子运行', { advanced: true, requires: '开启「变化时主动提醒」。' }),
         group('桌宠与吐槽', '显示在哪|念出来|聊天回复也上桌宠|严格动作标签|人味（实验）|掰多少|语气词禁区|吐槽模式|吐槽间隔（秒）|事实吐槽间隔（秒）|节奏|什么时候开口', { requires: '选择一个桌宠后端。' }),
-        group('气泡与桌宠连接', '宠物名称|显示时长（毫秒）|气泡字数上限|长回复拆条|只发有料的|配合动作|附带画面|后端地址|独立桌宠端口|配对令牌|脚本|语气词|连接与测试', { advanced: true, requires: '选择一个桌宠后端。' }),
+        group('气泡与桌宠连接', '宠物名称|显示时长（毫秒）|气泡字数上限|长回复拆条|裁切与排队交给桌宠（鱼你一起）|只发有料的|配合动作|附带画面|后端地址|独立桌宠端口|配对令牌|脚本|语气词|连接与测试', { advanced: true, requires: '选择一个桌宠后端。' }),
         group('吐槽触发与指令', 'HUD 区域|影子验证|开腔门槛|取词窗口（秒）|自定义吐槽指令|吐槽指令', { advanced: true, requires: '选择一个桌宠后端。' }),
       ],
       '记忆与回看': [
@@ -741,6 +755,7 @@ window.__ModuleLoader__.load({
     requires('吐槽指令', '选择按台词吐槽，并开启「自定义吐槽指令」。')
     requires('独立桌宠端口|配对令牌|连接与测试', '将桌宠显示位置设为「独立桌宠」或「鱼你一起」。')
     requires('脚本|语气词|严格动作标签', '将桌宠显示位置设为「鱼你一起」。')
+    requires('裁切与排队交给桌宠（鱼你一起）', '将桌宠显示位置设为「鱼你一起」。')
     requires('后端地址', '选择 dsh-pet 或 Webhook 桌宠后端。')
     requires('掰多少', '先打开「人味（实验）」。')
     requires('本档保留', '选择 15、30 或 60 分钟的保留档位。')
@@ -1679,6 +1694,11 @@ window.__ModuleLoader__.load({
         h(Toggle, { label: t('audioEnable'), accessibleLabel: `${label} · ${t('audioEnable')}`, checked: row.enabled,
           disabled: disabled || (isGame && !hasSource && !row.enabled),
           onChange: enabled => onChange(row.channel, enabled ? { enabled } : { enabled, confirmed: false, allowCloud: false }) }),
+        // 剧情依据：这一路转写能不能进剧情（唤醒、吐槽、线索、记忆）。
+        // 游戏通道默认开，桌面与麦克风默认关——由玩家承担「这一路确实装着游戏」的判断。
+        h(Toggle, { label: t('audioStory'), accessibleLabel: `${label} · ${t('audioStory')}`, checked: row.story === true,
+          disabled,
+          onChange: story => onChange(row.channel, { story }) }),
         h('select', {
           'aria-label': `${label} · ${t(isGame ? 'audioGameSource' : 'audioDevice')}`, value: selected, disabled,
           'aria-describedby': windowSelected ? [windowScopeId, ...(windowPrerequisite ? [windowPrerequisiteId] : [])].join(' ') : undefined,
@@ -2445,6 +2465,104 @@ window.__ModuleLoader__.load({
             disabled,
             onChange: (on) => update('goreFastChannel', on),
           })),
+        // 两条影子支路（2026-12-11 计划）：默认关。影子档只写决策日志，
+        // 既不唤醒也不占提醒配额；辅助档只允许附加到已经要发的那一条。
+        h(Row, { label: '动作候选支路（实验）', hint: '在「画面变了」之外再补一条「像不像一个动作」：连续低清帧 + 同位置前后帧对照。关闭时不起进程、不申请任何帧。' },
+          h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 150px' } }, '档位',
+              h('select', {
+                value: ['shadow', 'assist'].includes(draft.values.actionMode) ? draft.values.actionMode : 'off',
+                disabled,
+                onChange: (event) => update('actionMode', event.target.value),
+                style: inputStyle(disabled),
+              }, [
+                { value: 'off', label: '关闭' },
+                { value: 'shadow', label: '影子（只记日志）' },
+                { value: 'assist', label: '辅助（附加到已有提醒）' },
+              ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 150px' } }, '模型',
+              h('select', {
+                value: ['movinet_a0', 'movinet_a2'].includes(draft.values.actionModel) ? draft.values.actionModel : 'baseline',
+                disabled,
+                onChange: (event) => update('actionModel', event.target.value),
+                style: inputStyle(disabled),
+              }, [
+                { value: 'baseline', label: '无模型基线（局部差分）' },
+                { value: 'movinet_a0', label: 'MoViNet-A0（流式）' },
+                { value: 'movinet_a2', label: 'MoViNet-A2（流式）' },
+              ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 110px' } }, '每秒帧数',
+              h('input', {
+                type: 'number', min: 1, max: 10, step: 1, disabled,
+                value: String(draft.values.actionFps ?? 5),
+                onChange: (event) => update('actionFps', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 120px' } }, '窗长（毫秒）',
+              h('input', {
+                type: 'number', min: 2000, max: 6000, step: 500, disabled,
+                value: String(draft.values.actionWindowMs ?? 3000),
+                onChange: (event) => update('actionWindowMs', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 120px' } }, '步长（毫秒）',
+              h('input', {
+                type: 'number', min: 500, max: 2000, step: 100, disabled,
+                value: String(draft.values.actionStrideMs ?? 1000),
+                onChange: (event) => update('actionStrideMs', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })))),
+        h(Row, { label: '动作调试帧', hint: '仅 WGC + 动作支路开启时生效。保留最近 30 秒（最多 152 张）低清 JPEG；停止盯屏后留存 10 分钟，再由下次盯屏自动清理。可能包含窗口内容，请只在本机短时调试使用。' },
+          h(Toggle, {
+            label: '保留最近 30 秒低清帧用于核验',
+            checked: draft.values.actionRetainDebugFrames === true,
+            disabled,
+            onChange: (on) => update('actionRetainDebugFrames', on),
+          })),
+        h(Row, { label: '音乐描述支路（实验）', hint: '用游戏音频的 48 kHz 旁路判断「有没有可辨的配乐、大致是什么类型」。没完成校准的标签只报听不清，不硬猜曲风；影子档只记分数与时延。' },
+          h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 150px' } }, '档位',
+              h('select', {
+                value: ['shadow', 'assist'].includes(draft.values.musicMode) ? draft.values.musicMode : 'off',
+                disabled,
+                onChange: (event) => update('musicMode', event.target.value),
+                style: inputStyle(disabled),
+              }, [
+                { value: 'off', label: '关闭' },
+                { value: 'shadow', label: '影子（只记日志）' },
+                { value: 'assist', label: '辅助（附加到已有提醒）' },
+              ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 160px' } }, '模型',
+              h('select', {
+                value: draft.values.musicModel === 'baseline_mfcc' ? 'baseline_mfcc' : 'mert_v1_95m',
+                disabled,
+                onChange: (event) => update('musicModel', event.target.value),
+                style: inputStyle(disabled),
+              }, [
+                { value: 'mert_v1_95m', label: 'MERT-v1-95M' },
+                { value: 'baseline_mfcc', label: 'MFCC 基线（对照）' },
+              ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 120px' } }, '窗长（毫秒）',
+              h('input', {
+                type: 'number', min: 3000, max: 8000, step: 500, disabled,
+                value: String(draft.values.musicWindowMs ?? 5000),
+                onChange: (event) => update('musicWindowMs', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 120px' } }, '步长（毫秒）',
+              h('input', {
+                type: 'number', min: 1000, max: 5000, step: 250, disabled,
+                value: String(draft.values.musicStrideMs ?? 2500),
+                onChange: (event) => update('musicStrideMs', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 120px' } }, '报出的最低分',
+              h('input', {
+                type: 'number', min: 0, max: 1, step: 0.05, disabled,
+                value: String(draft.values.musicMinScore ?? 0.55),
+                onChange: (event) => update('musicMinScore', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })))),
         h(Row, { label: '自动裁黑边', hint: '游戏是 4:3、窗口更长时会上下留黑边；开启后保存的截图会裁掉纯黑边条，省一半 image token。' },
           h('label', {
             style: {
@@ -2827,6 +2945,18 @@ window.__ModuleLoader__.load({
             checked: draft.values.silentReviewEnabled === true,
             disabled,
             onChange: (on) => update('silentReviewEnabled', on),
+          })),
+
+        h(Row, {
+          fieldId: 'memoryConsolidate',
+          label: '记忆整理（实验）',
+          hint: '在有结尾卡、攒够约 6 条新剧情、或离开这个游戏时，后台调用一次模型，把新内容并进一段前情，并更新全局游戏卡。不发言、不抢当前回合；连续失败会自动退避并在本局停用。默认关，打开后可能增加少量模型用量。',
+        },
+          h(Toggle, {
+            label: '自动整理本局前情',
+            checked: draft.values.memoryConsolidate === true,
+            disabled,
+            onChange: (on) => update('memoryConsolidate', on),
           })),
 
         draft.values.autoNotify === true && draft.values.textWakeEnabled !== false
@@ -3603,7 +3733,7 @@ window.__ModuleLoader__.load({
 
         draft.values.globalMemoryEnabled === true
           ? [
-            h(Row, { label: '自动写入全局记忆', hint: 'game_memory 每次成功写入时自动同步一条到全局库。关掉后只能靠 global_memory 手动记。' },
+            h(Row, { label: '自动写入全局记忆', hint: '默认只同步整理后的前情：一局一张卡，卡里带游戏名、进度、人物和未解，避免逐条事件把全局库塞满。想保留逐条记录可把 globalMemoryMirrorMode 设为 raw；关掉后只能靠 global_memory 手动记。' },
               h(Toggle, {
                 label: '自动同步本游戏的记忆',
                 checked: draft.values.globalMemoryAutoWrite !== false,
@@ -3950,6 +4080,14 @@ window.__ModuleLoader__.load({
                 disabled,
                 onChange: (event) => update('petSplitSegments', Number(event.target.value)),
                 style: inputStyle(disabled),
+              })),
+
+            h(Row, { label: '裁切与排队交给桌宠（鱼你一起）', hint: '打开后整段回复原样交给鱼你一起：由她按自己的「每段字数」拆条、用自己的气泡队列排队，肥鱼实况这边不再裁字、也不再排本地队列。提示词/角色泄漏仍然会被拦掉（那不是裁切，是这句话不该出现）。只对「鱼你一起」有效；dsh-pet / webhook 没有拆条能力，仍按本地预算处理。' },
+              h(Toggle, {
+                label: '把拆条和排队都交给桌宠',
+                checked: draft.values.petDelegateToPet === true,
+                disabled,
+                onChange: (on) => update('petDelegateToPet', on),
               })),
 
             h(Row, { label: '只发有料的', hint: '打开后，只有模型以 🐟 开头标记的回复才会进气泡；「无」和普通闲聊都不发。' },
@@ -4376,6 +4514,18 @@ window.__ModuleLoader__.load({
       if (!Number.isFinite(next.visionAmbientAfterWakeSec)) next.visionAmbientAfterWakeSec = 6
       if (!Number.isFinite(next.visionAmbientMaxPer10Min)) next.visionAmbientMaxPer10Min = 20
       if (next.goreFastChannel === undefined) next.goreFastChannel = false
+      // 影子支路：默认全关，数值与 Host schema 一致，未改动的页面存回去等于没开。
+      if (next.actionMode === undefined) next.actionMode = 'off'
+      if (next.actionModel === undefined) next.actionModel = 'baseline'
+      if (!Number.isFinite(next.actionFps)) next.actionFps = 5
+      if (!Number.isFinite(next.actionWindowMs)) next.actionWindowMs = 3000
+      if (!Number.isFinite(next.actionStrideMs)) next.actionStrideMs = 1000
+      if (next.actionRetainDebugFrames === undefined) next.actionRetainDebugFrames = false
+      if (next.musicMode === undefined) next.musicMode = 'off'
+      if (next.musicModel === undefined) next.musicModel = 'mert_v1_95m'
+      if (!Number.isFinite(next.musicWindowMs)) next.musicWindowMs = 5000
+      if (!Number.isFinite(next.musicStrideMs)) next.musicStrideMs = 2500
+      if (!Number.isFinite(next.musicMinScore)) next.musicMinScore = 0.55
       // 裁剪来源与模型写入：默认跟随旧开关，数值与 Host schema 一致。
       if (next.videoBoxSource === undefined) next.videoBoxSource = ''
       if (!Number.isFinite(next.captureRectModelMaxPer10Min)) next.captureRectModelMaxPer10Min = 3
@@ -4438,6 +4588,7 @@ window.__ModuleLoader__.load({
       if (next.fishWithUScript === undefined) next.fishWithUScript = true
       if (next.fishWithUTone === undefined) next.fishWithUTone = false
       if (next.fishWithURequireTag === undefined) next.fishWithURequireTag = false
+      if (next.petDelegateToPet === undefined) next.petDelegateToPet = false
       if (next.decisionLog === undefined) next.decisionLog = true
       if (next.petWithFrame === undefined) next.petWithFrame = false
       if (next.petEndpoint === undefined) next.petEndpoint = ''
@@ -4652,6 +4803,7 @@ window.__ModuleLoader__.load({
         if (key === 'fishWithUScript') value = value !== false
         if (key === 'fishWithUTone') value = value === true
         if (key === 'fishWithURequireTag') value = value === true
+        if (key === 'petDelegateToPet') value = value === true
         if (key === 'decisionLog') value = value !== false
         if (key === 'petWithFrame') value = value === true
         if (key === 'petEndpoint') value = String(value ?? '').trim()

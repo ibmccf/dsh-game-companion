@@ -17,6 +17,7 @@ import {
   formatDigest,
   nextSummary,
   normalizeCharacter,
+  normalizeSummary,
   sameEvent,
   summaryGuard,
   upsertCharacter,
@@ -194,6 +195,59 @@ test('a rewrite has to wait out the floor', () => {
 
 test('a summary without a timestamp is not blocked', () => {
   assert.deepEqual(summaryGuard({ text: '旧文件手改的' }, 5000), { ok: true, waitMs: 0 })
+})
+
+// ---- summary v2: spine, watermark, revision ---------------------------------
+
+test('a v2 summary carries a bounded spine and its watermark', () => {
+  const long = '很'.repeat(60)
+  const summary = normalizeSummary({
+    text: '第一章的事',
+    spine: ['开场', long, '', '转折', '第四', '第五', '第六'],
+    coversAt: 1234.6,
+  })
+  assert.equal(summary.spine.length, 5)
+  assert.equal(summary.spine[1].length, 40)
+  assert.equal(summary.coversAt, 1235)
+  assert.deepEqual(normalizeSummary({ text: '旧文件' }), { text: '旧文件', spine: [], coversAt: 0 })
+})
+
+test('nextSummary stamps version, watermark and revision', () => {
+  const first = nextSummary(null, { text: '第一章' }, 1000)
+  assert.equal(first.version, 2)
+  assert.equal(first.coversAt, 1000)
+  assert.equal(first.rev, 1)
+  assert.deepEqual(first.spine, [])
+  const second = nextSummary(first, { text: '第一章改写', spine: ['开场'], coversAt: 900 }, 2000, 7)
+  assert.equal(second.version, 2)
+  assert.equal(second.rev, 2)
+  assert.equal(second.coversAt, 900)
+  assert.equal(second.coveredCount, 7)
+  assert.deepEqual(second.spine, ['开场'])
+  assert.equal(second.chapter, 2)
+})
+
+test('the digest filters by the watermark, not by the write time', () => {
+  const text = formatDigest({
+    summary: { version: 2, chapter: 1, text: '前情', at: 2000, coversAt: 1000, rev: 2, spine: ['开场转折'] },
+    events: [
+      { summary: '已被前情收走的旧事', known: true, at: 900 },
+      { summary: '写摘要时刚到的新事', known: true, at: 1500 },
+    ],
+  })
+  assert.equal(text.includes('已被前情收走的旧事'), false)
+  assert.ok(text.includes('写摘要时刚到的新事'))
+  // The spine is a checklist for the writer, not a second line for the prompt.
+  assert.equal(text.includes('开场转折'), false)
+})
+
+test('a legacy summary without a watermark still filters by at', () => {
+  const text = formatDigest({
+    summary: { chapter: 1, text: '旧前情', at: 1000 },
+    events: [{ summary: '旧事', known: true, at: 900 }, { summary: '新事', known: true, at: 1100 }],
+  })
+  assert.equal(text.includes('旧事'), false)
+  assert.ok(text.includes('新事'))
 })
 
 test('hypotheses never reach the digest, inferences are marked', () => {

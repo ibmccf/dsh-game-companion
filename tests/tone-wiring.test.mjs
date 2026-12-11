@@ -35,7 +35,8 @@ test('only a 🐟 body is toned: puzzle lines, facts, scares and serious scenes 
 
 test('tone runs before the bubble is split and shaped', () => {
   const toneAt = source.indexOf('toneLine(value, {')
-  const splitAt = source.indexOf('const splitMax = petSplitSegments()')
+  // 拆条起点：petDelegateToPet 打开时 splitMax 被压成 0，起点仍然是同一个常量。
+  const splitAt = source.indexOf('const splitMax = delegate ? 0 : petSplitSegments()')
   const shapeAt = source.indexOf('shapeForPet(value, petLimit)')
   assert.ok(toneAt > 0 && splitAt > toneAt && shapeAt > splitAt, 'tone → split → shape')
 })

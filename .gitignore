@@ -10,6 +10,11 @@ ocr/venv2/
 ocr/models/
 asr/venv/
 asr/qwen-venv/
+# 2026-12-11 两条影子支路的运行环境与权重：每台机器自备，不入库。
+ml/venv/
+/ml/music/weights.json
+# 权重本体不入库（15 MB）；标签表与来源说明是脚本要读的小文件，保留。
+ml/video/weights/movinet_a0_hf/
 asr/models/
 asr/config-test.json
 asr/*.wav

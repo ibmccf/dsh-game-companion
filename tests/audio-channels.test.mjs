@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { channelLabel, dedupeChannels, normalizeChannels, speechPolicy, summarizeChannels } from '../lib/audio-channels.js'
+import { channelLabel, dedupeChannels, normalizeChannels, speechPolicy, storyAudioReady, summarizeChannels } from '../lib/audio-channels.js'
 import { createEventQueue } from '../lib/event-queue.js'
 
 test('fresh, explicit empty, and legacy mic configs never auto-start', () => {
@@ -19,16 +19,45 @@ test('later recognized entries override earlier entries without authorizing othe
   assert.equal(channelLabel('desktop'), '桌面')
 })
 
-test('only confirmed game audio can supply story inputs; self-echo and low confidence cannot', () => {
-  const game = { channel: 'game', ready: true, isolated: true }
+test('剧情依据由每个通道自己的开关决定；游戏通道还要真的被隔离', () => {
+  const game = { channel: 'game', ready: true, isolated: true, story: true }
   assert.equal(speechPolicy(game, { trusted: true, confidence: 0.9, floor: 0.55 }).storyEligible, true)
-  for (const route of [{ ...game, channel: 'desktop' }, { ...game, channel: 'player' }, { ...game, isolated: false }, { ...game, ready: false }, null]) {
+  for (const route of [{ ...game, channel: 'desktop', story: false }, { ...game, channel: 'player', story: false },
+    { ...game, isolated: false }, { ...game, ready: false }, { ...game, story: false }, null]) {
     assert.equal(speechPolicy(route, { trusted: true }).storyEligible, false)
   }
+  // 开关不能替代隔离证明：游戏通道不是那一路时，trusted 也抬不起来。
   assert.equal(speechPolicy(game, { trusted: false }).storyEligible, false)
   assert.equal(speechPolicy(game, { trusted: true, confidence: 0.1, floor: 0.55 }).storyEligible, false)
   assert.equal(speechPolicy(game, { trusted: true, selfEcho: true }).storyEligible, false)
   assert.equal(speechPolicy({ channel: 'player', ready: true }, { selfEcho: true }).playerIntentEligible, false)
+})
+
+test('桌面与玩家通道被声明为剧情依据后，不再需要游戏通道的隔离证明', () => {
+  const desktop = { channel: 'desktop', ready: true, story: true }
+  assert.equal(speechPolicy(desktop, { confidence: 0.9, floor: 0.55 }).storyEligible, true)
+  assert.equal(speechPolicy({ ...desktop, ready: false }).storyEligible, false)
+  assert.equal(speechPolicy(desktop, { confidence: 0.1, floor: 0.55 }).storyEligible, false)
+  assert.equal(speechPolicy(desktop, { selfEcho: true }).storyEligible, false)
+  // 玩家麦克风打开后，自己的话也进剧情，但仍然不算「玩家指令」以外的身份。
+  assert.equal(speechPolicy({ channel: 'player', ready: true, story: true }).storyEligible, true)
+})
+
+test('normalizeChannels 为旧配置补上按通道的 story 默认值', () => {
+  const { channels } = normalizeChannels([{ channel: 'game', enabled: true }, { channel: 'desktop', enabled: true, story: true }])
+  assert.deepEqual(channels.map((c) => [c.channel, c.story]), [['game', true], ['desktop', true]])
+  assert.equal(normalizeChannels([{ channel: 'player', enabled: true }]).channels[0].story, false)
+  assert.equal(normalizeChannels([{ channel: 'desktop', enabled: true, story: false }]).channels[0].story, false)
+  // 旧单路回环只作诊断，不会被自动抬成剧情依据。
+  assert.equal(normalizeChannels('loopback').channels[0].story, false)
+})
+
+test('storyAudioReady 只看声明过的通道是不是真的在采', () => {
+  assert.equal(storyAudioReady([{ channel: 'desktop', ready: true, story: true }]), true)
+  assert.equal(storyAudioReady([{ channel: 'game', ready: true, story: true }, { channel: 'desktop', ready: false, story: false }]), true)
+  assert.equal(storyAudioReady([{ channel: 'desktop', ready: false, story: true }]), false)
+  assert.equal(storyAudioReady([{ channel: 'game', ready: true, story: false }]), false)
+  assert.equal(storyAudioReady([]), false)
 })
 
 test('optional fold is restricted to overlapping desktop/game playback, not player or real repetition', () => {

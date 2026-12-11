@@ -39,8 +39,10 @@ test('the bubble budget is reduced before shaping so the cue still fits', () => 
   assert.match(petSay, /fishWithuLineLimit\(\{/)
   assert.match(petSay, /petLimit: fishWithuBubbleLimit\(\)/)
   assert.match(petSay, /first: options\.scriptFirst !== false/)
-  // The unchanged path still uses the caller's cap.
-  assert.match(petSay, /const shaped = shapeForPet\(text, shapedLimit\)/)
+  // The unchanged path still uses the caller's cap; the delegated path skips it
+  // (petDelegateToPet hands the whole line to her own splitter).
+  assert.match(petSay, /const shaped = delegate/)
+  assert.match(petSay, /: shapeForPet\(text, shapedLimit\)/)
 })
 
 test('one reply only cues its first bubble', () => {

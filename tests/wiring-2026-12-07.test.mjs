@@ -31,7 +31,9 @@ test('memory facts and third-person marks reach the wake', () => {
 
 test('channels, scene facts and the small VLM are wired but off by default', () => {
   assert.match(source, /const speechLines = recentSpeechLines\(\)/)
-  assert.match(source, /item\.channel === 'game' && item\.storyEligible === true/)
+  assert.match(source, /item\.storyEligible === true/)
+  // 剧情依据由每个通道的 story 开关决定，不再写死 channel === 'game'。
+  assert.match(source, /speechPolicy\(route, \{ trusted: observedAudioTrusted\(\), confidence, floor: asrMinConfidence\(\), selfEcho \}\)/)
   assert.match(source, /const sceneBlock = sceneFactBlock\(\)/)
   assert.match(source, /detach\(maybeCaption\('no-text-change'/)
   assert.match(source, /if \(!config\.enabled\) return null/)

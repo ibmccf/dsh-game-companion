@@ -106,6 +106,47 @@ test('Fish with U strict tags default off and round-trip independently of the sc
   }
 })
 
+test('live branch options round-trip and reach runtime.start under their profile keys', async (t) => {
+  const host = harness(t, { captureMode: 'window', processName: 'fixture', audioChannels: 'off' })
+  t.after(() => host.cleanup())
+  // No real capture, worker or sidecar: music waits for a verified window; action stays off.
+  t.mock.method(CaptureAgent.prototype, 'start', async () => ({}))
+  t.mock.method(CaptureAgent.prototype, 'stop', async () => ({}))
+  t.mock.method(CaptureAgent.prototype, 'dispose', async () => {})
+  const defaults = (await host.config.execute({ action: 'status' })).values
+  assert.equal(defaults.actionMode, 'off')
+  assert.equal(defaults.musicMode, 'off')
+  assert.equal(defaults.actionQueueBlocks, 2)
+  const options = {
+    actionMode: 'off', actionModel: 'movinet_a2', actionFps: 7, actionWindowMs: 4800,
+    actionStrideMs: 1200, actionQueueBlocks: 5, actionRetainDebugFrames: true, actionWorkerTimeoutMs: 8100,
+    musicMode: 'shadow', musicModel: 'baseline_mfcc', musicWindowMs: 7000, musicStrideMs: 3100,
+    musicServicePort: 9281, musicMinScore: 0, musicLabels: 'ambient,strings',
+  }
+  await host.config.execute({ action: 'set', ...options })
+  // Cordis volatile fields can be live getters, not plain JSON values.
+  for (const [key, value] of Object.entries(options)) {
+    assert.equal(host.store[key], value, 'persisted ' + key)
+    host.store[key] = { get: () => value }
+  }
+  const echo = (await host.config.execute({ action: 'status' })).values
+  for (const [key, value] of Object.entries(options)) assert.equal(echo[key], value, key)
+  const toggle = host.routes.get('/dsh-game-companion/watch-toggle')
+  try {
+    const { value: on } = await reply(toggle, 'POST', { enabled: true })
+    assert.equal(on.branches.running, true)
+    for (const [key, value] of Object.entries(options)) {
+      assert.equal(on.branches.settings[key === 'actionQueueBlocks' ? 'maxQueueBlocks' : key], value, key)
+    }
+    assert.equal(on.branches.worker, false)
+    assert.equal(on.branches.sidecar, false)
+  } finally {
+    await reply(toggle, 'POST', { enabled: false })
+  }
+  await host.config.execute({ action: 'set', musicLabels: '' })
+  assert.equal(host.store.musicLabels, '', 'empty labels restore probe mode')
+})
+
 test('changing captureMode leaves a configured backend alone', async (t) => {
   const host = harness(t, { captureMode: 'window', windowCaptureBackend: 'wgc', processName: 'msedge' })
   try {

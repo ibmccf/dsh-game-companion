@@ -129,7 +129,11 @@ internal sealed class ProcessLoopback : IDisposable
     private static ProbeException ActivationTimeout() => new("ActivateAudioInterfaceAsync.wait", unchecked((int)0x800705B4),
         "WASAPI did not complete process-loopback activation within 10 seconds.");
 
-    internal bool ReadPcmPacket(PcmEncoder encoder, out uint frames)
+    internal bool ReadPcmPacket(PcmEncoder encoder, out uint frames) => ReadPacket(encoder.Encode, out frames);
+
+    // Same packet lifecycle for any encoder: the 48 kHz stereo music tap only differs
+    // in how one packet's float samples are turned into bytes.
+    internal bool ReadPacket(Action<nint, uint, uint> encode, out uint frames)
     {
         frames = 0;
         ProbeException.Check(capture.GetNextPacketSize(out uint available), "IAudioCaptureClient.GetNextPacketSize");
@@ -139,7 +143,7 @@ internal sealed class ProcessLoopback : IDisposable
         if (hr == 0x08890001) return false; // AUDCLNT_S_BUFFER_EMPTY
         try
         {
-            encoder.Encode(data, frames, flags);
+            encode(data, frames, flags);
         }
         finally
         {

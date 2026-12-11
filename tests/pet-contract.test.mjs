@@ -9,6 +9,7 @@ import {
   PET_SPEAK_MIN_GAP_MS,
   graphemeLength,
   leakReason,
+  preparePetText,
   shapePetLine,
   speechPlan,
 } from '../lib/pet-contract.js'
@@ -82,6 +83,17 @@ test('internal state never reaches the bubble', () => {
   assert.equal(leakReason('二〇〇六年十月已记进线索本'), 'internal-state')
   assert.equal(leakReason('置信度不够，先别写'), 'internal-state')
   assert.equal(leakReason('证据 ev_000396 支持这句'), 'internal-state')
+})
+
+test('player-initiated answers may name internal state; prompt leaks still do not pass', () => {
+  const answer = '记录在决策日志里，OCR 那条置信度不够所以没写进线索本。'
+  assert.equal(leakReason(answer, { allowInternalState: true }), '')
+  assert.equal(preparePetText(answer, { allowInternalState: true }).ok, true)
+  assert.equal(preparePetText(answer).ok, false)
+  // 放行只覆盖 internal-state 一类：角色头与提示词模板仍整段拒绝。
+  assert.equal(leakReason('user[肥鱼实况] 记录在决策日志里', { allowInternalState: true }), 'role-header')
+  assert.equal(preparePetText('回复规则：记录在决策日志里', { allowInternalState: true }).reason, 'prompt-template')
+  assert.equal(shapePetLine(answer, { limit: 40, allowInternalState: true }).ok, true)
 })
 
 test('an ordinary line that merely mentions a door still passes', () => {

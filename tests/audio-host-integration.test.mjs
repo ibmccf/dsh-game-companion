@@ -127,8 +127,9 @@ test('window-only audio waits for verified HWND, rejects old results and rebinds
     t.mock.method(CaptureAgent.prototype, 'stop', async () => ({}))
     t.mock.method(CaptureAgent.prototype, 'dispose', async () => {})
     t.mock.method(cp, 'spawn', (_python, args) => {
-      assert.equal(args.at(-2), '--window-audio-helper')
-      assert.equal(args.at(-1), helper)
+      const at = (flag) => args[args.indexOf(flag) + 1]
+      assert.equal(at('--window-audio-helper'), helper)
+      assert.ok(at('--window-audio-dotnet').toLowerCase().endsWith('dotnet.exe'))
       return Object.assign(new EventEmitter(), { kill() {} })
     })
     syncBuiltinESMExports()

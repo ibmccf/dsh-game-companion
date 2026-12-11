@@ -131,6 +131,11 @@
         # Split a long reply into at most N complete bubbles instead of cutting it
         # mid-sentence; 0 restores the historical cut-at-budget behaviour.
         petSplitSegments: 3
+        # Hand the whole reply to 鱼你一起 (dsh-fish-withu) and let her split it by
+        # her own bubbleMaxChars and queue it in her own bubble queue. The schema
+        # default is false (dsh-pet and webhook have no splitter of their own);
+        # this profile runs her, so it starts on.
+        petDelegateToPet: true
         # Remembered facts shown next to each character in the digest (0 = none).
         memoryFactsPerCharacter: 2
         # Audio channels: a legacy source string, or JSON

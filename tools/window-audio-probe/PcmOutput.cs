@@ -59,10 +59,15 @@ internal sealed class PcmPipes
     private const int WriteTimeoutMs = 1000;
     // At most 20 ms of PCM per write. No userland FIFO and no flushing/draining the kernel pipe.
     private const int BlockBytes = PcmEncoder.SampleRate * sizeof(short) / 50;
+    // The music tap reuses this pipe plumbing with its own 20 ms block (48 kHz stereo
+    // is 6x wider); the default keeps the 16 kHz --pcm path byte-for-byte identical.
+    private readonly int blockBytes;
     private readonly nint stdin = NativeMethods.GetStdHandle(-10);
     private readonly nint stdout = NativeMethods.GetStdHandle(-11);
     private readonly nint stderr = NativeMethods.GetStdHandle(-12);
     private bool statusIsPipe;
+
+    internal PcmPipes(int blockBytes = BlockBytes) => this.blockBytes = blockBytes;
 
     internal void ConfigureStatus()
     {
@@ -121,7 +126,7 @@ internal sealed class PcmPipes
     {
         while (!pcm.IsEmpty)
         {
-            int length = Math.Min(BlockBytes, pcm.Length);
+            int length = Math.Min(blockBytes, pcm.Length);
             Write(stdout, pcm[..length], "stdout", checkRunning);
             pcm = pcm[length..];
         }

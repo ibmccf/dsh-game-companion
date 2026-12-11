@@ -13,6 +13,7 @@ import {
   forgetGlobalFact,
   formatGlobalDigest,
   globalArchiveStats,
+  globalCardKey,
   globalFactKey,
   globalMemoryStorePath,
   globalQueryTokens,
@@ -294,4 +295,145 @@ test('archive files can be purged by age', async () => {
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+// ---- game cards: stable key, meta, digest ordering --------------------------
+
+function cardFact(scope, { text, updatedAt = 10, meta = {}, kind = 'summary', scopeTitle = '窗' + scope } = {}) {
+  return {
+    id: 'g_' + scope + '_' + kind,
+    key: globalCardKey(scope) + '|' + kind,
+    scope,
+    scopeTitle,
+    kind,
+    text,
+    layer: 'observation',
+    characters: [],
+    ...(Object.keys(meta).length > 0 ? { meta } : {}),
+    at: 1,
+    updatedAt,
+    hits: 1,
+  }
+}
+
+test('a card keeps one record and replaces its text on rewrite', async () => {
+  const root = await tempRoot()
+  try {
+    const first = await addGlobalFact(root, {
+      scope: 'game-a', kind: 'summary', key: globalCardKey('game-a'), text: '第一版：走到 TRUE END 1',
+      meta: { game: '纸风车档案', phase: 'playing', cast: ['松岚'], rev: 1, source: 'manual', quality: 'skeleton' },
+    })
+    assert.equal(first.created, true)
+    const second = await addGlobalFact(root, {
+      scope: 'game-a', kind: 'summary', key: globalCardKey('game-a'), text: '第二版：补上结局',
+      meta: { phase: 'finished', rev: 2, quality: 'model', coversAt: 1234 },
+    })
+    assert.equal(second.created, false)
+    assert.equal(second.fact.id, first.fact.id)
+    const store = await loadGlobalStore(root)
+    assert.equal(store.facts.length, 1)
+    assert.equal(store.facts[0].text, '第二版：补上结局')
+    assert.equal(store.facts[0].meta.game, '纸风车档案')
+    assert.equal(store.facts[0].meta.phase, 'finished')
+    assert.equal(store.facts[0].meta.rev, 2)
+    assert.equal(store.facts[0].meta.coversAt, 1234)
+    assert.deepEqual(store.facts[0].meta.cast, ['松岚'])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('card metadata round-trips, unknown fields do not', async () => {
+  const root = await tempRoot()
+  try {
+    await addGlobalFact(root, {
+      scope: 'game-a', kind: 'summary', key: globalCardKey('game-a'), text: '卡',
+      meta: { game: '纸风车档案', phase: 'finished', evil: 'nope', junk: true },
+    })
+    const store = await loadGlobalStore(root)
+    assert.equal(store.version, 2)
+    assert.deepEqual(store.facts[0].meta, { game: '纸风车档案', phase: 'finished', junk: true })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('the digest shows cards first and facts only for games without one', () => {
+  const store = emptyGlobalStore()
+  store.facts.push(
+    cardFact('a', { text: 'A 的卡', updatedAt: 10, meta: { game: 'THE GAME', phase: 'finished' } }),
+    { id: 'a-e', key: 'a|event', scope: 'a', scopeTitle: '窗a', kind: 'event', text: 'A 的流水', layer: 'observation', characters: [], at: 1, updatedAt: 11, hits: 1 },
+    cardFact('b', { text: 'B 的卡', updatedAt: 9, meta: { game: '第二作', phase: 'playing' } }),
+    { id: 'c-e', key: 'c|event', scope: 'c', scopeTitle: '窗c', kind: 'event', text: 'C 的事实', layer: 'observation', characters: [], at: 1, updatedAt: 8, hits: 1 },
+    { id: 'd-e', key: 'd|event', scope: 'd', scopeTitle: '窗d', kind: 'event', text: 'D 的事实', layer: 'observation', characters: [], at: 1, updatedAt: 7, hits: 1 },
+    cardFact('e', { text: '垃圾页', updatedAt: 6, meta: { junk: true } }),
+  )
+  const digest = formatGlobalDigest(store, { maxChars: 360, maxFacts: 1, maxCards: 2 })
+  const lines = digest.split('\n')
+  assert.equal(lines[0], '[全局记忆]')
+  assert.ok(lines[1].includes('《THE GAME》｜已完结｜A 的卡'))
+  assert.ok(lines[2].includes('《第二作》｜进行中｜B 的卡'))
+  assert.ok(digest.includes('C 的事实'))
+  assert.equal(digest.includes('A 的流水'), false, 'a card suppresses its own old one-liners')
+  assert.equal(digest.includes('D 的事实'), false, 'the fact allowance is spent')
+  assert.equal(digest.includes('垃圾页'), false, 'junk scopes never ride')
+  assert.ok(digest.includes('另有 1 局记录'), digest)
+  assert.ok(digest.length <= 360)
+})
+
+test('card mode keeps one card per game and archives its one-liners', async () => {
+  const root = await tempRoot()
+  try {
+    const now = Date.now()
+    const facts = [
+      { id: 'a-card', key: globalCardKey('game-a'), scope: 'game-a', scopeTitle: '窗A', kind: 'summary', text: '《纸风车档案》｜已完结｜松岚守住了铜铃', layer: 'observation', characters: ['松岚'], meta: { game: '纸风车档案', phase: 'finished' }, at: 1, updatedAt: now, hits: 1 },
+      { id: 'a1', key: 'a|character', scope: 'game-a', scopeTitle: '窗A', kind: 'character', text: '松岚：修表员', layer: 'observation', characters: ['松岚'], at: 1, updatedAt: now - 1000, hits: 1 },
+      { id: 'a2', key: 'a|event', scope: 'game-a', scopeTitle: '窗A', kind: 'event', text: '一件旧事', layer: 'observation', characters: [], at: 1, updatedAt: now - 2000, hits: 1 },
+      { id: 'a3', key: 'a|summary|old', scope: 'game-a', scopeTitle: '窗A', kind: 'summary', text: '旧版前情', layer: 'observation', characters: [], at: 1, updatedAt: now - 3000, hits: 1 },
+      { id: 'b1', key: 'b|event', scope: 'game-b', scopeTitle: '窗B', kind: 'event', text: '没有卡片的一局', layer: 'observation', characters: [], at: 1, updatedAt: now - 4000, hits: 1 },
+    ]
+    await mergeGlobalFacts(root, facts, { maxFacts: 1000, retentionDays: 0 })
+    const store = await loadGlobalStore(root)
+    const result = await compactGlobalStore(root, store, { maxPerScope: 20, maxTotal: 100, retentionDays: 0, archive: true, cardFirst: true })
+    assert.equal(result.archived, 3, 'the card edges out its own cast, events and old recap')
+    const kept = store.facts
+    assert.equal(kept.filter((fact) => fact.scope === 'game-a').length, 1)
+    assert.equal(kept[0].key, globalCardKey('game-a'))
+    assert.ok(kept.some((fact) => fact.scope === 'game-b'), 'a game without a card keeps its facts')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a card that already carries its title is not labelled twice', () => {
+  const store = emptyGlobalStore()
+  store.facts.push(cardFact('a', { text: '《纸风车档案》｜已完结｜松岚守住了铜铃', updatedAt: 10, meta: { game: '纸风车档案', phase: 'finished' } }))
+  const digest = formatGlobalDigest(store, { maxChars: 200, maxCards: 2 })
+  assert.equal(digest.split('《纸风车档案》').length - 1, 1, digest)
+  assert.ok(digest.includes('已完结｜松岚守住了铜铃'))
+})
+
+test('a names-only card never outranks a card that tells the story', () => {
+  const store = emptyGlobalStore()
+  store.facts.push(
+    { id: 'cast', key: 'cast|card', scope: 'cast', scopeTitle: '某个试玩', kind: 'summary', text: '《某个试玩》｜进行中｜已知人物：甲、乙', layer: 'observation', characters: [], meta: { quality: 'skeleton' }, at: 1, updatedAt: 999, hits: 1 },
+    { id: 'story', key: 'story|card', scope: 'story', scopeTitle: '旧游戏', kind: 'summary', text: '《旧游戏》｜已完结｜主角在雨夜找到那把钥匙，推开门时画面变黑，片尾名单出现，故事在这里结束。', layer: 'observation', characters: [], meta: { quality: 'model' }, at: 1, updatedAt: 10, hits: 1 },
+  )
+  const digest = formatGlobalDigest(store, { maxChars: 240, maxCards: 1 })
+  assert.ok(digest.includes('旧游戏'), digest)
+  assert.equal(digest.includes('某个试玩'), false)
+})
+
+test('the digest skips the current game entirely', () => {
+  const store = emptyGlobalStore()
+  store.facts.push(
+    cardFact('current', { text: '本局的卡', updatedAt: 10 }),
+    { id: 'cur-e', key: 'current|event', scope: 'current', scopeTitle: '本局', kind: 'event', text: '本局的流水', layer: 'observation', characters: [], at: 1, updatedAt: 11, hits: 1 },
+    cardFact('other', { text: '别的局', updatedAt: 9 }),
+  )
+  const digest = formatGlobalDigest(store, { maxChars: 360, skipScope: 'current' })
+  assert.ok(digest.includes('别的局'))
+  assert.equal(digest.includes('本局的卡'), false)
+  assert.equal(digest.includes('本局的流水'), false)
+  assert.ok(digest.includes('另有') === false, digest + ' should not count the skipped game')
 })

@@ -529,7 +529,8 @@ def window_request_issue(source, enabled, hwnd, pid, binding_id):
 
 
 def start_channel(name, source=None, *, expected_name=None, legacy=False, tagger=None, revision=None,
-                  hwnd=None, pid=None, enabled=None, binding_id=None, window_audio_helper=None):
+                  hwnd=None, pid=None, enabled=None, binding_id=None, window_audio_helper=None,
+                  window_audio_dotnet=None):
     """Open and check one device; never report a pending open as running."""
     global STATE
     if name not in CHANNEL_NAMES:
@@ -572,7 +573,8 @@ def start_channel(name, source=None, *, expected_name=None, legacy=False, tagger
             state.update(source=selector, expected_name=expected, started_at=time.time(), phase="starting", binding=binding)
             if window:
                 state["window_stream"] = WindowPcmStream(window_audio_helper, hwnd, pid,
-                                                         lambda error: fail_window(state, error))
+                                                         lambda error: fail_window(state, error),
+                                                         dotnet=window_audio_dotnet)
             if legacy:
                 STATE = state
                 CHANNELS.pop("game", None)
@@ -829,7 +831,8 @@ class Handler(BaseHTTPRequestHandler):
                 results.append(start_channel(name, item.get("source"), expected_name=item.get("deviceName"),
                                              tagger=tagger, revision=revision, hwnd=item.get("hwnd"), pid=item.get("pid"),
                                              enabled=item.get("enabled"), binding_id=item.get("bindingId"),
-                                             window_audio_helper=getattr(self.server, "window_audio_helper", None)))
+                                             window_audio_helper=getattr(self.server, "window_audio_helper", None),
+                                             window_audio_dotnet=getattr(self.server, "window_audio_dotnet", None)))
             self._json(200, {"ok": all(result["ok"] for result in results), "results": results, "sound": sound})
             return
         if path == "/channels/stop":
@@ -865,6 +868,8 @@ def main():
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--window-audio-helper", metavar="DLL", help="Host-configured native window audio helper")
+    parser.add_argument("--window-audio-dotnet", metavar="EXE",
+                        help="Host-resolved .NET launcher for the window audio helper")
     parser.add_argument("--parent-pid", type=int, help="exit when this Windows Host process exits")
     args = parser.parse_args()
     if args.parent_pid is not None and os.name == "nt":
@@ -878,6 +883,7 @@ def main():
             parser.error(f"cannot watch --parent-pid: {error}")
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.window_audio_helper = args.window_audio_helper
+    server.window_audio_dotnet = args.window_audio_dotnet
     server.window_audio_token = os.environ.pop("FGC_WINDOW_AUDIO_TOKEN", "").encode("utf-8")
     print(f"[audio] listening on http://{args.host}:{args.port}", flush=True)
     try:

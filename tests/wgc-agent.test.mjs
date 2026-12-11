@@ -77,6 +77,38 @@ async function startFake(overrides = {}, startOptions = {}) {
   return context
 }
 
+test('raw frames opt in only on a non-preview session, isolate errors and stop synchronously', async () => {
+  for (const start of [{}, { preview: true, rawFrameDir: 'ring' }]) {
+    const { agent, calls, child } = await startFake({}, start)
+    assert.ok(!calls.spawns[0].args.includes('-RawFrameConfig'))
+    let count = 0
+    agent.onRawFrame(() => count++)
+    child.emitLine({ ev: 'rawframe' })
+    assert.equal(count, 0)
+    await agent.dispose({ force: true })
+  }
+  const { agent, calls, child } = await startFake({}, { rawFrameDir: 'ring', rawFrameMaxW: 999, rawFrameFps: 5,
+    rawFrameRect: '0.2,0.1,0.5,0.8', mask: [{ proc: 'mail' }], cropRev: 3 })
+  const args = calls.spawns[0].args
+  const cfg = JSON.parse(Buffer.from(args[args.indexOf('-RawFrameConfig') + 1], 'base64'))
+  assert.equal(cfg.maxW, 480)
+  assert.equal(cfg.rect.mode, 'fraction')
+  assert.deepEqual(cfg.mask, [{ proc: 'mail' }])
+  assert.equal(cfg.cropRev, 3)
+  assert.match(cfg.dir, /wgc-[0-9a-f-]{36}$/)
+  const seen = []
+  agent.onRawFrame(() => { throw new Error('bad consumer') })
+  const off = agent.onRawFrame(line => seen.push(line.ev))
+  child.emitLine({ ev: 'rawframe' }); child.emitLine({ ev: 'rawframe-error' })
+  off(); child.emitLine({ ev: 'rawframe' })
+  agent.onRawFrame(line => seen.push(line.ev))
+  const stop = agent.stop(); child.emitLine({ ev: 'rawframe' })
+  await new Promise(resolve => setImmediate(resolve))
+  child.emitLine({ ev: 'ok', id: child.received.at(-1).id }); await stop
+  child.emitLine({ ev: 'rawframe' })
+  assert.deepEqual(seen, ['rawframe', 'rawframe-error'])
+})
+
 test('ensure stages the DLL but does not spawn the host', async () => {
   const { agent, calls } = makeAgent()
   await agent.ensure()

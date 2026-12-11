@@ -8,7 +8,8 @@ param(
   [int]$Buffer = 2,
   [int]$StallMs = 1000,
   [string]$Log = '',
-  [string]$PreviewWindow = ''
+  [string]$PreviewWindow = '',
+  [string]$RawFrameConfig = ''
 )
 $ErrorActionPreference = 'Stop'
 # JSONL is UTF-8 on the wire even when stdout is a pipe or a file. Windows
@@ -214,6 +215,14 @@ try {
   if ($Fps -gt 0) { $fpsInterval = 1000.0 / $Fps }
   $lastFrameAt = $null
   $blocked = $false
+  $raw = $null
+  if ($RawFrameConfig -and -not $preview) {
+    try {
+      . (Join-Path $PSScriptRoot 'wgc-raw-ring.ps1')
+      $cfg = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RawFrameConfig)) | ConvertFrom-Json
+      $raw = New-WgcRawRing $cfg $info $hwndValue
+    } catch { OutLine '{"ev":"rawframe-error","type":"rawframe-error","seq":0,"error":"ring setup failed"}' }
+  }
 
   while (-not $script:stop) {
     $cmdLine = $null
@@ -221,7 +230,9 @@ try {
       if ($null -eq $cmdLine) { break }
       try { HandleCommand $cmdLine } catch { OutLine ('{"id":0,"ev":"error","msg":"' + (Esc $_.Exception.Message) + '","code":"E_CMD"}') }
     }
-    if ($script:stop) { break }
+    # Raw capture has no independent lease: a vanished Host must not keep a
+    # private frame ring alive. The reader completes at stdin EOF.
+    if ($script:stop -or ($RawFrameConfig -and $readerHandle.IsCompleted)) { break }
 
     if (-not $script:session.TargetAlive()) {
       EmitCaptureStatus 'blocked' 'window-closed'
@@ -249,6 +260,7 @@ try {
       [void]$gridSb.Append(']')
       $frameLine = '{"ev":"frame","seq":' + $sample.Seq + ',"t":' + $sample.T + ',"w":' + $sample.W + ',"h":' + $sample.H + ',"mean":[' + (Fmt2 $sample.MeanR) + ',' + (Fmt2 $sample.MeanG) + ',' + (Fmt2 $sample.MeanB) + '],"hash":"' + $sample.Hash + '","backend":"wgc","sourceMode":"window","hwnd":' + $hwndValue + ',"pid":' + $sample.Pid + ',"title":"' + (Esc $sample.Title) + '","proc":"' + (Esc $sample.Proc) + '","sampledAt":' + $sample.SampledAt + ',"grid":' + $gridSb.ToString() + '}'
       OutLine $frameLine
+      if ($null -ne $raw) { Write-WgcRawSample $raw $script:session $sample }
       if ($blocked) { $blocked = $false; EmitCaptureStatus 'ok' 'frames-resumed' }
       $lastFrameAt = [DateTime]::UtcNow
     }
@@ -276,6 +288,9 @@ try {
 
   OutLine ('{"ev":"captureStatus","captureStatus":"ok","captureReason":"capture-stopped","backend":"wgc","sourceMode":"window","hwnd":' + $hwndValue + ',"frames":' + $script:frames + ',"rawFrames":' + $script:session.RawFrames + ',"recreated":' + $script:session.RecreateCount + '}')
   try { $script:session.Stop() } catch { }
+  # Normally Node also cleans the unique session directory after close. On
+  # parent death it cannot do so; delete only files this ring owns here.
+  if ($raw) { Close-WgcRawRing $raw }
   [Environment]::Exit(0)
 }
 catch {
