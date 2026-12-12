@@ -48,12 +48,10 @@ test('the two script switches are carried by the form', () => {
   assert.match(source, /if \(key === 'fishWithUTone'\) value = value === true/)
 })
 
-test('strict tags are an opt-in Fish with U setting, independent of the script switch', () => {
-  const branch = source.indexOf(": petKind === 'fish-withu'")
-  const connection = source.indexOf("label: '连接与测试'", branch)
-  const strictRow = source.indexOf("label: '严格动作标签'", branch)
-  assert.ok(strictRow > branch && strictRow < connection)
-  assert.match(source.slice(strictRow, connection), /checked: draft\.values\.fishWithURequireTag === true,\s*disabled,\s*onChange: \(on\) => update\('fishWithURequireTag', on\)/)
+test('the legacy Fish with U flag stays in the draft without a separate control', () => {
+  assert.doesNotMatch(source, /label: '(严格动作标签|配合动作|只发有料的)'/)
+  assert.doesNotMatch(source, /update\('fishWithURequireTag',/)
+  assert.match(source, /group\('播报内容', 'petDeliveryMode\|petActionTags\|聊天回复也上桌宠\|附带画面'/)
   assert.match(source, /FIELDS\.push\('fishWithURequireTag'\)/)
   assert.match(source, /if \(next\.fishWithURequireTag === undefined\) next\.fishWithURequireTag = false/)
   assert.match(source, /if \(key === 'fishWithURequireTag'\) value = value === true/)

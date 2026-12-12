@@ -12,6 +12,7 @@ const client = read('client/client.js')
 
 const ACTIONS = ['actionMode', 'actionModel', 'actionFps', 'actionWindowMs', 'actionStrideMs', 'actionRetainDebugFrames']
 const MUSIC = ['musicMode', 'musicModel', 'musicWindowMs', 'musicStrideMs', 'musicMinScore']
+const CAPTION = ['actionCaption', 'actionCaptionModel', 'actionCaptionMaxPer10Min', 'actionCaptionTimeoutMs', 'actionCaptionStripFrames', 'actionCaptionBackend', 'actionCaptionCloudUrl', 'actionCaptionCloudModel', 'actionCaptionCloudKeyEnv', 'actionCaptionCloudTimeoutMs', 'actionCaptionCloudMaxPer10Min', 'actionCaptionCloudConsent', 'actionCaptionCloudAllowUncropped', 'actionCaptionLogText']
 
 test('both branches exist in the schema with an off default', () => {
   assert.ok(source.includes("actionMode: z.union([z.const('off'), z.const('shadow'), z.const('assist')]).default('off')"))
@@ -20,7 +21,7 @@ test('both branches exist in the schema with an off default', () => {
 })
 
 test('the configuration tool can set every key and clamps the numbers', () => {
-  for (const key of [...ACTIONS, ...MUSIC]) {
+  for (const key of [...ACTIONS, ...MUSIC, ...CAPTION]) {
     assert.ok(source.includes('args.' + key), 'setter ' + key)
     assert.ok(source.includes(key + ': { type:'), 'parameter description ' + key)
   }
@@ -29,11 +30,30 @@ test('the configuration tool can set every key and clamps the numbers', () => {
 })
 
 test('the settings page carries the rows and the directory lists them', () => {
-  for (const key of [...ACTIONS, ...MUSIC]) assert.ok(client.includes("'" + key + "'"), 'client field ' + key)
+  for (const key of [...ACTIONS, ...MUSIC, ...CAPTION]) assert.ok(client.includes("'" + key + "'"), 'client field ' + key)
   const pages = client.slice(client.indexOf('const pages = {'), client.indexOf('const searchHints'))
   assert.ok(client.includes("checked: draft.values.actionRetainDebugFrames === true"), 'debug frame retention toggle is rendered')
   assert.ok(client.includes("update('actionRetainDebugFrames', on)"), 'debug frame retention toggle is writable')
-  for (const label of ['动作候选支路（实验）', '动作调试帧', '音乐描述支路（实验）']) {
+  // 云端同意必须明确写在页面上：图像会离开本机；key 只填环境变量名。
+  assert.ok(client.includes("update('actionCaptionCloudConsent', on)"), 'cloud consent toggle is writable')
+  assert.ok(client.includes("update('actionCaptionLogText', on)"), 'log-text toggle is writable')
+  assert.ok(client.includes('把描述文本写进日志'), 'log-text toggle is labelled')
+  assert.ok(source.includes('actionCaptionLogText: readOption(config,'), 'log-text reaches the branch runtime')
+  assert.ok(client.includes("'动作描述（实验）': ["), "caption has its own settings page")
+  assert.ok(client.includes("group('动作描述开关组', '动作描述总开关|动作候选支路（实验）|动作调试帧|动作描述支路（实验）')"), "candidate and caption share the caption page switch group")
+  assert.ok(client.includes("draft.values.actionMode === 'assist' && draft.values.actionCaptionBackend === 'cloud' ? h('div'"), "cloud fields only render for assist+cloud")
+  assert.ok(client.includes("update('actionMode', 'assist')"), "master switch turns candidate to assist")
+  assert.ok(client.includes("update('actionCaption', 'shadow')"), "master switch turns caption to shadow")
+  assert.equal(client.split("draft.values.actionMode === 'assist' ? h('div'").length - 1, 2, "caption sub-controls only render when candidate is assist")
+  assert.equal(client.split("(draft.values.actionMode !== 'off' || draft.values.actionCaption !== 'off') ? h(Row").length - 1, 3, "candidate, debug-frame and caption rows all hide when both modes are off")
+  assert.ok(client.includes("else { update('actionMode', 'off'); update('actionCaption', 'off'); update('actionRetainDebugFrames', false) }"), "master off disables both branches and clears frame retention")
+  assert.equal(client.split("draft.values.actionCaptionBackend === 'cloud' ? h(Toggle,").length - 1, 2, "both cloud toggles only render for the cloud backend")
+  assert.ok(client.includes('图像会离开本机'), 'settings page states images leave the machine')
+  assert.ok(client.includes('Key 环境变量名（不存 key）'), 'key field is an env-var name, not the key')
+  assert.ok(source.includes('formatActionBlock(branchRuntime.recentActionCaptions())'), 'wake injection is wired')
+  assert.ok(source.includes("watcher.queue.add('action'"), 'captions enter the event timeline as kind=action')
+  assert.ok(source.includes("actionCaption() === 'on'"), 'shadow captions stay out of wakes')
+  for (const label of ['动作候选支路（实验）', '动作调试帧', '动作描述支路（实验）', '音乐描述支路（实验）']) {
     assert.ok(client.includes("label: '" + label + "'"), 'row ' + label)
     assert.ok(pages.includes(label), 'directory ' + label)
   }

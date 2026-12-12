@@ -19,7 +19,8 @@ present, otherwise the channel is pure arithmetic as before.
   POST /stop                         -> {"ok": true}
   GET  /events?since=<id>            -> {"events": [...], "running", "nextId"}
   GET  /asr/events?since=<id>        -> transcribed lines for the Python engines
-  GET  /asr/segments?since=<id>      -> deferred WAV segments for the Host's dsh-speech engine
+  GET  /asr/segments?since=<id>      -> deferred WAV segments for Host engines
+                                        (dsh-speech, deepseek-asr, qwen-cloud)
   POST /asr/start {"engine": ..., ...}
   POST /asr/stop
   POST /shutdown                     -> {"ok": true}

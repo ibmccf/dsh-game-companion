@@ -10,9 +10,11 @@
 |---|---|
 | 常用设置 | 显示当前采集来源，“更改来源”跳到画面页。OCR 和主动提醒快捷项与其他页面共用配置值。 |
 | 画面与字幕 | 采集目标、裁剪、采样变化、OCR、小 VLM |
-| 声音与转写 | 音源、ASR、语音切句与声音标签 |
-| 提醒与桌宠 | 唤醒、提示词、吐槽、桌宠输出 |
-| 记忆与回看 | 剧情记忆、历史容量、语义召回实验 |
+| 动作描述（实验） | 动作候选、调试帧与动作描述 |
+| 声音与转写 | 音源、ASR、热词、回声过滤和音乐描述 |
+| 提醒 | 提醒频率、台词与线索、回复风格、提醒内容与发送 |
+| 桌宠 | 桌宠连接、播报内容、气泡显示、朗读与动作、气泡语气和吐槽 |
+| 记忆与回看 | 剧情记忆、后台整理、全局与语义记忆、回看容量 |
 | 恐怖解谜 | 线索证据、谜题提示和陪看叠加策略 |
 | 环境自检 | 只读诊断、决策日志 |
 
@@ -78,6 +80,11 @@
 | `ocrBandRect` | 字幕带矩形（隐藏键） | 空；像素 `x,y,w,h` | 非空时覆盖上下比例边界，适合固定字幕框。窗口尺寸变化后需重框。 |
 | `ocrBatchSize` | 一次读几帧 | `3`；`1–6` | 竖拼最近若干字幕带一起识别；数量大可弥补 OCR 积压但更慢，建议 2–3。 |
 | `keepOcrBands` | 对话带缓冲 | `6`；`2–12` | 暂存等待 OCR 的字幕带，防止积压无限增长；漏短句可增大，延迟高可减小。 |
+| `ocrFrameMode` | 读取范围 | `band`；`band`/`full`/`change` | 文字读取范围。`band`＝字幕条带（默认，只读底部对话带，最省）；`full`＝游戏画面全域（读整块游戏画面，能看到画面中间的提示、物品说明，OCR 开销最高，适合先验证效果）；`change`＝变化区域（先整帧，之后只识别变化的小块并定期整帧补扫，日常推荐）。`change` 只用本地 RapidOCR；`full` 可用本地 RapidOCR、本地小米 OCR（本机模型、慢、只作上下文），也可在选 DeepSeek Flash 并同意整帧上云后走云端。浏览器窗口没有播放器裁剪（或手动 `captureRect`）时会退回字幕条带，避免把地址栏当台词。 |
+| `ocrFrameSweepSec` | 补扫间隔（秒） | `20`；`0–300` | 仅 `change` 有效：静止画面每隔多久整帧补扫一次，0＝只在画面变化时读。首帧、换镜与裁剪框变化时另会整帧读。 |
+| `ocrFrameDedupe` | 文字去重 | `true` | 全域/变化区域下按“文字＋位置”去重：同一句持续显示只报一次，同一句消失后重新出现会再记录；关掉则按历史 4 秒规则重复上报。云端整帧没有坐标，按整句判断。 |
+| `ocrFrameCloudConsent` | 允许整帧上云 | `false` | 仅 `full` + `deepseek-flash` 时生效：把经捕获裁剪后的整帧游戏画面发给 DeepSeek 官方视觉接口；字幕条带路径仍只发字幕裁图，不受该开关影响。全屏/浏览器来源没有裁剪时不会上传。默认关，关着时全域模式退回字幕条带。按图片 token 计费。 |
+| `ocrFrameCloudMaxPer10Min` | 每 10 分钟整帧上云次数 | `6`；`0–60` | 云端整帧的独立配额，0＝不限。超限只记一次跳过事件，不会静默继续上传。 |
 | `muteAfter` | 重复静音阈值 | `3`；`2–20` | 重复的低信息行达到次数后静音；水印多可设 2，短对白误静音则调高。 |
 
 非文字画面选项 `visionVlm*`、VLM 主动唤醒和巡场见第 5 节模型参考及第 6 节提醒策略；`goreFastChannel` 只额外保存血红/硬闪帧，不单独叫醒模型。初次设置建议全部关闭。
@@ -109,13 +116,16 @@
 
 | 键 | UI 名称 | 默认 / 有效值 | 用途与建议 |
 |---|---|---|---|
-| `asrEngine` | 语音转写 / 转写引擎 | schema `''`（关闭）；`faster-whisper`/`qwen3-asr`/`http-api`/`deepseek-asr`/`dsh-speech` | 引擎能力和资源参见模型章节。切换引擎后须重新开关盯屏；远端引擎还需对每个通道单独授权。 |
+| `asrEngine` | 语音转写 / 转写引擎 | schema `''`（关闭）；`faster-whisper`/`qwen3-asr`/`http-api`/`qwen-cloud`/`deepseek-asr`/`dsh-speech` | 引擎能力和资源参见模型章节。切换引擎后须重新开关盯屏；远端引擎还需对每个通道单独授权。`qwen-cloud` 会把授权通道的短语音发往千问AI平台（platform.qianwenai.com）的 Qwen-ASR，热词以即时热词（`parameters.vocabulary`）随请求发送。 |
 | `asrModel` | 模型路径 | 空 | Whisper 留空时使用插件约定的本机 large-v3-turbo 权重目录，可填其他 CTranslate2 路径或上游支持的型号。HTTP 档隐藏此控件，读取同一键作为请求的 `model`，留空发送 `whisper-1`。切换引擎前核对旧值。 |
 | `asrDevice` / `asrComputeType` | 运行设备 / 计算类型 | `cuda` / `int8_float16`；UI 计算类型 `int8_float16`、`int8`、`float16` | NVIDIA 先选 CUDA + `int8_float16`，追求 FP16 可在显存充足时选 `float16`。CPU 需同时改为 `int8`。 |
 | `asrLanguage` | 语言 | `zh` | Whisper/HTTP 可指定语言或留空自动；DSH SenseVoice 接受 `auto/zh/en/yue/ja/ko`，不翻译，日语台词填 `ja`。 |
 | `asrApiUrl` | API 地址 | 空 | 填 API 基址，例如 `https://api.example.com/v1`。客户端会追加 `/audio/transcriptions`。 |
 | `asrApiKeyEnv` | 密钥环境变量 | 空 | 填密钥所在环境变量的名称（如 `OPENAI_API_KEY`），不要将密钥明文放入配置。 |
-| `asrHotwords` | 热词 | 空 | 逗号分隔角色名/专有名词，本地 Whisper 会把热词送入转写。HTTP 档虽显示输入框，其请求只传模型、语言和音频，热词仍可用于自动人物记忆。最多 20 项、每项至少 2 字。 |
+| `asrQwenCloudBaseUrl` | API 地址（千问云） | `https://maas.qianwenaiapi.com/api/v1`；仅 https | 千问AI平台的 MaaS 基址，客户端追加 `/services/aigc/multimodal-generation/generation`。平台控制台给出别的 base_url 时按平台的填写。旧版本保存的默认值 `https://dashscope.aliyuncs.com/api/v1` 会自动按新默认处理。 |
+| `asrQwenCloudApiKey` | （旧版）千问云 Key 明文 | 空 | 已废弃，只作为旧配置的读取兜底：新 Key 保存在 DSH 凭据库（引用名 `DASHSCOPE_API_KEY`），设置页不再写这个键；旧明文会在插件启动迁移或下一次保存/清除时被清空。 |
+| `asrQwenCloudModel` | 模型（千问云） | `qwen-audio-3.1-asr-flash` | 非实时识别模型；可换控制台可用的同系列模型。改动后重新开关盯屏。 |
+| `asrHotwords` | 热词 | 空 | 逗号分隔角色名/专有名词，本地 Whisper 会把热词送入转写。HTTP 档虽显示输入框，其请求只传模型、语言和音频；千问云档会把热词作为即时热词随请求发送（权重 4）。热词仍可用于自动人物记忆。最多 20 项、每项至少 2 字。 |
 | `asrHotwordsByVideo` | 按视频保存热词 | `false` | 按游戏/视频空间隔离人物词表，适合不同实况人名差异大时使用。 |
 | `asrMinConfidence` | 转写置信度 | `0.55`；`0–1` | 低于阈值仅作上下文，不进事实/线索/自动人物记忆；较高会漏掉混音中的真对白。SenseVoice 档无置信度。 |
 | `asrVad` | 静音判定 | `auto`；`auto`/`silero`/`energy` | auto 有 Silero 权重则用 VAD；否则退回响度门。Silero 通常更适合过滤音乐与噪声。 |
@@ -310,12 +320,26 @@ RapidOCR 的「OCR 精度」可选标准（`ocrQuality: standard`，Small 检测
 
 此模式按画面变化读单张字幕裁剪，不使用 RapidOCR 拼图批量档位。结果仅作字幕上下文，不当成经过核对的事实，也不自动替换语音转写。初次安装和模型下载见[安装说明](INSTALL.md#xiaomi-ocr-0可选实时字幕)。
 
+若把「读取范围」切到「游戏画面全域」，同一本地模型会按整帧读取（`lib/xiaomi-ocr.js` 的 `recognizeFrame`）：画面仍不出本机、不需要上云同意，但整帧在 CPU 上通常数秒到数十秒，输出预算提到 512 token，2 MiB 图上限会自动降宽；结果是生成式上下文，不写证据、不进线索本。变化区域仍只支持本地 RapidOCR。
+
 #### 5.5.3 DeepSeek 云端识别（可选）
 
 两项分别选择，现有默认引擎不变。复用 DSH「设置 → 模型 → DeepSeek」里保存的官方 `DEEPSEEK_API_KEY`，不使用账号登录令牌，也不需要再粘贴一次密钥。保存后重新开关盯屏，在「环境自检」查看状态。
 
 - **语音转写 → 转写引擎 → DeepSeek 云端 ASR**（`asrEngine: deepseek-asr`）：本地音频侧车采音、切句；只将启用且明确允许远端 ASR 的通道里检测到的语音短片段送到[官方 ASR API](https://api-docs.deepseek.com/zh-cn/guides/asr)。`http-api` 同样需要逐路授权。DeepSeek ASR 非流式、语言自动识别，无手动语种、热词或置信度；按上传音频时长计费。回环和麦克风可能包含其他应用或真人对话，授权前请核对音源和接收方。
 - **字幕识别 → 识别引擎 → DeepSeek Flash**（`ocrEngine: deepseek-flash`）：盯屏时只发送字幕区域的裁图给 [Flash 视觉接口](https://api-docs.deepseek.com/zh-cn/guides/vision)，不是独立的 OCR API，按模型 token 计费。生成式转写仅用于字幕上下文，不用来修正 ASR 或坐实线索；解谜区域扫描及 HUD 识别仍走本地。
+- **整帧上云（可选，默认关）**：当「读取范围」选「游戏画面全域」且引擎为 DeepSeek Flash 时，勾选「允许整帧上云」（`ocrFrameCloudConsent`）后，插件会把经捕获裁剪后的整帧游戏画面（不是整屏、不是未裁剪的浏览器窗口）发给同一个 Flash 视觉接口，按图片 token 计费；`ocrFrameCloudMaxPer10Min`（默认 6，0＝不限）控制频率。字幕条带路径不受影响，仍只发字幕裁图。全屏或浏览器来源没有裁剪时不会上传（`cloud-crop-required`）；撤销同意立即停止上传，读取范围保留但退回字幕条带。
+
+#### 5.5.4 千问云 ASR（可选，支持热词）
+
+`asrEngine: qwen-cloud` 把已授权的短语音片段发给千问AI平台（platform.qianwenai.com）的 Qwen 非实时 ASR（默认 `qwen-audio-3.1-asr-flash`）。和 DeepSeek 云端 ASR 一样：侧车只在本机切句，Host 上传，必须逐通道勾选远端 ASR 授权，撤回后不再上传；换引擎/改地址/改模型后重新开关盯屏。
+
+- **密钥**：设置页「API Key（千问云）」的保存/清除只在 Host 侧调用 `ctx.credentials.set/unset('DASHSCOPE_API_KEY', …)`，值写进 **DSH 凭据库**，不写插件配置；Key 在千问AI平台控制台（platform.qianwenai.com → API Key）获取。页面只显示来源（DSH 凭据库 / 环境变量 / 旧版明文），从不回显值，也不传给 Python 侧车。旧版明文 Key 会在插件启动时自动迁移进凭据库（没有凭据服务时保留明文兜底）。解析顺序：凭据库中的存储值 → 旧版插件配置明文 → 环境变量/`.env`。清除已保存的 Key 后，环境变量兜底会重新生效。保存/清除接口只接受本机回环请求，且响应不包含 Key 本体。
+- **可用模型**：千问AI平台的 **Qwen-Audio-ASR** 非实时同步系列：`qwen-audio-3.1-asr-flash`（默认，推荐）、`qwen-audio-3.0-asr-flash`；两者都支持即时热词与上下文增强。`qwen3-asr-flash`（千问3-ASR-Flash）在平台的即时热词支持表里没有，热词可能不生效；`*-filetrans`/`*-streaming`/`*-message`、Fun-ASR、Paraformer 使用异步任务/WebSocket 或不同的热词管理接口，本引擎未接入。
+- **地址**：`asrQwenCloudBaseUrl` 必须是 https，默认 `https://maas.qianwenaiapi.com/api/v1`（千问AI平台的 MaaS 网关）；平台控制台给出其他 base_url 时按平台的填。
+- **热词**：插件现有热词（以及「听错→正确」里的正确写法）会作为**即时热词**放进请求的 `parameters.vocabulary`，权重 4，最多 50 项、每项 ≤15 字；无效项丢弃但不会让转写失败。这就是这个引擎相对 `http-api` 的主要收益。
+- **请求**：`POST {base}/services/aigc/multimodal-generation/generation`，`{model, input.messages[input_audio: data:audio/wav;base64,…], parameters:{format:'wav', sample_rate:16000, vocabulary}}`，带 `X-DashScope-SSE: disable`；只接受侧车产出的 PCM16 单声道 16 kHz WAV，单段 ≤120 秒。
+- **结果**：解析千问AI平台 Qwen-Audio-ASR 同步响应（`output.text`），并兼容旧 DashScope 的 `output.choices[].message.content[].text` 与 OpenAI 兼容响应（`choices[].message.content`）；语言由云端自动检测，不带置信度、情绪和声音事件标签（这些仍按本地标签设置）。
 
 ### 5.6 Ollama 可选视觉型号
 
@@ -478,16 +502,17 @@ DSH 官方实验语音 Bundle 默认是本地 SenseVoice Provider；官方架构
 | `petDurationMs` | 显示时长（毫秒） | `8000`；运行时 `1000–60000` | 气泡停留时间；建议 6000–10000，过长会遮挡游戏。独立桌宠还按消息类型有自己的过期时间。 |
 | `petMaxChars` | 气泡字数上限 | schema/运行时默认 `28`；有效 `16–28`；解谜消息硬上限 `32` | 普通陪看桌宠一眼可读的字素上限；bundle 示例曾写 `120`，但 Host 运行时会夹回 28，手册以真实生效值为准。 |
 | `petSplitSegments` | 长回复拆条（高级/隐藏键） | `3`；运行时 `0–3`；0 恢复旧的单条截断 | 长回复最多拆成完整句的多条气泡；建议 2–3，避免长句只显示半句。 |
-| `petOnlyMarked` | 只发有料的 | `true`；布尔值 | 仅显示模型以 `🐟`（陪看）或恐怖解谜模式下 `🧩` 开头的回复；关闭会把普通回复也送桌宠。建议开启。 |
+| `petOnlyMarked` | 播报模式 | `true`；布尔值 | 「只播有料」只播以 `🐟` 开头的自动陪看回复；「无话不谈」也播无标记的自动回复和陪看会话里的普通聊天回复。两档都去掉开头标记，不播「无」。解谜提示沿用原规则。 |
+| `petChatReplyEnabled` | 聊天回复也上桌宠 | `true`；布尔值 | 仅在「只播有料」下显示并生效。开启时，主动提问的回答无需鱼标记。「无话不谈」始终包含普通聊天，切回「只播有料」会恢复之前的选择。 |
 | `toneEnabled` | 人味（实验） | `false`；布尔值 | 给 `🐟` 气泡的正文挂一个没用的语气字（`啊 / 啦 / 嘛 / 的`），像真人说话那样松一点。只加字、不改内容，不碰数字/引号/代码/链接；谜题句、事实句、惊吓和告别/反转场景一律不动；加上去会超过 `petMaxChars` 就整句放弃。同一个节拍用同一个 seed，重试得到同一句。它不调用模型、不发言。算法来自 [dsh-fish-tone](https://github.com/MX3a48c5/dsh-fish-tone)（MIT）。 |
 | `toneStrength` | 掰多少 | `light`；有效 `light` / `normal` | `light` 大约六句里挂一次尾巴；`normal` 约三句一次，并让多句气泡的第二句更容易带一下犹豫。泡只有 28 字，两档都只加一两个字。 |
 | `toneGuardSpans` | 语气词禁区 · 引号/数字 | `true`；布尔值 | 人味的第一道保护：句子里出现中文引号 `「」『』`、冒号或数字就整句不加语气字（这种形状多半是线索、标签或「角色：台词」）。剧情向游戏几乎句句带引号，可以关掉它；代码块、行内代码和链接属于硬禁区，无论开关都不动。关闭后句尾的数字/字母检查仍然生效，不会出现「2413 啊」。 |
 | `toneGuardSerious` | 语气词禁区 · 沉重词 | `true`；布尔值 | 人味的第二道保护：句子里出现 `死 / 杀 / 墓 / 血 / 哭 / 告别 / 对不起 / 原谅` 这类词就整句不动，免得在悼词后面笑出来。默认开；确认能接受紧张场景里的语气字再关。 |
 | `petSpeak` | 念出来 | `true`；布尔值 | 让 dsh-pet/独立桌宠使用自己的 TTS；Webhook 只在接收方支持 `speak` 时有意义；鱼你一起按它自己的「声音」设置念，此开关不影响它。频繁 429 时可关语音保留气泡。 |
-| `petAnimations` | 配合动作 | `true`；布尔值 | 识别句尾 `（吓）（困）（吃）（乐）（尬）（疑）`；dsh-pet 播动作，独立桌宠映射表情；鱼你一起走它自己的 `fishWithUScript`。`（吓）` 仍须通过恐怖解谜的确认惊吓门。 |
+| `petAnimations` | 加动作标签 | `true`；布尔值 | 两种播报模式均可独立开启。允许模型在句尾附上 `（吓）（困）（吃）（乐）（尬）（疑）`，没有动作也能播。关闭时不请求、不执行这些动作，已知尾标签仍从正文中移除。鱼你一起执行动作还需开启「脚本」。 |
 | `fishWithUScript` | 脚本 | `true`；布尔值 | 鱼你一起专用：把六个标签翻译成她的情绪参数和 `〔身体指令〕`——`（吓）→surprised+〔＞＜〕`、`（困）→calm+〔闭眼〕`、`（吃）→happy+〔微笑〕`、`（乐）→happy+〔得意〕`、`（尬）→〔冷汗〕`、`（疑）→〔圈圈眼〕`；谜题提示带 `〔眼镜 竖食指〕`。指令算进她的 `bubbleMaxChars`（默认 26），所以陪看句先按指令长度缩短再发；谜题句不缩，宁可让气泡拆成两条也不丢线索。关掉只发文字。 |
 | `fishWithUTone` | 语气词 | `false`；布尔值 | 鱼你一起专用：在句首加 `(轻笑)/(喘气)/(叹气)/(清嗓子)`。只对 MiniMax speech-2.8 系列生效，而且真的会出声；收尾/告别场景建议保持关闭。需要 `fishWithUScript` 同时打开。 |
-| `fishWithURequireTag` | 严格动作标签 | `false`；布尔值 | 鱼你一起专用，仅约束模型自动陪看播报：须以 `🐟` 开头（尾标签只决定动作，缺标签也播报，2026-12-10 起）；`（吓）` 仍须通过已有的确认惊吓门。即使关掉「只发有料的」，无 `🐟` 标记的普通陪看句仍只留在聊天。不补标签、不要求在正文解释；`🧩` 提示、玩家问答镜像、固定惊吓台词沿用原规则。与「脚本」开关独立。 |
+| `fishWithURequireTag` | 旧版兼容项 | `false`；布尔值 | 旧版鱼你一起启用「严格动作标签」时，沿用「只播有料」。重新选择播报模式并保存后，以新选择为准。 |
 | `petWithFrame` | 附带画面 | `false`；布尔值 | 将最新帧 URL 放入桌宠消息；玩家已看屏幕时通常关闭，远程/旁屏桌宠才考虑开启。 |
 | `petInterruptOnAsk` | 玩家提问时打断（schema 隐藏键） | `true`；布尔值 | 玩家发消息时取消独立桌宠尚未播放的生成，避免旧气泡盖住玩家回合；关闭则让当前句播完。 |
 | `petInterruptOnVoice` | 玩家说话时打断（schema 隐藏键） | `false`；布尔值 | 仅 `player` 麦克风通道识别到语音时打断，且 2.5 秒去抖；麦克风默认关闭，未做回声消除时建议保持关闭。 |
@@ -528,7 +553,7 @@ DSH 官方实验语音 Bundle 默认是本地 SenseVoice Provider；官方架构
 | 4 | `autoNotify=false` 会使主动唤醒、文本唤醒和事实吐槽的主动提醒失效；`textWakeEnabled` 只有在 `autoNotify=true` 时才有作用。 |
 | 5 | 普通画面唤醒受 `notifyMinGapMs` 和 `notifyMaxPer10Min`（除非 `notifyUnlimited=true`）限制；文本唤醒另有 `textWakeGapSec`/`textWakeMaxPer10Min`，但 `puzzleShareQuota=true` 时还要让位于共享的 `notifyMinGapMs`。 |
 | 6 | 场景门会静默菜单、制作名单、外部页面和惊吓期间的普通输出；结局卡/收尾属于优先事件，可越过普通间隔一次。重复的屏幕文字没有新对白/换镜时也不再重复唤醒。 |
-| 7 | 桌宠只接收带 marker 的自动回复：`petOnlyMarked=true` 时陪看要 `🐟`，解谜模式允许 `🧩`；聊天正文仍可保留完整回复。 |
+| 7 | 桌宠按播报模式接收自动回复：「只播有料」要求鱼标记，「无话不谈」也接收无标记回复。两档都会先去掉开头的标记再播报。 |
 
 > `changeDrift`、`changeLocalCut`、`changeAreaCut` 和 `goreFastChannel` 属于采样/非文字画面分组，但它们决定哪些画面事件进入提醒门；VLM 的 `visionSalient` 例外会自己产生一次高显著唤醒，详见下表。
 

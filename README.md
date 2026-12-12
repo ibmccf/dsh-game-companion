@@ -57,15 +57,15 @@
 ### 3. 会离开本机的三条路径
 
 1. **唤醒与对话材料随 DSH 会话发给模型服务**：附图帧、屏幕上的字、语音转写、记忆摘要，以及你在聊天里说的话。`game_look` 返回的 PNG 只是一条本机路径，模型调用 `read_image` 之后，图片才进入对话。
-2. **远端识别（可选）**：`deepseek-asr` 将获准通道的短语音片段送到 DeepSeek 官方 API；`http-api` 送到你配置的 OpenAI 兼容端点（本机 HTTP 地址也需要授权）。每路默认不允许发送，须在「声音与转写」单独勾选；撤回并保存后不再提交该路的新片段。`faster-whisper`、`qwen3-asr`、`dsh-speech` 都在本机转写。另有独立的 `deepseek-flash` 字幕识别选项，只发送字幕裁图，不受音频权限控制。
+2. **远端识别（可选）**：`deepseek-asr` 将获准通道的短语音片段送到 DeepSeek 官方 API；`qwen-cloud` 送到千问AI平台（platform.qianwenai.com）的 Qwen-ASR（热词作为即时热词随请求发送；API Key 保存在 DSH 凭据库的 `DASHSCOPE_API_KEY`，设置页只显示来源、不回显值，留空则读环境变量/`.env` 兜底）；`http-api` 送到你配置的 OpenAI 兼容端点（本机 HTTP 地址也需要授权）。每路默认不允许发送，须在「声音与转写」单独勾选；撤回并保存后不再提交该路的新片段。`faster-whisper`、`qwen3-asr`、`dsh-speech` 都在本机转写。另有独立的 `deepseek-flash` 字幕识别选项，默认只发送字幕裁图，不受音频权限控制；若在「读取范围 → 游戏画面全域」显式勾选「允许整帧上云」，则会把捕获裁剪后的整帧游戏画面发给同一个官方视觉接口（按图片 token 计费，有每 10 分钟配额，全屏/浏览器来源没有裁剪时不上传）。
 3. **桌宠后端**：默认 `petBackend=off`；独立桌宠默认走 `127.0.0.1:17890`，它的云语音（`cloudMode=azure` / `qwen` / `http`，默认 `stub` 不联网）只把气泡文字交给 TTS，不发画面与语音，合成结果缓存在桌宠自己的 `tts-cache`；如果你把 `petBackend=webhook` 或 `dsh-pet` 的 `petEndpoint` 填成远程地址，气泡文字也会 POST 过去（只发文字和本机帧 URL，不发画面本身）；`petBackend=fish-withu` 完全不联网——气泡在同一个 Host 进程里直接交给 `dsh-fish-withu`，只有它自己的 TTS 设置可能出网。
 
 这些路径取决于正在使用的 DSH 会话、你选用的识别引擎及桌宠配置；没有独立的插件遥测上传。
 
 ### 4. 本地跑的组件
 
-- OCR：RapidOCR 侧车（`127.0.0.1:8765`）或 Windows 自带 OCR；字幕只读对话带，解谜线索巡检默认读整帧（`puzzleClueRegion` 可改成对话带或指定矩形）。
-- ASR：本地 `faster-whisper`、本地 Qwen3-ASR-0.6B 或 DSH 内置 SenseVoice；切句、情绪、声音事件用本地 sherpa-onnx 模型。
+- OCR：RapidOCR 侧车（`127.0.0.1:8765`）或 Windows 自带 OCR；字幕只读对话带，解谜线索巡检默认读整帧（`puzzleClueRegion` 可改成对话带或指定矩形）。「读取范围」（`ocrFrameMode`）可把文字读取改成整块游戏画面，或只读变化的小块并定期整帧补扫（变化区域用本地 RapidOCR；整块画面可用本地 RapidOCR、本地小米 OCR，或在显式同意后走 DeepSeek 云端，详见配置文档）。
+- ASR：本地 `faster-whisper`、本地 Qwen3-ASR-0.6B 或 DSH 内置 SenseVoice；云端另有 `deepseek-asr` 与 `qwen-cloud`（千问云，逐通道授权、热词作为即时热词发送）。切句、情绪、声音事件用本地 sherpa-onnx 模型。
 - 小 VLM（`visionVlm`，默认关）：只连本机 Ollama `127.0.0.1:11434`，拒绝 `*-cloud` 之类的远程模型。
 - 语义记忆（实验，默认关，`127.0.0.1:8769`）和可选的 Z3 求解器侧车（`127.0.0.1:8767`）也只走本机回环。
 - 所有侧车只监听 `127.0.0.1`，不对局域网开放。

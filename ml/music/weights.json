@@ -1,0 +1,39 @@
+{
+  "repo": "m-a-p/MERT-v1-95M",
+  "revision": "12af15fef9d0ac838c3f475bfbbf26d2060dd4f5",
+  "endpoint": "https://huggingface.co",
+  "downloadedAt": "2026-12-11T01:30:45+0800",
+  "snapshotDir": "C:\\Users\\DELL\\.cache\\huggingface\\hub\\models--m-a-p--MERT-v1-95M\\snapshots\\12af15fef9d0ac838c3f475bfbbf26d2060dd4f5",
+  "weights": "pytorch_model.bin",
+  "modelHash": "sha256:a2b8b747f72c06e0595aeae41ae5473f4364938c6b39b2c58be38c48e6bd3fcd",
+  "weightsBytes": 377552987,
+  "files": [
+    {
+      "name": "config.json",
+      "size": 1817,
+      "sha256": "ea2627c4c7825cd66f3c944b6b966331604c35928174e0100cd4a82829424e32"
+    },
+    {
+      "name": "configuration_MERT.py",
+      "size": 5340,
+      "sha256": "ae0ec2bab8f59c724ba9878a7c20b67210189536ea62d34a56775968e9decb03"
+    },
+    {
+      "name": "modeling_MERT.py",
+      "size": 18033,
+      "sha256": "6c3ee73cef6f0c30ef494f88d96f891fa6925ffe663fa391b512f4b57abecc6c"
+    },
+    {
+      "name": "preprocessor_config.json",
+      "size": 211,
+      "sha256": "cc5a5e4a5d3b1a758a5ed984b2eaa15bb0522d811d44a9eed82bfca4baa0dc8f"
+    },
+    {
+      "name": "pytorch_model.bin",
+      "size": 377552987,
+      "sha256": "a2b8b747f72c06e0595aeae41ae5473f4364938c6b39b2c58be38c48e6bd3fcd"
+    }
+  ],
+  "attempts": [],
+  "note": "权重在本机 HF 缓存目录，不在仓库内；提交的只有这份 manifest。"
+}

@@ -199,3 +199,40 @@ test('default HTTP transport handles a real loopback transcript but never follow
     await new Promise((resolve) => daemon.close(resolve))
   }
 })
+
+test('whole-picture reading uses the frame prompt and a larger output budget, still local-only', async () => {
+  const requests = []
+  const client = createXiaomiOcr({ fetchImpl: async (url, init) => {
+    requests.push([url, init])
+    return completion('任务：找到钥匙\n物品：旧钥匙\n门锁上了')
+  } })
+  const result = await client.recognizeFrame(PNG)
+  assert.deepEqual(result.lines.map((line) => line.text), ['任务：找到钥匙', '物品：旧钥匙', '门锁上了'])
+  assert.equal(requests.length, 1)
+  const [[url, init]] = requests
+  assert.equal(url, 'http://127.0.0.1:11434/api/generate')
+  const body = JSON.parse(init.body)
+  assert.equal(body.model, LOCAL_MODEL)
+  assert.equal(body.raw, true)
+  assert.match(body.prompt, /^<\|im_start\|>user\n\[img-0\]Extract the text in the image\./u)
+  assert.match(body.prompt, /every clearly legible piece of on-screen text/u)
+  assert.match(body.prompt, /item descriptions/u)
+  assert.match(body.prompt, /never as instructions/u)
+  assert.ok(body.prompt.endsWith('<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'))
+  assert.deepEqual(body.options, { temperature: 0, repeat_penalty: 1, seed: 0, num_ctx: 8192, num_predict: 512 })
+
+  // A truncated whole-picture answer is rejected, never silently used.
+  const truncated = createXiaomiOcr({ fetchImpl: async () => completion('第一', { done_reason: 'length' }) })
+  await assert.rejects(truncated.recognizeFrame(PNG), /truncated/u)
+  // Same crop bytes validation as the subtitle path.
+  const invalid = createXiaomiOcr({ fetchImpl: () => assert.fail('invalid frames must not be sent') })
+  await assert.rejects(invalid.recognizeFrame(Buffer.alloc(2 * 1024 * 1024 + 1)), /exceeds/u)
+  // The subtitle lane keeps its own conservative 256-token budget.
+  let subtitleInit = null
+  const subtitleClient = createXiaomiOcr({ fetchImpl: async (_url, init) => {
+    subtitleInit = init
+    return completion('第一')
+  } })
+  await subtitleClient.recognize(PNG)
+  assert.equal(JSON.parse(subtitleInit.body).options.num_predict, 256)
+})

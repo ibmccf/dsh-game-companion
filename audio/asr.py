@@ -11,6 +11,8 @@ is a configuration change, not a code change:
                               the plugin host transcribes it with the Host's own
                               SenseVoice service (see asr_runtime.AsrRuntime)
   engine "deepseek-asr"   -> deferred: the plugin host calls the official DeepSeek ASR API
+  engine "qwen-cloud"     -> deferred: the plugin host calls Alibaba Cloud DashScope
+                              Qwen ASR (hotwords travel as instant vocabulary)
 
 Every backend implements `transcribe(pcm_float32_16k) -> {"text", "language", "ms"}`.
 Deferred engines have no Python backend on purpose: their WAV is handed to the Host, and
@@ -410,7 +412,7 @@ def create_backend(config):
             language=language,
             hotwords=hotwords,
         )
-    if engine in ("dsh-speech", "deepseek-asr"):
+    if engine in ("dsh-speech", "deepseek-asr", "qwen-cloud"):
         raise ValueError(
             f"{engine} is transcribed by the plugin host, not by this sidecar; "
             "the sidecar should only cut and tag utterances for it"

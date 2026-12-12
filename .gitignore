@@ -73,7 +73,10 @@ review-*/
 *.jsonl.zstd
 *.jsonl.zst
 docs/PLAN-*.md
+docs/*-PLAN-*.md
 docs/*IMPLEMENTATION_PLAN.md
+docs/*-RESEARCH-*.md
+docs/*-MATERIALS-*.csv
 docs/ASR-REMEDIATION-RECORD.md
 docs/REFERENCE-watch-along.md
 docs/OPTIMIZATION.md

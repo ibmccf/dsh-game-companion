@@ -7,12 +7,16 @@
  */
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setImmediate as flush } from 'node:timers/promises'
 import test from 'node:test'
 import { CaptureAgent } from '../lib/agent-client.js'
 import { apply } from '../index.js'
 
 /** Invoke one registered web route with a minimal Node request/response pair. */
-function reply(handler, method) {
+function reply(handler, method, body) {
   return new Promise((resolve, reject) => {
     const req = Object.assign(new EventEmitter(), { method, socket: { remoteAddress: '127.0.0.1' } })
     let status
@@ -21,6 +25,10 @@ function reply(handler, method) {
         writeHead(code) { status = code },
         end(value) { resolve({ status, value: typeof value === 'string' && value !== '' ? JSON.parse(value) : null }) },
       })
+      if (body) {
+        req.emit('data', JSON.stringify(body))
+        req.emit('end')
+      }
     } catch (error) { reject(error) }
   })
 }
@@ -48,12 +56,14 @@ function fakePet({ ready = true, running = true } = {}) {
 function harness(t, initial, pet) {
   t.mock.method(CaptureAgent.prototype, 'ensure', async function () { return this })
   const routes = new Map()
+  const tools = new Map()
+  const events = []
   const unload = []
   const store = { decisionLog: false, ocrEngine: 'off', captureMode: 'screen', ...initial }
   apply({
-    tools: { register() {} },
+    tools: { register(tool) { tools.set(tool.name, tool) } },
     systemPrompt: { section() {} },
-    on() {},
+    on(name, listener) { if (name === 'session/event') events.push(listener) },
     effect(register) { unload.push(register()) },
     inject(dependencies, register) {
       if (!dependencies.includes('webServer')) return
@@ -64,8 +74,58 @@ function harness(t, initial, pet) {
   return {
     store,
     routes,
+    bind: id => tools.get('game_watch').execute({ action: 'bind' }, { agent: { session: { id }, followup() {} } }),
+    async emit(id, type, data) {
+      for (const listener of events) await listener({ header: { id } }, { type, data })
+      await flush()
+    },
     cleanup() { for (const off of unload) if (typeof off === 'function') off() },
   }
+}
+
+for (const delegate of [false, true]) {
+  test(`chat reaches the watch pet before any wake, delegate=${delegate}`, { timeout: 5000 }, async t => {
+    const outDir = await mkdtemp(join(tmpdir(), 'companion-chat-'))
+    t.mock.method(CaptureAgent.prototype, 'start', async () => ({
+      sourceMode: 'window', captureStatus: 'ok', hwnd: 23, pid: 47, w: 800, h: 600, title: 'fixture',
+    }))
+    t.mock.method(CaptureAgent.prototype, 'stop', async () => ({}))
+    const pet = fakePet()
+    const host = harness(t, {
+      outDir, captureMode: 'window', processName: 'fixture.exe', autoNotify: false, memoryEnabled: false,
+      petBackend: 'fish-withu', petOnlyMarked: false, petChatReplyEnabled: false, petDelegateToPet: delegate,
+    }, pet)
+    const toggle = enabled => reply(host.routes.get('/dsh-game-companion/watch-toggle'), 'POST', { enabled })
+    const ask = id => host.emit(id, 'user/message', { role: 'user', source: { kind: 'user' }, content: '你好' })
+    const answer = (id, content) => host.emit(id, 'assistant/message', { role: 'assistant', content })
+    try {
+      await host.bind('watch')
+      await answer('watch', '尚未开启')
+      assert.equal((await toggle(true)).value.running, true)
+      await ask('watch')
+      await answer('other', '无关会话')
+      await answer('watch', '普通回答。')
+      assert.deepEqual(pet.says.map(s => s.text), ['普通回答。'])
+      host.store.petOnlyMarked = true
+      await ask('watch')
+      await answer('watch', '偏好仍然关闭')
+      assert.equal(pet.says.length, 1)
+      host.store.petChatReplyEnabled = true
+      await host.bind('new')
+      await ask('new')
+      await answer('watch', '旧会话')
+      await host.emit('new', 'assistant/message', { message: { role: 'assistant', content: [
+        { type: 'text', text: '第一段。' }, { type: 'thinking', text: '不应显示' },
+        { type: 'text', text: '第二段。' },
+      ] } })
+      assert.equal(pet.says.length, 2)
+      assert.match(pet.says[1].text, /^第一段。\s*第二段。$/)
+    } finally {
+      await toggle(false)
+      host.cleanup()
+      await rm(outDir, { recursive: true, force: true })
+    }
+  })
 }
 
 test('the status route reports the loaded fish-withu pet and its window', async (t) => {

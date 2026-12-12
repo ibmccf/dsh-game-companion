@@ -42,7 +42,7 @@ test('the bubble budget is reduced before shaping so the cue still fits', () => 
   // The unchanged path still uses the caller's cap; the delegated path skips it
   // (petDelegateToPet hands the whole line to her own splitter).
   assert.match(petSay, /const shaped = delegate/)
-  assert.match(petSay, /: shapeForPet\(text, shapedLimit\)/)
+  assert.match(petSay, /: shapeForPet\(text, shapedLimit, allowInternalState\)/)
 })
 
 test('one reply only cues its first bubble', () => {

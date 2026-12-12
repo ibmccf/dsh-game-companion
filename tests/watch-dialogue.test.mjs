@@ -30,6 +30,7 @@ test('normal mode prefers a live binding and creates a fallback if deleted', asy
   assert.equal(created.length, 0)
   sessions.delete('session-bound')
   assert.equal((await route.resolve(valid)).id, 'session-fallback')
+  assert.equal(route.targetId(), 'session-fallback')
   await route.resolve(valid)
   assert.equal(created.length, 1)
 })

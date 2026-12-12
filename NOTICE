@@ -28,6 +28,10 @@ dsh-game-companion（肥鱼实况 / Fat Fish Live）
 > implemented. If any of its code is ever reused, the Apache-2.0 §4 obligations
 > (license copy, attribution notices, modified-file markings) will be applied.
 
+- **dsh-video-watching** — <https://github.com/Murphy2000-cyk/dsh-video-watching>
+  - 许可：MIT，© 2026 ChengYK。
+  - 本项目的使用方式：动作描述支路（`lib/action-caption.js`、`ml/video/action_worker.py` 的 `strip`）调研时参考了该仓库的机制与参数——变化面积曲线挑帧、拼图条带+每格时间码、预算先行、逐批记录+硬闸门思想、降级三态口径。全部代码在本仓库独立实现，**未复制其源代码**。若将来复制其代码片段，必须在此保留其 MIT 版权声明与许可全文。
+
 ## 二、运行时使用的第三方组件
 
 以下组件不在本仓库中分发，许可证以各自发布页为准；表中列出所在环节，便于审计。
@@ -47,6 +51,9 @@ dsh-game-companion（肥鱼实况 / Fat Fish Live）
 | [Silero VAD](https://github.com/snakers4/silero-vad) | 人声判定模型 | MIT | 模型随上述环境安装，权重不入库 |
 | [Z3](https://github.com/Z3Prover/z3) | 可选谜题求解侧车 | MIT | `requirements-solver.txt` |
 | [Ollama](https://ollama.com/) | 可选本机小 VLM（默认关） | MIT | 用户自行安装，只走 `127.0.0.1` |
+| [Pillow](https://python-pillow.org/) | 动作描述条带拼图（worker `strip`） | MIT-CMU | `ml/venv` 已有，不新增依赖 |
+| Qwen3-VL（Ollama 本地模型） | 动作描述本地后端（默认关） | 模型卡 Apache-2.0（落地时复核当前 tag） | 插件不分发权重；由用户本机安装 |
+| 云端 VLM API（用户自选厂商） | 动作描述云端后端（默认关，需显式同意） | 厂商 ToS / 数据处理条款 | 用户自备 key（只存环境变量名），插件只做客户端、不存储 key、不落盘请求体 |
 | Windows Graphics Capture / DirectX | WGC 取帧后端 | 操作系统 API | 随 Windows 提供（`lib/native/wgc/` 为本项目自写宿主与 DLL 源码） |
 | DeepSeek Harness (DSH) | 插件宿主、会话与 `dsh-speech` | 随宿主分发 | 用户安装的 DSH 提供 |
 

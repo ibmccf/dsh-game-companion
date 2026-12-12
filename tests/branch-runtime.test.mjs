@@ -212,3 +212,59 @@ test('the action branch waits for a verified window instead of spawning', async 
   assert.equal(imported, 1)
   assert.equal(runtime.snapshot().action.state, 'running')
 })
+
+function fakeCaptionModule(record) {
+  return {
+    createActionCaption(options) {
+      record.captionOptions = options
+      return {
+        setEpoch(epoch) { record.captionEpoch = epoch },
+        async submit(candidate) {
+          record.submitted = candidate.candidateId
+          return {
+            candidateId: candidate.candidateId, startMs: candidate.startMs, endMs: candidate.endMs,
+            status: 'ok', text: '金发女孩在涂鸦', fields: { who: '金发女孩', verb: '涂鸦' },
+            confidence: 0.8, frameRefs: [1, 2], epoch: 1, latencyMs: 100,
+          }
+        },
+        snapshot() { return { mode: options.settings.actionCaption } },
+      }
+    },
+  }
+}
+
+test('caption shadow describes and records an event but never feeds wakes; on feeds recentActionCaptions', async (t) => {
+  for (const [mode, logText] of [['shadow', false], ['on', false], ['on', true]]) {
+    const record = { candidates: [{ candidateId: 'a-1', startMs: 1000, endMs: 4000, topK: [], frames: [{ seq: 1, ms: 1000, path: 'raw/1.jpg' }] }] }
+    const logs = []
+    const events = []
+    const runtime = createBranchRuntime({
+      root: '.',
+      python: 'python',
+      importAction: async () => fakeActionBranch(record),
+      importCaption: async () => fakeCaptionModule(record),
+      onActionCaption: async (entry) => events.push(entry),
+      spawnImpl: () => ({ on() {}, stdin: { end() {} }, kill() {} }),
+      log: async (kind, payload) => logs.push({ kind, payload }),
+    })
+    t.after(() => runtime.stop('test-done'))
+    await runtime.start({ actionMode: 'shadow', actionCaption: mode, actionCaptionLogText: logText }, { hwnd: 5, pid: 6 })
+    await runtime.drainAction()
+    assert.equal(record.submitted, 'a-1')
+    assert.equal(events.length, 1, mode + ': ok caption reaches the event-table hook')
+    assert.equal(events[0].text, '金发女孩在涂鸦')
+    const recent = runtime.recentActionCaptions()
+    if (mode === 'on') assert.equal(recent.length, 1)
+    else assert.equal(recent.length, 0, 'shadow captions must not feed wake input')
+    const shadowLog = logs.filter((e) => e.kind === 'action-shadow').at(-1)
+    assert.equal(shadowLog.payload.captionStatus, 'ok')
+    if (logText) {
+      assert.equal(shadowLog.payload.captionText, '金发女孩在涂鸦', 'opt-in mode writes the full caption text into the log row')
+    } else {
+      assert.equal(JSON.stringify(logs).includes('金发女孩在涂鸦'), false, 'caption text stays out of decision logs')
+      assert.equal('captionText' in shadowLog.payload, false)
+    }
+    assert.equal(JSON.stringify(logs).includes('raw/1.jpg'), false, 'frame paths stay out of decision logs')
+    await runtime.stop('test-done')
+  }
+})

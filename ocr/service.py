@@ -10,9 +10,17 @@ HTTP protocol:
   GET  /health                     -> {"ok", "engine", "quality", "instance", "loadMs", "pid", "error"?}
   POST /ocr   (raw PNG/JPEG body)  -> {"lines": [{"text", "y", "score"}], "ms", "w", "h"}
   POST /ocr-batch (JSON)           -> {"lines": [{"text", "y", "score", "i"}], "ms", "n"}
+  POST /ocr-scene (JSON)           -> {"lines", "regions", "full", "ms", "w", "h"}
   POST /sheet (JSON)               -> PNG: labelled contact sheet of several moments
   POST /zoom  (JSON)               -> PNG: one moment, cropped and enlarged
   POST /shutdown                   -> {"ok": true} (matching x-dsh-ocr-shutdown-token header)
+
+`/ocr-scene` takes {image, references?, enhance?}. With no reference frame, or one
+whose size differs from the image, it reads the whole frame; otherwise up to three
+references are diffed against it, only the changed regions are cropped out of the
+*original* image and read separately, and a frame with more than four regions or
+half its area changed falls back to a whole-frame read. Every box is a fraction of
+the whole image.
 
 `/sheet` takes {images, cols, labels, maxEdge}; `/zoom` takes {image, rect, maxEdge}.
 Both are pure image work — no OCR model is involved, so they answer even when the
@@ -130,7 +138,7 @@ def decode_image(data):
 
 
 def raw_lines(result):
-    """Pull (text, absolute pixel centre, score) out of a rapidocr result."""
+    """Pull (text, absolute pixel centre, score, pixel box) out of a result."""
     texts = getattr(result, "txts", None) or []
     scores = getattr(result, "scores", None) or []
     boxes = getattr(result, "boxes", None)
@@ -139,19 +147,26 @@ def raw_lines(result):
         if not text:
             continue
         centre = None
+        box = None
         if boxes is not None and index < len(boxes):
             try:
-                ys = [float(point[1]) for point in boxes[index]]
-                centre = (min(ys) + max(ys)) / 2
+                # rapidocr hands back four corner points; a caller that wants to
+                # map a crop back to the frame only needs the axis-aligned rect.
+                points = [(float(point[0]), float(point[1])) for point in boxes[index]]
+                xs = [point[0] for point in points]
+                ys = [point[1] for point in points]
+                box = [min(xs), min(ys), max(xs), max(ys)]
+                centre = (box[1] + box[3]) / 2
             except Exception:  # noqa: BLE001 - geometry is optional
                 centre = None
+                box = None
         score = None
         if index < len(scores):
             try:
                 score = round(float(scores[index]), 4)
             except Exception:  # noqa: BLE001
                 score = None
-        out.append({"text": text, "centre": centre, "score": score})
+        out.append({"text": text, "centre": centre, "score": score, "box": box})
     return out
 
 
@@ -163,6 +178,89 @@ def lines_from_result(result, height):
         y = round(centre / height, 3) if (centre is not None and height) else None
         lines.append({"text": item["text"], "y": y, "score": item["score"]})
     return lines
+
+
+def scene_regions(image, references):
+    """Find changed tiles, then pad the original image crops around the glyphs."""
+    import cv2
+    import numpy as np
+
+    height, width = image.shape[:2]
+    full = (0, 0, width, height)
+    if not references or any(reference.shape != image.shape for reference in references):
+        return [full], True
+
+    changed = np.zeros((height, width), dtype=bool)
+    for reference in references:
+        changed |= cv2.absdiff(image, reference).max(axis=2) >= 20
+
+    tile = max(24, min(72, width // 20))
+    cols, rows = (width + tile - 1) // tile, (height + tile - 1) // tile
+    padded = np.pad(changed, ((0, rows * tile - height), (0, cols * tile - width)))
+    counts = padded.reshape(rows, tile, cols, tile).sum(axis=(1, 3))
+    hot = (counts >= max(6, tile * tile // 240)).astype('uint8')
+    count, _, stats, _ = cv2.connectedComponentsWithStats(hot, connectivity=8)
+    if count > 17:
+        return [full], True
+
+    regions = []
+    pad_x, pad_y = max(48, width // 12), max(22, height // 24)
+    for x, y, w, h, _ in stats[1:]:
+        left, top = max(0, int(x) * tile - pad_x), max(0, int(y) * tile - pad_y)
+        right = min(width, int(x + w) * tile + pad_x)
+        bottom = min(height, int(y + h) * tile + pad_y)
+        index = 0
+        while index < len(regions):
+            a, b, c, d = regions[index]
+            if left < c and a < right and top < d and b < bottom:
+                left, top = min(left, a), min(top, b)
+                right, bottom = max(right, c), max(bottom, d)
+                regions.pop(index)
+                index = 0
+            else:
+                index += 1
+        regions.append((left, top, right, bottom))
+
+    if len(regions) > 4 or sum((r - l) * (b - t) for l, t, r, b in regions) >= width * height * 0.5:
+        return [full], True
+    return regions, False
+
+
+def recognize_scene(engine, image, references):
+    """
+    OCR only the changed parts of a frame, then map boxes back to the frame.
+
+    `scene_regions` answers which pixel rectangles changed; this crops each one
+    out of the *original* image (no pixel pruning: a word that did not change
+    but sits inside the padded region still needs its unchanged neighbours to be
+    read correctly), reads it with one engine call per region, and converts
+    rapidocr's crop-local box into fractions of the whole image. `y` is the
+    vertical centre of that box, the same convention `/ocr` uses, so existing
+    scene parsing keeps working on the returned lines.
+    """
+    regions, full = scene_regions(image, references)
+    height, width = image.shape[:2]
+    lines = []
+    for left, top, right, bottom in regions:
+        result = engine(image[top:bottom, left:right])
+        for item in raw_lines(result):
+            box = item["box"]
+            y = None
+            if box is not None:
+                x1 = max(0.0, min(1.0, (left + box[0]) / width))
+                y1 = max(0.0, min(1.0, (top + box[1]) / height))
+                x2 = max(0.0, min(1.0, (left + box[2]) / width))
+                y2 = max(0.0, min(1.0, (top + box[3]) / height))
+                box = [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)]
+                y = round((y1 + y2) / 2, 4)
+            lines.append({"text": item["text"], "score": item["score"], "box": box, "y": y})
+    return {
+        "lines": lines,
+        "regions": [[round(left / width, 4), round(top / height, 4),
+                     round((right - left) / width, 4), round((bottom - top) / height, 4)]
+                    for left, top, right, bottom in regions],
+        "full": full,
+    }
 
 
 def stack_bands(images, gap=24):
@@ -400,7 +498,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True})
             self.server.shutdown()  # request thread, not the server thread
             return
-        if path in ("/ocr", "/ocr-region", "/ocr-batch"):
+        if path in ("/ocr", "/ocr-region", "/ocr-batch", "/ocr-scene"):
             engine, _, error = self.server.engine_state
             if engine is None:
                 self._json(503, {"error": error or "RapidOCR is starting"})
@@ -418,6 +516,42 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("rect must be [x, y, w, h] as fractions of the image")
                 edge = payload.get("maxEdge")
                 self._png(crop_and_scale(image, rect, int(edge) if isinstance(edge, (int, float)) else 1400))
+            except Exception as exc:  # noqa: BLE001 - report, never crash the server
+                self._json(400, {"error": str(exc)})
+            return
+        if path == "/ocr-scene":
+            try:
+                import base64
+                payload = self._json_body()
+                raw = str(payload.get("image") or "")
+                if raw == "":
+                    raise ValueError("image must be one base64 PNG/JPEG string")
+                image = decode_image(base64.b64decode(raw))
+                items = payload.get("references") or []
+                if not isinstance(items, list):
+                    raise ValueError("references must be an array of base64 PNG/JPEG strings")
+                if len(items) > 3:
+                    raise ValueError("at most 3 reference frames per request")
+                references = [decode_image(base64.b64decode(item)) for item in items]
+                # Timed from here so `ms` covers the optional enhancement and the
+                # per-region OCR the caller paid for.
+                started = time.time()
+                enhance = payload.get("enhance")
+                if enhance:
+                    # The references get the same treatment as the frame, so the
+                    # frame diff still compares like with like.
+                    image = enhance_image(image, enhance)
+                    references = [enhance_image(reference, enhance) for reference in references]
+                scene = recognize_scene(self.engine, image, references)
+                ms = int((time.time() - started) * 1000)
+                self._json(200, {
+                    "lines": scene["lines"],
+                    "regions": scene["regions"],
+                    "full": scene["full"],
+                    "ms": ms,
+                    "w": int(image.shape[1]),
+                    "h": int(image.shape[0]),
+                })
             except Exception as exc:  # noqa: BLE001 - report, never crash the server
                 self._json(400, {"error": str(exc)})
             return

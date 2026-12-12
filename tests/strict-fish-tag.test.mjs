@@ -1,15 +1,50 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { STRICT_FISH_TAG_HINT, TAG_ANIMATIONS, splitMarker, splitTag, strictFishTagSkip } from '../lib/pet-tag.js'
+import { TAG_ANIMATIONS, parsePetReply, petReplyHint } from '../lib/pet-tag.js'
+import { chatReplyToPetSegments } from '../lib/chat-mirror.js'
+import { normalizeWakeReply } from '../lib/wake-input.js'
 
 const source = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
 
 function skip(text) {
-  const { text: body } = splitTag(text)
-  const { marker } = splitMarker(body)
-  return strictFishTagSkip(marker)
+  return parsePetReply(text, { puzzle: true }).allowed ? '' : 'missing-fish-marker'
 }
+
+for (const onlyMarked of [false, true]) {
+  for (const animations of [false, true]) {
+    test(`delivery onlyMarked=${onlyMarked}, animations=${animations}`, () => {
+      const options = { onlyMarked, animations }
+      const marked = parsePetReply(' 🐟 这下懂了（疑）。', options)
+      assert.equal(marked.allowed, true)
+      assert.equal(marked.body, '这下懂了。')
+      assert.equal(marked.anim, animations ? TAG_ANIMATIONS.疑 : null)
+      assert.equal(marked.tag, animations ? '疑' : null)
+      assert.equal(parsePetReply('🐟这下懂了。', options).allowed, true)
+      assert.equal(parsePetReply('这下懂了。', options).allowed, !onlyMarked)
+      const ordinary = parsePetReply('这下懂了。（乐）', options)
+      assert.equal(ordinary.allowed, !onlyMarked)
+      assert.equal(ordinary.body, '这下懂了。')
+      assert.equal(ordinary.anim, animations ? TAG_ANIMATIONS.乐 : null)
+      assert.equal(parsePetReply('结算了。', { ...options, fact: true }).allowed, !onlyMarked)
+      assert.equal(parsePetReply('🧩 看门牌。', options).allowed, false)
+      assert.equal(parsePetReply('🧩 看门牌。', { ...options, puzzle: true }).allowed, true)
+      assert.equal(normalizeWakeReply(parsePetReply('🐟 无（疑）', options).body).kind, 'none')
+      assert.equal(parsePetReply('🐟（乐）', options).body, '')
+      assert.equal(parsePetReply('🐟这条🐟真大（旁白）', options).body, '这条🐟真大（旁白）')
+      const hint = petReplyHint(onlyMarked, animations)
+      assert.equal(hint.includes('只播以'), onlyMarked)
+      assert.equal(hint.includes('（疑）'), animations)
+    })
+  }
+}
+
+test('chat mirror and delegated text never speak the marker or gesture', () => {
+  for (const delegate of [true, false]) {
+    const plan = chatReplyToPetSegments('🐟\uFE0F 这下懂了。（乐）', { delegate })
+    assert.deepEqual(plan.segments, ['这下懂了。'])
+  }
+})
 
 test('the marker gates delivery, the trailing tag only picks a gesture', () => {
   // Every tagged line is delivered — that did not change.
@@ -28,25 +63,14 @@ test('the marker gates delivery, the trailing tag only picks a gesture', () => {
   assert.equal(skip('🧩 对照门上的符号和纸条。'), '', 'legacy puzzle rules apply unchanged')
 })
 
-test('strict hint says the tag is optional and the marker decides delivery', () => {
-  assert.match(STRICT_FISH_TAG_HINT, /以 🐟 开头的句子就会交给鱼你一起/)
-  assert.match(STRICT_FISH_TAG_HINT, /句尾不带动作标签也照样播报/)
-  assert.match(STRICT_FISH_TAG_HINT, /准确性优先.*照常在聊天里回答.*不必解释/)
-  assert.match(STRICT_FISH_TAG_HINT, /解谜句 🧩 和「无」照常/)
-  for (const tag of Object.keys(TAG_ANIMATIONS)) assert.ok(STRICT_FISH_TAG_HINT.includes(`（${tag}）`))
-})
-
-test('Host applies the filter only to automatic Fish with U replies, before pet routing', () => {
-  assert.match(source, /fishWithURequireTag: z\.boolean\(\)\.default\(false\)\.volatile\(\)/)
-  assert.match(source, /const strictFishTagEnabled = \(\) => petBackendKind\(\) === 'fish-withu' && fishWithURequireTag\(\)/)
+test('Host strips the marker before splitting or delegating and preserves direct chat and scare paths', () => {
   const reply = source.slice(source.indexOf('const receipt = activeDelivery'), source.indexOf("status: 'accepted',\n      shortened: shaped.shortened"))
-  assert.match(reply, /if \(!receipt\) \{[\s\S]*companionTurnToken !== null[\s\S]*mirrorChatReplyToPet\(message, block\.text\)[\s\S]*const strictSkip = strictFishTag \? strictFishTagSkip\(marked\.marker, animation\)/)
-  assert.match(reply, /animation = null[\s\S]*strictFishTagSkip\(marked\.marker, animation\)/)
-  assert.match(reply, /if \(strictSkip !== ''\) \{[\s\S]*status: 'chat-only', reason: strictSkip[^\n]*\n\s*return[\s\S]*if \(petOnlyMarked\(\)[\s\S]*petSay\(value, receipt, sayOptions\)/)
+  assert.match(reply, /if \(!receipt\) \{[\s\S]*onlyMarked && companionTurnToken !== null[\s\S]*mirrorChatReplyToPet\(message, message\.text\)/)
+  assert.match(reply, /value = tagged\.body[\s\S]*if \(!tagged\.allowed\)[\s\S]*splitPetText\(value,[\s\S]*preparePetText\(value\)[\s\S]*petSay\(value, receipt, sayOptions\)/)
   assert.match(source, /async function deliverCannedScareReaction\([\s\S]*petSay\(line, null, \{ animation: anim/)
 })
 
 test('one final-send hint covers every watch template, but not puzzle-only notices', () => {
   assert.match(source, /await sendNotice\(winner\.text, \{ \.\.\.winner\.options, puzzleOnly: winner\.kind === 'puzzle-notice'/)
-  assert.match(source, /if \(strictFishTagEnabled\(\) && !options\.puzzleOnly\) \{[\s\S]*body \+= rule[\s\S]*bodyWithImage \+= rule[\s\S]*await wakeContent\(body, bodyWithImage/)
+  assert.match(source, /!options\.puzzleOnly\) \{\s*const rule = .*petReplyHint\(markedRepliesOnly\(\), petAnimations\(\)\)[\s\S]*body \+= rule[\s\S]*bodyWithImage \+= rule[\s\S]*await wakeContent\(body, bodyWithImage/)
 })

@@ -59,11 +59,14 @@ test('the memory space is never derived from the puzzle game id', () => {
 test('the clue line is copied, then falls through to the historical filters', () => {
   // Copy first, no diversion: between the copy call and the historical filter
   // chain there must be no `continue` (only the additive world observation).
+  // The filter chain now also counts its rejections for the frame-OCR diagnostic
+  // (`onReject`), so the literal is `if (...) { if (reject) ... }`.
   const clueCall = source.indexOf('recordClueLine(text, at, label')
   assert.notEqual(clueCall, -1)
-  const noise = source.indexOf('if (isNoiseLine(text) || isChromeLine(text) || isHostUi(text)) continue', clueCall)
+  const noise = source.indexOf('if (isNoiseLine(text) || isChromeLine(text) || isHostUi(text)) {', clueCall)
   assert.notEqual(noise, -1, 'historical filter chain missing after the clue copy')
   assert.doesNotMatch(source.slice(clueCall, noise), /continue/)
+  assert.match(source.slice(noise, noise + 120), /continue/, 'the historical filters still skip the line')
 })
 
 test('the clue channel does not write watch state', () => {
@@ -91,8 +94,8 @@ test('the prompt base is never mutated by the appendix', () => {
 })
 
 test('both markers are accepted, but only the fish marker with the extension off', () => {
-  assert.match(source, /const marked = splitMarker\(value\)/)
-  assert.match(source, /marked\.marker === 'fish' \|\| \(puzzleMode\(\) && marked\.marker === 'puzzle'\)/)
+  assert.match(source, /parsePetReply\(value, \{\s*onlyMarked, animations: petAnimations\(\), puzzle: puzzleMode\(\)/)
+  assert.match(source, /if \(!tagged\.allowed\)/)
 })
 
 test('look widths match the historical values', () => {

@@ -59,7 +59,7 @@ import { isNoiseLine as isChromeLine, nextGapMsFromConfig, scoreBeat } from './l
 import { createPetQueue } from './lib/pet-queue.js'
 import { PET_FACT_CAP, PET_LINE_CAP, PET_PUZZLE_CAP, graphemeLength, preparePetText, shapePetLine, splitPetText, speechPlan } from './lib/pet-contract.js'
 import { chatReplyToPetSegments } from './lib/chat-mirror.js'
-import { IDLE_ANIMATIONS, PET_MARKER, PUZZLE_MARKER, TAG_ANIMATIONS, TAG_HINT, STRICT_FISH_TAG_HINT, splitMarker, splitTag, strictFishTagSkip } from './lib/pet-tag.js'
+import { IDLE_ANIMATIONS, PET_MARKER, PUZZLE_MARKER, TAG_ANIMATIONS, petReplyHint, parsePetReply, splitMarker } from './lib/pet-tag.js'
 import { endingMarkerOf } from './lib/ending-marker.js'
 import { isEndingWakeFresh, isRepeatedScreenOnly, isSceneSuppressed, isWrapUpDue } from './lib/wake-gate.js'
 import {
@@ -93,8 +93,25 @@ import { runConsolidationAttempt } from './lib/consolidate-runner.js'
 import { createSelfEchoRing, isSelfEcho, ECHO_CLAUSE_DEFAULTS } from './lib/echo.js'
 import { clueEligibility, hasClueHostChrome, shortNumberNoticeAllowed } from './lib/clue-eligibility.js'
 import { cleanMemorySpace, memorySpaceFromVideoTitle, videoPartitionFromTitle } from './lib/memory-space.js'
+import { MAX_HOTWORDS, formatAliasText, formatHotwordText, mergeAliases, mergeHotwords, parseAliasText, parseHotwordText, removeHotwords } from './lib/hotwords.js'
 import { isClueLine, isFormatNoise, isHostUi } from './lib/text-filters.js'
 import { createOcrClueConfirmation } from './lib/ocr-clue-confirmation.js'
+import {
+  DEFAULT_FRAME_SWEEP_SEC,
+  MAX_FRAME_SWEEP_SEC,
+  OCR_FRAME_MODE_LABELS,
+  createSceneDedupe,
+  isBrowserProcess,
+  isOcrFrameMode,
+  normalizeOcrFrameMode,
+  parseSceneResponse,
+  planScenePass,
+  positionBucket,
+  sceneCropKey,
+  sceneFrameGate,
+  sceneFrameSummary,
+  scenePassDecision,
+} from './lib/scene-ocr.js'
 import { createCandidateTracker } from './lib/proper-noun.js'
 import { MODE_PUZZLE, resolveMode } from './lib/mode.js'
 import {
@@ -123,7 +140,20 @@ import { allowedAsrChannels, channelLabel, channelStartPayload, dedupeChannels, 
 import { matchesWindowAudioBinding, sameWindowAudioTarget, verifiedWindowAudioTarget } from './lib/window-audio.js'
 import { createBranchRuntime } from './lib/branch-runtime.js'
 import { tagToEmotion } from './lib/pet-emotion.js'
-import { DEEPSEEK_ASR_ENGINE as ASR_ENGINE_DEEPSEEK, CLOUD_ASR_MIN_GAP_MS, cloudAsrEnabledForWatch, cloudAsrSegmentFresh, transcribeWithDeepSeek } from './lib/deepseek-asr.js'
+import { DEEPSEEK_ASR_ENGINE as ASR_ENGINE_DEEPSEEK, CLOUD_ASR_MIN_GAP_MS, cloudAsrEnabledForWatch, cloudAsrSegmentFresh, isCloudAsrEngine, transcribeWithDeepSeek } from './lib/deepseek-asr.js'
+import {
+  QWEN_ASR_DEFAULT_BASE_URL,
+  QWEN_ASR_DEFAULT_MODEL,
+  QWEN_ASR_CREDENTIAL_REF,
+  QWEN_ASR_ENGINE as ASR_ENGINE_QWEN_CLOUD,
+  buildQwenVocabulary,
+  clearQwenCloudKey,
+  hasQwenCloudKey,
+  normalizeQwenBaseUrl,
+  qwenCredentialState,
+  storeQwenCloudKey,
+  transcribeWithQwen,
+} from './lib/qwen-asr.js'
 import { DEEPSEEK_KEY_HELP, hasDeepSeekCloudKey } from './lib/deepseek-cloud.js'
 import { farewellMarkerOf } from './lib/farewell.js'
 import { createEmbedClient } from './lib/embed-client.js'
@@ -133,8 +163,8 @@ import { buildFacts, describeFacts, normalizeRegions } from './lib/scene-parse.j
 import { BUDGET_WINDOW_MS, MAX_FRAME_AGE_MS, VISION_STATS_EMPTY, bumpVisionStats, fallbackLine, normalizeVisionConfig, probeOllamaModel, requestOllamaCaption, shouldCaption, warmOllamaModel } from './lib/vision-client.js'
 import { SALIENT_DEFAULTS, createSalientGate, decodeCells, destructionVerdict, goreSignature, salientPrompt } from './lib/gore-watch.js'
 import { createCaptionTracker } from './lib/vision-caption.js'
-import { createXiaomiOcr } from './lib/xiaomi-ocr.js'
-import { createFlashOcr, FLASH_OCR_ENGINE, FLASH_OCR_MAX_BYTES, flashSubtitleCrop, matchesFlashSubtitleCrop } from './lib/deepseek-flash-ocr.js'
+import { createXiaomiOcr, XIAOMI_OCR_MAX_BYTES } from './lib/xiaomi-ocr.js'
+import { createFlashOcr, FLASH_FRAME_MAX_BYTES, FLASH_OCR_ENGINE, FLASH_OCR_MAX_BYTES, flashSubtitleCrop, matchesFlashSubtitleCrop } from './lib/deepseek-flash-ocr.js'
 import { intersectionOverUnion, validateCaptureRect } from './lib/rect-fit.js'
 import { DEBRIEF_TEMPLATE, buildDialogue, buildTimeline, filterWindow, framesToCopy, parseJsonl, renderPrompt, renderStats, summarize } from './lib/debrief.js'
 import { createSceneEvidence } from './lib/scene-evidence.js'
@@ -178,7 +208,7 @@ import {
 } from './lib/puzzle-state.js'
 import { isScareMuted, isScareSound, isScareVoice, noteScare, pickScareReactionLine, scareReactionAllowed, tensionFromAudio, buildFlashWakeText, buildScareWakeText } from './lib/scare.js'
 import { SCARE_FRAME_WINDOW_MS, createScareGate } from './lib/scare-gate.js'
-import { deliveryTag, formatSpeechBlock, normalizeWakeReply, sourceTag } from './lib/wake-input.js'
+import { deliveryTag, formatActionBlock, formatSpeechBlock, normalizeWakeReply, sourceTag } from './lib/wake-input.js'
 import { effectiveWakePrompt, VISUAL_ENTITY_CHECK, WAKE_PROMPT_PRESETS, resolveWakePrompt, resolveWakePromptPreset } from './lib/wake-prompts.js'
 import { resolveCaptureRect } from './lib/capture-rect.js'
 import { findBox, fractionsOf, nextRelocation } from './lib/video-box.js'
@@ -240,7 +270,7 @@ export const name = 'game-companion'
 export const inject = ['tools', 'systemPrompt']
 
 /** Bumped whenever behavior changes, so status can prove which loaded generation answered. */
-export const BUILD = 62
+export const BUILD = 64
 
 /** Where the schema library was finally resolved from, surfaced by `game_config`. */
 let schemaSource = 'unresolved'
@@ -341,6 +371,11 @@ export const Config = z === undefined
     asrLanguage: z.string().default('zh').volatile(),
     asrApiUrl: z.string().default('').volatile(),
     asrApiKeyEnv: z.string().default('').volatile(),
+    /** 千问AI平台（platform.qianwenai.com）的 Qwen-ASR（"千问云 ASR"）。 */
+    asrQwenCloudBaseUrl: z.string().default(QWEN_ASR_DEFAULT_BASE_URL).volatile(),
+    /** 旧版明文 Key，仅作读取兜底；新 Key 保存在 DSH 凭据库（DASHSCOPE_API_KEY）。 */
+    asrQwenCloudApiKey: z.string().default('').volatile(),
+    asrQwenCloudModel: z.string().default(QWEN_ASR_DEFAULT_MODEL).volatile(),
     asrVadThreshold: z.number().default(-42).volatile(),
     /** Hearing tags: emotion + acoustic event for each utterance (needs the
      *  SenseVoice weights; missing weights only mean no emotion, never no text). */
@@ -377,6 +412,28 @@ export const Config = z === undefined
     actionRetainDebugFrames: z.boolean().default(false).volatile(),
     actionWorkerTimeoutMs: z.number().default(5000).volatile(),
     /**
+     * 动作描述支路（2026-12-11 开发计划）：把动作候选 episode 的人物动作描述交给
+     * 本地/云端 VLM，只产出观察、不做提醒决定。off 不复制帧、不调用模型；shadow 只写
+     * 事件与状态日志、不注入唤醒；on 把最近两条描述注入唤醒输入。全部 volatile。
+     */
+    actionCaption: z.union([z.const('off'), z.const('shadow'), z.const('on')]).default('off').volatile(),
+    actionCaptionModel: z.string().default('qwen3-vl:2b-instruct').volatile(),
+    actionCaptionMaxPer10Min: z.number().default(6).volatile(),
+    actionCaptionTimeoutMs: z.number().default(12000).volatile(),
+    actionCaptionStripFrames: z.number().default(8).volatile(),
+    actionCaptionBackend: z.union([z.const('local'), z.const('cloud')]).default('local').volatile(),
+    actionCaptionCloudUrl: z.string().default('').volatile(),
+    actionCaptionCloudModel: z.string().default('').volatile(),
+    /** 只存环境变量名，绝不存 key 本体（与 asrApiKeyEnv 同一套做法）。 */
+    actionCaptionCloudKeyEnv: z.string().default('').volatile(),
+    actionCaptionCloudTimeoutMs: z.number().default(15000).volatile(),
+    actionCaptionCloudMaxPer10Min: z.number().default(6).volatile(),
+    /** 云端会把拼图条带发往第三方：必须显式同意。 */
+    actionCaptionCloudConsent: z.boolean().default(false).volatile(),
+    actionCaptionCloudAllowUncropped: z.boolean().default(false).volatile(),
+    /** 默认关：描述文本不进任何日志文件。打开后每条 ok 描述的全文写进 action-shadow 决策日志行（captionText），仅供本机回看。 */
+    actionCaptionLogText: z.boolean().default(false).volatile(),
+    /**
      * 音乐描述支路（2026-12-11 计划）。取源是原生助手的 48 kHz 并行旁路，
      * 不是 16 kHz 转写流的重采样。off 时不启动侧车、不加载权重。
      */
@@ -393,6 +450,12 @@ export const Config = z === undefined
     asrHotwords: z.string().default('').volatile(),
     /** Store hotwords in the current game/video memory space. */
     asrHotwordsByVideo: z.boolean().default(false).volatile(),
+    /**
+     * 动态热词：让模型把确认过的人名写进当前游戏的空间，下一句转写就用上。
+     * 关着时 game_memory action=hotwords 只读不写——热词表是转写提示词，
+     * 谁来改、什么时候改，应该由玩家决定。
+     */
+    dynamicHotwords: z.boolean().default(false).volatile(),
     /** Transcripts below this confidence are context-only. */
     asrMinConfidence: z.number().default(0.55).volatile(),
     /** OCR band: the dialogue box inside the captured window, as height fractions
@@ -401,6 +464,34 @@ export const Config = z === undefined
     ocrBandBottom: z.number().default(0.9).volatile(),
     /** 'x,y,w,h' relative to the capture; wins over the two fractions when set. */
     ocrBandRect: z.string().default('').volatile(),
+    /**
+     * Which part of the picture OCR reads:
+     *   'band'   — the subtitle band (default; today's behaviour);
+     *   'full'   — the whole cropped game picture on every triggered pass;
+     *   'change' — only the regions that changed since the last read, with a
+     *              full-frame sweep every ocrFrameSweepSec seconds.
+     * 'change' needs the local RapidOCR sidecar (region crops + line boxes).
+     * 'full' also accepts the local xiaomi-ocr Ollama model (nothing leaves the
+     * machine, slow, generative context only) and deepseek-flash once the player
+     * turns on ocrFrameCloudConsent. A browser/desktop source still needs a
+     * verified player crop; until then the band pipeline keeps running unchanged.
+     */
+    ocrFrameMode: z.string().default('band').volatile(),
+    /** Full-frame sweep interval for ocrFrameMode='change' (0–300 s; 0 = off). */
+    ocrFrameSweepSec: z.number().default(DEFAULT_FRAME_SWEEP_SEC).volatile(),
+    /** Text + position de-duplication for the frame modes: report once while shown. */
+    ocrFrameDedupe: z.boolean().default(true).volatile(),
+    /**
+     * 整帧上云同意开关（默认关）。
+     *
+     * 只有 ocrFrameMode='full' 且 ocrEngine='deepseek-flash' 时生效：把经
+     * captureRect/播放器裁剪后的整帧游戏画面发给 DeepSeek 官方视觉接口。
+     * 字幕条带路径的「只发字幕裁图」承诺不受影响。整屏模式或浏览器窗口在
+     * 没有裁剪时不会上传（避免把桌面/地址栏送出去）。
+     */
+    ocrFrameCloudConsent: z.boolean().default(false).volatile(),
+    /** 整帧上云每 10 分钟的次数上限（0 = 不限；默认 6）。 */
+    ocrFrameCloudMaxPer10Min: z.number().default(6).volatile(),
     /** 'x,y,w,h' relative to the capture, used for every saved frame: crop to the
      *  video area so page chrome and a floating pet panel never reach the model.
      *  Pixels are anchored to one window size; fractions (0–1) are recomputed per
@@ -1110,7 +1201,7 @@ const CONFIG_PARAMETERS = {
     fishWithUTone: { type: 'boolean', description: 'Fish with U only: prepend an interjection like (轻笑)/(喘气) for the voice. Only MiniMax speech-2.8 models honour it, and it is audible, so it defaults off.' },
     fishWithURequireTag: { type: 'boolean', description: 'Fish with U only, off by default: automatically speak model watch replies only if they start with 🐟. The trailing action tag is optional and only picks the gesture; a reply without 🐟 stays in chat. Puzzle hints, direct chat mirroring and fixed scare lines are unchanged.' },
     petWithFrame: { type: 'boolean', description: 'Attach the newest frame to the pet line. Off by default: the player is already looking at that frame.' },
-    petChatReplyEnabled: { type: 'boolean', description: 'Also show (and, with petSpeak, read out) the answer to a question the player typed during watch. Long markdown answers are reduced to one or two complete bubble sentences. Default on.' },
+    petChatReplyEnabled: { type: 'boolean', description: 'In Highlights only, also send replies to the player’s questions in the watch session to the pet. Default on. All replies always includes chat and preserves this preference.' },
     banterMode: { type: 'string', enum: ['off', 'lines', 'facts'], description: 'Off, dialogue lines, or confirmed HUD facts (replaces generic background reactions; use hudRect).' },
     visionVlm: { type: 'boolean', description: 'Add one local-Ollama caption to a wake whose frame OCR could not read. Off by default; never delays the wake (bounded grace, cached per frame).' },
     visionVlmModel: { type: 'string', description: "Installed Ollama vision model, e.g. qwen3.5:0.8b or qwen3-vl:2b-instruct. Hosted/cloud tags are refused." },
@@ -1188,6 +1279,7 @@ const CONFIG_PARAMETERS = {
     notifyMaxPer10Min: { type: 'number', description: 'Reminder cap per ten-minute window while notifyUnlimited is off; 0 also means unlimited.' },
     asrHotwords: { type: 'string', description: 'Comma-separated names the transcriber should get right (also used as cast hints for auto-memory).' },
     asrHotwordsByVideo: { type: 'boolean', description: 'Store and load hotwords in the current game/video memory space instead of using only the global list.' },
+    dynamicHotwords: { type: 'boolean', description: 'Let the model add confirmed names to this game\'s hotword list (and record 听错→正确 spellings) while watching. Off: the list is read-only from the tool.' },
     asrMinConfidence: { type: 'number', description: 'ASR confidence floor (0–1). Lower-confidence transcripts remain context-only and do not become facts or clues.' },
     asrTags: { type: 'boolean', description: 'Tag each utterance with emotion and acoustic event (SenseVoice weights required; missing weights only mean no emotion, never no text).' },
     asrArtifactFilter: { type: 'boolean', description: 'Drop transcripts the model invented out of music or noise (watermarks, loops, impossible speech rate).' },
@@ -1198,6 +1290,11 @@ const CONFIG_PARAMETERS = {
     ocrBandTop: { type: 'number', description: 'OCR band top edge as a fraction of the capture (0–1). Default 0.55.' },
     ocrBandBottom: { type: 'number', description: 'OCR band bottom edge as a fraction of the capture (0–1). Default 0.9.' },
     ocrBandRect: { type: 'string', description: "'x,y,w,h' OCR band relative to the capture; wins over the fractions when set." },
+    ocrFrameMode: { type: 'string', enum: ['band', 'full', 'change'], description: "Which part of the picture OCR reads: band = the subtitle band (default, cheapest and unchanged); full = the whole cropped game picture every triggered pass (sees prompts in the middle of the screen, highest OCR cost); change = only the changed regions since the last read, with a full-frame sweep every ocrFrameSweepSec seconds (everyday mode). full works with the local RapidOCR engine, with the local xiaomi-ocr Ollama model (nothing leaves the machine, but slow and generative: recorded as context, never evidence), or with deepseek-flash when ocrFrameCloudConsent is on. change needs the local RapidOCR engine (region crops + line boxes). A browser window needs a verified player crop (or a manual captureRect) before a frame read; until then it falls back to the band." },
+    ocrFrameSweepSec: { type: 'number', description: 'Full-frame sweep interval for ocrFrameMode=change, in seconds (0–300; 0 disables the timed sweep). Default 20. A sweep also happens on the first pass, after a scene cut and when the player crop moves.' },
+    ocrFrameDedupe: { type: 'boolean', description: 'Frame modes: report a line once while it stays on screen, keyed by text + position; the same text reappearing after it disappeared is recorded again. Default on.' },
+    ocrFrameCloudConsent: { type: 'boolean', description: 'Whole-picture cloud consent (default false). Only with ocrFrameMode=full AND ocrEngine=deepseek-flash: the captureRect-cropped game picture (never the desktop or an uncropped browser window) is sent to the official DeepSeek vision API. The subtitle band path keeps its own "subtitle crop only" guarantee. Off keeps the band fallback.' },
+    ocrFrameCloudMaxPer10Min: { type: 'number', description: 'Whole-picture cloud reads allowed per ten minutes (0–60; 0 = unlimited; default 6). Each read costs image tokens.' },
     captureRect: { type: 'string', description: "'x,y,w,h' crop applied to every saved frame (the video area). Pixels (0,0,900,500) are anchored to one window size and rescaled after a resize; fractions (0.078,0.329,0.442,0.421) are recomputed per frame and never go stale. Empty keeps the whole window." },
     autoVideoBox: { type: 'boolean', description: 'Find the largest player-like rectangle in the window and move captureRect after it is seen in two consecutive checks. Useful when page layout or scroll changes.' },
     videoBoxIntervalSec: { type: 'number', description: 'Seconds between low-resolution player-box checks while watching (5–120). Default 10.' },
@@ -1238,6 +1335,20 @@ const CONFIG_PARAMETERS = {
     actionQueueBlocks: { type: 'number', description: 'How many pending frame blocks the action branch may hold (1–6, default 2). Overflow drops the oldest block and records a time gap instead of copying frames.' },
     actionRetainDebugFrames: { type: 'boolean', description: 'Keep the low-resolution frames a candidate cites as evidence (default false). Debug samples need a separate authorization, a retention period and a delete path.' },
     actionWorkerTimeoutMs: { type: 'number', description: 'How long one frame block may take before the block is dropped and the branch backs off (1000–30000, default 5000).' },
+    actionCaption: { type: 'string', enum: ['off', 'shadow', 'on'], description: 'Action-caption branch: off (default; copies no frames, calls no model), shadow (descriptions go to the event timeline and status logs only, never into wakes), or on (the newest two captions are injected into wake input). Descriptions are model output, never facts; this branch never wakes anyone by itself.' },
+    actionCaptionModel: { type: 'string', description: 'Local Ollama vision model for captions (default qwen3-vl:2b-instruct). Hosted/cloud aliases are refused.' },
+    actionCaptionMaxPer10Min: { type: 'number', description: 'Local caption calls allowed per 10 minutes (0–60, default 6). Excess episodes are skipped as skipped:quota.' },
+    actionCaptionTimeoutMs: { type: 'number', description: 'Local caption timeout in ms (1000–60000, default 12000). Timed-out captions are abandoned, never retried.' },
+    actionCaptionStripFrames: { type: 'number', description: 'Cells in the composed frame strip (4–8, default 8; 6 renders as 2 rows x 3 cols).' },
+    actionCaptionBackend: { type: 'string', enum: ['local', 'cloud'], description: 'Caption backend: local Ollama (default, images never leave this machine) or cloud OpenAI-compatible API. Switching backend never changes nomination or injection.' },
+    actionCaptionCloudUrl: { type: 'string', description: 'Cloud vision API base URL, https only (e.g. https://api.example.com/v1). Empty keeps cloud unavailable.' },
+    actionCaptionCloudModel: { type: 'string', description: 'Cloud vision model id. Empty keeps cloud unavailable.' },
+    actionCaptionCloudKeyEnv: { type: 'string', description: 'Name of the environment variable holding the cloud API key (e.g. QWEN_API_KEY). The key itself is never stored in the profile.' },
+    actionCaptionCloudTimeoutMs: { type: 'number', description: 'Cloud caption timeout in ms (1000–60000, default 15000). Failures are dropped, never retried or re-sent locally.' },
+    actionCaptionCloudMaxPer10Min: { type: 'number', description: 'Cloud caption calls allowed per 10 minutes (0–60, default 6); a separate budget from the local one.' },
+    actionCaptionCloudConsent: { type: 'boolean', description: 'Explicit consent to send strip images to the cloud endpoint. The image leaves this machine. Default false = never send.' },
+    actionCaptionCloudAllowUncropped: { type: 'boolean', description: 'Allow cloud strips in screen-capture mode without a captureRect crop. Default false refuses those sends (refused:no-crop).' },
+    actionCaptionLogText: { type: 'boolean', description: 'Write full caption text into the decision log (captionText on action-shadow rows). Local debugging only; default false keeps description text out of every log file.' },
     musicMode: { type: 'string', enum: ['off', 'shadow', 'assist'], description: 'Music-description branch: off (default), shadow (log labels, scores, latency and decisions; never speaks) or assist (append one description to an existing delivery only). Never an independent wake.' },
     musicModel: { type: 'string', enum: ['mert_v1_95m', 'baseline_mfcc'], description: 'mert_v1_95m uses the frozen MERT-v1-95M encoder plus a lightweight head; baseline_mfcc is the cheap-feature control that must be beaten before music features justify their cost.' },
     musicWindowMs: { type: 'number', description: 'Audio window length for the music branch (3000–8000 ms, default 5000).' },
@@ -1338,6 +1449,40 @@ const watcher = {  running: false,
   queue: null,
   /** Recently captured OCR band files, used to batch several moments per call. */
   ocrBands: [],
+  /**
+   * Frame-level OCR state (ocrFrameMode full/change).
+   *
+   * `refPath` is the last picture that was successfully read: the change mode
+   * diffs against it, so it already covers both a sudden prompt and a slow
+   * fade-in. `cropKey`/`cutsAtRef` invalidate that baseline when the geometry
+   * changed. The counters feed the status line, the decision log answers "how
+   * many OCR calls and how many new lines per minute" after the session.
+   */
+  sceneFrame: {
+    mode: 'band',
+    dedupe: true,
+    refPath: '',
+    refAt: 0,
+    cropKey: '',
+    cutsAtRef: 0,
+    lastSweepAt: 0,
+    sweepDue: false,
+    passes: 0,
+    fullPasses: 0,
+    changePasses: 0,
+    kept: 0,
+    lastAt: 0,
+    lastMs: 0,
+    lastReason: '',
+    lastRegions: 0,
+    lastLines: 0,
+    fallbackReason: '',
+    /** Whole-picture cloud budget: window start and reads already sent. */
+    cloudWindowStart: 0,
+    cloudCount: 0,
+    cloudQuotaLoggedAt: 0,
+    error: '',
+  },
   /** Line-level de-duplication: normalised text -> {key, hits, firstAt, emitted}. */
   seenLines: new Map(),
   /** Session repeat counter, used to silence watermarks and the host UI. */
@@ -1788,6 +1933,19 @@ export function apply(ctx, rawConfig) {
   const keepOcrBands = () => Math.round(numberOption(readOption(config, 'keepOcrBands', 6), 2, 12, 6))
   /** How many moments one OCR call reads (each extra frame costs inference time). */
   const ocrBatchSize = () => Math.round(numberOption(readOption(config, 'ocrBatchSize', 3), 1, 6, 3))
+  /**
+   * Which read range OCR uses. A legacy row has no field and must keep the band;
+   * an unknown value must not silently switch the whole OCR path off.
+   */
+  const ocrFrameMode = () => normalizeOcrFrameMode(readOption(config, 'ocrFrameMode', 'band'))
+  /** Timed full-frame sweep for change mode; 0 disables it (only change reads it). */
+  const ocrFrameSweepSec = () => Math.round(numberOption(readOption(config, 'ocrFrameSweepSec', DEFAULT_FRAME_SWEEP_SEC), 0, MAX_FRAME_SWEEP_SEC, DEFAULT_FRAME_SWEEP_SEC))
+  /** Text + position de-duplication for the frame modes; on by default. */
+  const ocrFrameDedupe = () => readOption(config, 'ocrFrameDedupe', true) !== false
+  /** Explicit consent to send the cropped whole game picture to DeepSeek. */
+  const ocrFrameCloudConsent = () => readOption(config, 'ocrFrameCloudConsent', false) === true
+  /** Whole-picture cloud reads allowed per ten minutes; 0 means unlimited. */
+  const ocrFrameCloudMaxPer10Min = () => Math.round(numberOption(readOption(config, 'ocrFrameCloudMaxPer10Min', 6), 0, 60, 6))
   /** Repeat count after which a low-information line is silenced. */
   const muteAfter = () => Math.round(numberOption(readOption(config, 'muteAfter', 3), 2, 20, 3))
   const fpsOption = () => Math.round(numberOption(readOption(config, 'fps', 8), 1, 20, 8))
@@ -1810,10 +1968,24 @@ export function apply(ctx, rawConfig) {
   watcher.seenLines = new Map()
   watcher.repeatCounts = new Map()
   watcher.mutedRepeats = new Set()
+  /**
+   * Frame-mode de-duplication ("text + position") lives for one plugin instance,
+   * exactly like seenLines: a reload starts with nothing on screen.
+   */
+  const sceneDedupe = createSceneDedupe()
+  resetOcrFrameState('apply')
   watcher.textEvents = []
   watcher.notifyMisses = 0
   watcher.notifyExhausted = false
+  /**
+   * A generative transcription is dialogue context, never a pixel measurement:
+   * it cannot corroborate a clue or correct ASR. Both frame-mode labels belong
+   * here too (`frame-cloud` from the DeepSeek vision path, `frame-xiaomi` from
+   * the local Ollama model); otherwise the whole-picture text would be recorded
+   * as if it were evidence.
+   */
   const isGeneratedOcr = (engine) => engine === 'xiaomi-ocr' || engine === FLASH_OCR_ENGINE
+    || engine === 'frame-cloud' || engine === 'frame-xiaomi'
   const configuredOcrEngine = () => {
     const value = String(readOption(config, 'ocrEngine', 'rapidocr')).toLowerCase()
     return ['windows', 'rapidocr', 'xiaomi-ocr', FLASH_OCR_ENGINE].includes(value) ? value : 'off'
@@ -2035,7 +2207,12 @@ export function apply(ctx, rawConfig) {
   }
   const actionMode = () => branchMode('actionMode')
   const musicMode = () => branchMode('musicMode')
-  const actionRawFrames = () => actionMode() !== 'off'
+  // 动作描述档位没有 assist：shadow=只记录，on=注入唤醒。拼错一律回落 off。
+  const actionCaption = () => {
+    const value = String(readOption(config, 'actionCaption', 'off') ?? 'off').trim().toLowerCase()
+    return value === 'shadow' || value === 'on' ? value : 'off'
+  }
+  const actionRawFrames = () => actionMode() !== 'off' || actionCaption() !== 'off'
   // Keep profile names here: runtime.start maps actionQueueBlocks to maxQueueBlocks.
   // Feeding that mapped object back into start would silently reset the queue limit.
   const branchConfigValues = () => ({
@@ -2047,6 +2224,23 @@ export function apply(ctx, rawConfig) {
     actionQueueBlocks: readOption(config, 'actionQueueBlocks', 2),
     actionRetainDebugFrames: readOption(config, 'actionRetainDebugFrames', false),
     actionWorkerTimeoutMs: readOption(config, 'actionWorkerTimeoutMs', 5000),
+    actionCaption: actionCaption(),
+    actionCaptionModel: readOption(config, 'actionCaptionModel', 'qwen3-vl:2b-instruct'),
+    actionCaptionMaxPer10Min: readOption(config, 'actionCaptionMaxPer10Min', 6),
+    actionCaptionTimeoutMs: readOption(config, 'actionCaptionTimeoutMs', 12000),
+    actionCaptionStripFrames: readOption(config, 'actionCaptionStripFrames', 8),
+    actionCaptionBackend: readOption(config, 'actionCaptionBackend', 'local') === 'cloud' ? 'cloud' : 'local',
+    actionCaptionCloudUrl: readOption(config, 'actionCaptionCloudUrl', ''),
+    actionCaptionCloudModel: readOption(config, 'actionCaptionCloudModel', ''),
+    actionCaptionCloudKeyEnv: readOption(config, 'actionCaptionCloudKeyEnv', ''),
+    actionCaptionCloudTimeoutMs: readOption(config, 'actionCaptionCloudTimeoutMs', 15000),
+    actionCaptionCloudMaxPer10Min: readOption(config, 'actionCaptionCloudMaxPer10Min', 6),
+    actionCaptionCloudConsent: readOption(config, 'actionCaptionCloudConsent', false) === true,
+    actionCaptionCloudAllowUncropped: readOption(config, 'actionCaptionCloudAllowUncropped', false) === true,
+    actionCaptionLogText: readOption(config, 'actionCaptionLogText', false) === true,
+    // 只喂云端门禁：screen 模式必须有裁剪才允许发条带（计划 §4.2）。
+    captureMode: readOption(config, 'captureMode', 'screen') === 'window' ? 'window' : 'screen',
+    hasCaptureRect: String(readOption(config, 'captureRect', '') ?? '').trim() !== '',
     musicMode: musicMode(),
     musicModel: readOption(config, 'musicModel', 'mert_v1_95m'),
     musicWindowMs: readOption(config, 'musicWindowMs', 5000),
@@ -2075,13 +2269,26 @@ export function apply(ctx, rawConfig) {
       // Shadow 的「本来会怎样」必须基于真实时间：普通通道最近一次唤醒的时刻。
       // 写死成 true 会让每条候选都变成 would-merge，等于没有判定。
       baselineWakeAt: () => watcher.notifyAt,
+      // 描述只进事件时间线（kind=action），不进 decisions 日志、不触发任何唤醒。
+      onActionCaption: (entry) => {
+        if (watcher.queue === null || !entry) return
+        watcher.queue.add('action', {
+          candidateId: entry.candidateId ?? null,
+          startMs: entry.startMs ?? null,
+          endMs: entry.endMs ?? null,
+          text: entry.text,
+          confidence: entry.confidence ?? null,
+          evidenceRefs: Array.isArray(entry.frameRefs) ? entry.frameRefs : [],
+          epoch: entry.epoch ?? null,
+        })
+      },
     })
     return branchRuntime
   }
   const verifiedBranchCapture = () => verifiedWindowAudioTarget(captureScope.snapshot())
   const startShadowBranches = async () => {
     const values = branchConfigValues()
-    if (values.actionMode === 'off' && values.musicMode === 'off') return null
+    if (values.actionMode === 'off' && values.musicMode === 'off' && values.actionCaption === 'off') return null
     return ensureBranchRuntime().start(values, verifiedBranchCapture())
   }
   const stopShadowBranches = async (reason) => {
@@ -2599,23 +2806,33 @@ export function apply(ctx, rawConfig) {
    *
    * @returns {string[]} the lines actually accepted, oldest first
    */
-  function recordOcrLines(lines, at, label = 'band', frame = '', insideVideo = false, reviewInsideVideo = insideVideo) {
+  function recordOcrLines(lines, at, label = 'band', frame = '', insideVideo = false, reviewInsideVideo = insideVideo, options = {}) {
     if (!captureValid()) return []
     if (hasClueHostChrome(lines)) {
       if (puzzleMode()) noteSuppress('ocr', 'host-chrome')
+      if (typeof options.onReject === 'function') options.onReject('host-chrome')
       return []
     }
     const accepted = []
     // A generative transcription is useful dialogue context, not a pixel-level
     // measurement or corroboration for clues, speaker identity, or ASR fusion.
     const generated = isGeneratedOcr(label)
+    // Frame modes key a line by text *and* position, so the same word in two
+    // places is two lines; the band pipeline keeps its historical text-only key.
+    const positionAware = options.positionAware === true
+    // Frame modes usually arrive already filtered by createSceneDedupe(): a line
+    // that is new or came back should be recorded even when it was said two
+    // seconds ago, so the historical 4 s guard becomes configurable.
+    const emitGapMs = Number.isFinite(Number(options.emitGapMs)) ? Math.max(0, Number(options.emitGapMs)) : 4000
+    const reject = typeof options.onReject === 'function' ? options.onReject : null
     for (const raw of lines) {
       const text = normalizeText(String(raw && raw.text !== undefined ? raw.text : '')).trim().slice(0, 200)
-      if (text.length < 2 || dropSelfEcho(text, at, 'ocr')) continue
+      if (text.length < 2) { if (reject) reject('short'); continue }
+      if (dropSelfEcho(text, at, 'ocr')) { if (reject) reject('self-echo'); continue }
       const origin = clueEvidenceOrigin(reviewInsideVideo)
-      if (clueSourceNoise({ ...origin, source: 'ocr', region: label, text })) continue
+      if (clueSourceNoise({ ...origin, source: 'ocr', region: label, text })) { if (reject) reject('clue-noise'); continue }
       const eligibility = clueEligibility(text, { ...origin, source: 'ocr', region: label })
-      if (['host-chrome', 'window-title', 'player-chrome'].includes(eligibility.reason)) continue
+      if (['host-chrome', 'window-title', 'player-chrome'].includes(eligibility.reason)) { if (reject) reject(eligibility.reason); continue }
       // Puzzle overlay: a pure clue line is *copied* to the clue channel and then
       // falls through to the historical filters untouched. `2413` is still
       // format noise for the subtitle channel, exactly as before; it is only the
@@ -2626,16 +2843,22 @@ export function apply(ctx, rawConfig) {
       // World model: a known room name in the line is evidence for "here". This
       // is additive and gated; it never changes the subtitle verdict.
       if (!generated && puzzleMode()) noteWorldObservation(text, at)
-      if (isNoiseLine(text) || isChromeLine(text) || isHostUi(text)) continue
-      const key = normalizeForCompare(text)
-      if (key.length === 0) continue
+      if (isNoiseLine(text) || isChromeLine(text) || isHostUi(text)) { if (reject) reject('noise'); continue }
+      const keyText = normalizeForCompare(text)
+      if (keyText.length === 0) { if (reject) reject('empty-key'); continue }
+      const bucket = positionAware ? positionBucket(raw && raw.box ? raw.box : null) : ''
+      const key = positionAware ? keyText + '\u0001' + bucket : keyText
 
       // Merge near-identical variants ('你好' vs '你妤') into one key so they do
       // not each count as a fresh line.
       let useKey = key
       for (const [known, state] of watcher.seenLines) {
-        if (Math.abs(known.length - key.length) > 8) continue
-        if (textSimilarity(known, key) >= 0.82) {
+        // Frame-mode keys only merge inside their own cell; band-mode entries are
+        // isolated from frame-mode entries when the player switches modes live.
+        if (positionAware ? state.bucket !== bucket : state.bucket !== undefined) continue
+        const knownText = state.text !== undefined ? state.text : known
+        if (Math.abs(knownText.length - keyText.length) > 8) continue
+        if (textSimilarity(knownText, keyText) >= 0.82) {
           useKey = known
           state.hits += 1
           state.lastAt = at
@@ -2644,18 +2867,19 @@ export function apply(ctx, rawConfig) {
       }
       let state = watcher.seenLines.get(useKey)
       if (state === undefined) {
-        state = { hits: 1, firstAt: at, lastAt: at, emittedAt: 0 }
+        state = { hits: 1, firstAt: at, lastAt: at, emittedAt: 0, text: keyText, ...(positionAware ? { bucket } : {}) }
         watcher.seenLines.set(useKey, state)
       }
-      if (watcher.mutedRepeats.has(useKey)) continue
+      if (watcher.mutedRepeats.has(useKey)) { if (reject) reject('muted-repeat'); continue }
       // A watermark or a fixed UI label shows up pass after pass with no CJK to
       // speak of. Dialogue almost never repeats three times in a row.
       if (state.hits >= muteAfter() && cjkCount(text) < 2) {
         watcher.mutedRepeats.add(useKey)
+        if (reject) reject('muted-repeat')
         continue
       }
       // Still the same line on screen: already reported, do not repeat it.
-      if (state.emittedAt > 0 && at - state.emittedAt < 4000) continue
+      if (state.emittedAt > 0 && at - state.emittedAt < emitGapMs) { if (reject) reject('same-line'); continue }
       state.emittedAt = at
 
       watcher.lastText = text
@@ -3502,12 +3726,533 @@ export function apply(ctx, rawConfig) {
     } catch {
       /* housekeeping: a leftover file must never break a capture */
     }
+    // Frame-mode baseline pictures are ours too: a stop must not leave one behind.
+    const reference = watcher.sceneFrame.refPath
+    if (reference !== '' && !watcher.pinnedFrames.has(reference)) await rm(reference, { force: true }).catch(() => {})
+  }
+
+  /**
+   * Reset the frame-level OCR session state.
+   *
+   * Called on start, when the mode changes live, and on stop. The reference
+   * picture is ours alone (`ocr-scene-ref-*`), so it is deleted; a frame pinned
+   * for evidence is left alone, exactly like the band cleanup.
+   */
+  function resetOcrFrameState(reason = '') {
+    const previous = watcher.sceneFrame.refPath
+    watcher.sceneFrame = {
+      mode: ocrFrameMode(),
+      dedupe: ocrFrameDedupe(),
+      refPath: '',
+      refAt: 0,
+      cropKey: '',
+      cutsAtRef: Number(watcher.cuts) || 0,
+      lastSweepAt: 0,
+      sweepDue: false,
+      passes: 0,
+      fullPasses: 0,
+      changePasses: 0,
+      kept: 0,
+      lastAt: 0,
+      lastMs: 0,
+      lastReason: '',
+      lastRegions: 0,
+      lastLines: 0,
+      fallbackReason: '',
+      cloudWindowStart: 0,
+      cloudCount: 0,
+      cloudQuotaLoggedAt: 0,
+      error: '',
+    }
+    sceneDedupe.reset()
+    if (previous !== '' && !watcher.pinnedFrames.has(previous)) void rm(previous, { force: true }).catch(() => {})
+    if (reason !== '' && reason !== 'apply') {
+      void appendDecision({ t: Date.now(), kind: 'ocr-frame-reset', reason: String(reason) })
+    }
+  }
+
+  /**
+   * Can the frame modes read the picture without feeding browser chrome back?
+   *
+   * A native game window is itself the game. A browser window or the desktop can
+   * only be read whole once a player crop exists (the confirmed player box or a
+   * manual captureRect); until then the band pipeline keeps running.
+   */
+  function ocrFrameAvailability() {
+    const source = captureScope.snapshot()
+    const crop = resolvedCaptureRect()
+    return {
+      ...sceneFrameGate({
+        sourceMode: source.mode,
+        processName: source.proc,
+        cropActive: crop.status === 'active' && Boolean(crop.rect),
+      }),
+      crop,
+    }
+  }
+
+  /** Log one fallback per reason instead of on every OCR pass. */
+  function noteOcrFrameFallback(reason) {
+    const key = String(reason === undefined || reason === null ? '' : reason)
+    if (watcher.sceneFrame.fallbackReason === key) return
+    watcher.sceneFrame.fallbackReason = key
+    void appendDecision({
+      t: Date.now(),
+      kind: 'ocr-frame-fallback',
+      mode: ocrFrameMode(),
+      engine: configuredOcrEngine(),
+      reason: key,
+      ...(key === 'cloud-consent-required' ? { consent: false } : {}),
+    })
+  }
+
+  /**
+   * Crop gate for the whole-picture cloud path.
+   *
+   * The local frame modes may read a fullscreen desktop (the player chose that
+   * source). Cloud upload is stricter: a screen or browser source must be
+   * cropped first, otherwise the desktop or the address bar would leave the
+   * machine. A native game window is itself the game and needs no crop.
+   */
+  function ocrFrameCloudAvailability() {
+    const source = captureScope.snapshot()
+    const crop = resolvedCaptureRect()
+    const active = crop.status === 'active' && Boolean(crop.rect)
+    const gate = sceneFrameGate({ sourceMode: source.mode, processName: source.proc, cropActive: active })
+    if (!gate.ok) return { ...gate, crop }
+    if (source.mode !== 'screen' && source.mode !== 'window') return { ok: false, reason: 'unknown-source', crop }
+    if (source.mode === 'screen' && !active) return { ok: false, reason: 'cloud-crop-required', crop }
+    return { ok: true, reason: gate.reason, crop }
+  }
+
+  /**
+   * One ten-minute budget for whole-picture uploads.
+   *
+   * Every read costs image tokens; without a budget a scene that changes often
+   * would upload every few seconds. The first skip in a window is logged once.
+   */
+  function cloudFrameQuota(at = Date.now()) {
+    const max = ocrFrameCloudMaxPer10Min()
+    const state = watcher.sceneFrame
+    const now = Date.now()
+    if (state.cloudWindowStart === 0 || now - state.cloudWindowStart >= 600_000) {
+      state.cloudWindowStart = now
+      state.cloudCount = 0
+      state.cloudQuotaLoggedAt = 0
+    }
+    if (max === 0) return { ok: true, remaining: Infinity }
+    if (state.cloudCount >= max) {
+      if (state.cloudQuotaLoggedAt !== state.cloudWindowStart) {
+        state.cloudQuotaLoggedAt = state.cloudWindowStart
+        void appendDecision({ t: at, kind: 'ocr-frame-cloud-skip', reason: 'quota', max })
+      }
+      return { ok: false, remaining: 0 }
+    }
+    return { ok: true, remaining: max - state.cloudCount }
+  }
+
+  /**
+   * Save the cropped game picture, shrinking it if the PNG exceeds the cloud cap.
+   *
+   * Capture already applies the player crop, so the bytes are the game picture
+   * (or the whole game window) and never the desktop. Returns null when the
+   * source stopped being current; throws when even the smallest retry is too big.
+   */
+  async function saveFrameWithinBudget(agent, token, maxBytes = FLASH_FRAME_MAX_BYTES) {
+    const cap = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Number(maxBytes) : FLASH_FRAME_MAX_BYTES
+    const widths = [watcher.settings.maxWidth, 1024, 768]
+      .filter((width, index, all) => Number.isFinite(width) && width > 0 && all.indexOf(width) === index)
+    let previousPath = ''
+    try {
+      for (const width of widths) {
+        const saved = await saveFromAgent(agent, width)
+        if (previousPath !== '') await rm(previousPath, { force: true }).catch(() => {})
+        previousPath = saved.path
+        if (!captureAccepted(saved.capture, token)) return null
+        const bytes = await stat(saved.path).then((info) => info.size).catch(() => 0)
+        if (bytes > 0 && bytes <= cap) return saved
+      }
+      throw new Error(`整帧 PNG 超过上限（${Math.round(cap / (1024 * 1024))} MiB）`)
+    } catch (error) {
+      if (previousPath !== '') await rm(previousPath, { force: true }).catch(() => {})
+      throw error
+    }
+  }
+
+  /**
+   * One whole-picture cloud OCR pass (`full` + `deepseek-flash`).
+   *
+   * Only reachable with the player's explicit `ocrFrameCloudConsent`; the
+   * subtitle path keeps its own "subtitle crop only" guarantee. The uploaded
+   * bytes are exactly the captureRect-cropped game picture that was just saved,
+   * and a screen/browser source without any crop is refused before capture.
+   *
+   * @returns {Promise<string[]>} recorded lines, oldest first
+   */
+  async function ocrFrameCloudAndRecord(agent, token) {
+    const state = watcher.sceneFrame
+    const availability = ocrFrameCloudAvailability()
+    if (!availability.ok) {
+      noteOcrFrameFallback(availability.reason)
+      return []
+    }
+    if (!ocrFrameCloudConsent()) {
+      noteOcrFrameFallback('cloud-consent-required')
+      return []
+    }
+    if (!cloudFrameQuota().ok) {
+      state.lastReason = 'cloud-quota'
+      return []
+    }
+    await mkdir(framesDir(), { recursive: true })
+    if (!captureValid(token)) return []
+    try {
+      const saved = await saveFrameWithinBudget(agent, token)
+      if (saved === null) return []
+      const bytes = await readFile(saved.path)
+      state.cloudCount += 1
+      const insideVideo = isInsideVideoRect(availability.crop.rect)
+      const reviewInsideVideo = reviewOcrRegion(availability.crop.rect, insideVideo)
+      const result = await flashOcr.recognizeFrame(bytes, {
+        sampledAt: saved.capture.sampledAt,
+        stillCurrent: () => captureAccepted(saved.capture, token)
+          && ocrEngine() === FLASH_OCR_ENGINE
+          && ocrFrameMode() === 'full'
+          && ocrFrameCloudConsent(),
+      })
+      if (result === null) return []
+      if (!captureValid(token)) return []
+      const at = Number(saved.capture.sampledAt) || Date.now()
+      const dedupe = ocrFrameDedupe()
+      // No boxes from the cloud answer: identity is the line itself, so the
+      // tracker still reports it once while it stays on screen and again after
+      // it disappears.
+      const candidates = dedupe ? sceneDedupe.filter(result.lines, at) : result.lines
+      const rejected = {}
+      const recorded = recordOcrLines(
+        candidates,
+        at,
+        'frame-cloud',
+        saved.path,
+        insideVideo,
+        reviewInsideVideo,
+        {
+          positionAware: true,
+          emitGapMs: dedupe ? 0 : 4000,
+          onReject: (reason) => { rejected[reason] = (Number(rejected[reason]) || 0) + 1 },
+        },
+      )
+      const filtered = Object.values(rejected).reduce((sum, count) => sum + (Number(count) || 0), 0)
+      Object.assign(state, {
+        mode: 'full',
+        dedupe,
+        passes: state.passes + 1,
+        fullPasses: state.fullPasses + 1,
+        kept: state.kept + recorded.length,
+        lastAt: at,
+        lastMs: result.ms,
+        lastReason: 'cloud-full',
+        lastRegions: 1,
+        lastLines: result.lines.length,
+        fallbackReason: '',
+        error: '',
+      })
+      void appendDecision({
+        ...scenePassDecision({
+          mode: 'full', full: true, reason: 'cloud-full', regions: 1,
+          lines: result.lines.length, kept: recorded.length, filtered, rejected,
+          at, ms: result.ms,
+        }),
+        engine: FLASH_OCR_ENGINE,
+        bytes: bytes.length,
+      })
+      return recorded
+    } catch (error) {
+      state.error = error instanceof Error ? error.message : String(error)
+      void appendDecision({
+        t: Date.now(), kind: 'ocr-frame-error', mode: 'full', engine: FLASH_OCR_ENGINE,
+        error: String(state.error).slice(0, 180),
+      })
+      return []
+    }
+  }
+
+  /**
+   * One whole-picture read with the local Xiaomi Ollama model (`full` only).
+   *
+   * The player's permission here is not a consent switch: the model runs on this
+   * machine and the picture never leaves it. What the picture is allowed to be is
+   * the same captureRect-cropped game frame as every other frame path (a browser
+   * window still needs a crop). The trade-off is speed and trust: a full picture
+   * takes seconds to tens of seconds on CPU, so this is for occasional
+   * verification, and the answer is generative context (`frame-xiaomi` is treated
+   * as generated: no boxes, no evidence, no clue copy), exactly like the
+   * subtitle path of the same engine.
+   *
+   * @returns {Promise<string[]>} recorded lines, oldest first
+   */
+  async function ocrFrameXiaomiAndRecord(agent, token) {
+    const state = watcher.sceneFrame
+    const availability = ocrFrameAvailability()
+    if (!availability.ok) {
+      noteOcrFrameFallback(availability.reason)
+      return []
+    }
+    await mkdir(framesDir(), { recursive: true })
+    if (!captureValid(token)) return []
+    try {
+      const saved = await saveFrameWithinBudget(agent, token, XIAOMI_OCR_MAX_BYTES)
+      if (saved === null) return []
+      const at = Number(saved.capture.sampledAt) || Date.now()
+      const insideVideo = isInsideVideoRect(availability.crop.rect)
+      const reviewInsideVideo = reviewOcrRegion(availability.crop.rect, insideVideo)
+      const stillCurrent = () => captureAccepted(saved.capture, token)
+        && ocrEngine() === 'xiaomi-ocr'
+        && ocrFrameMode() === 'full'
+      const result = await recognizeXiaomiFrame(saved.path, stillCurrent)
+      if (!result || !stillCurrent() || !captureValid(token)) return []
+      const dedupe = ocrFrameDedupe()
+      // No boxes from the generative model: identity is the line itself.
+      const candidates = dedupe ? sceneDedupe.filter(result.lines, at) : result.lines
+      const rejected = {}
+      const recorded = recordOcrLines(
+        candidates,
+        at,
+        'frame-xiaomi',
+        saved.path,
+        insideVideo,
+        reviewInsideVideo,
+        {
+          positionAware: true,
+          emitGapMs: dedupe ? 0 : 4000,
+          onReject: (reason) => { rejected[reason] = (Number(rejected[reason]) || 0) + 1 },
+        },
+      )
+      const filtered = Object.values(rejected).reduce((sum, count) => sum + (Number(count) || 0), 0)
+      Object.assign(state, {
+        mode: 'full',
+        dedupe,
+        passes: state.passes + 1,
+        fullPasses: state.fullPasses + 1,
+        kept: state.kept + recorded.length,
+        lastAt: at,
+        lastMs: result.ms,
+        lastReason: 'xiaomi-full',
+        lastRegions: 1,
+        lastLines: result.lines.length,
+        fallbackReason: '',
+        error: '',
+      })
+      void appendDecision({
+        ...scenePassDecision({
+          mode: 'full', full: true, reason: 'xiaomi-full', regions: 1,
+          lines: result.lines.length, kept: recorded.length, filtered, rejected,
+          at, ms: result.ms,
+        }),
+        engine: 'xiaomi-ocr',
+      })
+      return recorded
+    } catch (error) {
+      state.error = error instanceof Error ? error.message : String(error)
+      void appendDecision({
+        t: Date.now(), kind: 'ocr-frame-error', mode: 'full', engine: 'xiaomi-ocr',
+        error: String(state.error).slice(0, 180),
+      })
+      return []
+    }
+  }
+
+  /**
+   * One frame-level OCR pass (`ocrFrameMode` full or change).
+   *
+   * Capture is the same player-cropped frame every other saved picture uses, so
+   * the new modes never see the browser chrome the band path was built to
+   * avoid. `full` sends that picture alone; `change` sends it together with the
+   * last picture that was successfully read, and the service returns only OCR
+   * for the regions that differ. The service reads the *original* pixels of
+   * those regions — the diff only chooses where to look, it never erases
+   * characters.
+   *
+   * @returns {Promise<string[]>} recorded lines, oldest first
+   */
+  async function ocrFrameAndRecord(agent, token) {
+    const mode = ocrFrameMode()
+    const state = watcher.sceneFrame
+    if (state.mode !== mode) resetOcrFrameState('mode-change')
+    const dir = framesDir()
+    await mkdir(dir, { recursive: true })
+    await ensureOcrService()
+    if (!captureValid(token)) return []
+    const availability = ocrFrameAvailability()
+    if (!availability.ok) {
+      noteOcrFrameFallback(availability.reason)
+      return []
+    }
+    const crop = availability.crop
+    const cropKey = sceneCropKey(crop.rect)
+    try {
+      const saved = await saveFromAgent(agent, watcher.settings.maxWidth)
+      if (!captureAccepted(saved.capture, token)) return []
+      const at = Number(saved.capture.sampledAt) || Date.now()
+      const insideVideo = isInsideVideoRect(crop.rect)
+      const reviewInsideVideo = reviewOcrRegion(crop.rect, insideVideo)
+      // The baseline: the last picture that was actually read. A sudden prompt
+      // and a three-second fade-in both differ from it, so one reference covers
+      // both cases the plan calls for.
+      let reference = ''
+      if (state.refPath !== '') {
+        try {
+          reference = (await readFile(state.refPath)).toString('base64')
+        } catch {
+          reference = ''
+        }
+      }
+      const plan = planScenePass({
+        mode,
+        now: at,
+        lastSweepAt: state.lastSweepAt,
+        sweepSec: ocrFrameSweepSec(),
+        sweepDue: state.sweepDue === true,
+        hasReference: reference !== '',
+        cropKey,
+        referenceCropKey: state.cropKey,
+        cutSinceReference: Number(watcher.cuts) > Number(state.cutsAtRef),
+      })
+      state.sweepDue = false
+      const image = (await readFile(saved.path)).toString('base64')
+      const payload = { image }
+      if (!plan.full) payload.references = [reference]
+      const response = await fetch(`${ocrServiceUrl()}/ocr-scene`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(90000),
+      })
+      if (!response.ok) {
+        const detail = await response.text().catch(() => '')
+        throw new Error(`ocr scene answered HTTP ${response.status}${detail ? ': ' + detail.slice(0, 120) : ''}`)
+      }
+      const parsed = parseSceneResponse(await response.json())
+      const dedupe = ocrFrameDedupe()
+      const candidates = dedupe ? sceneDedupe.filter(parsed.lines, at) : parsed.lines
+      const rejected = {}
+      const recorded = recordOcrLines(
+        candidates,
+        at,
+        plan.full ? 'frame-full' : 'frame-change',
+        saved.path,
+        insideVideo,
+        reviewInsideVideo,
+        {
+          // Position-aware keys are what keep two identical buttons apart; the
+          // presence tracker above already decided which lines are new, so the
+          // historical 4 s repeat guard must not swallow a re-appearance.
+          positionAware: true,
+          emitGapMs: dedupe ? 0 : 4000,
+          onReject: (reason) => { rejected[reason] = (Number(rejected[reason]) || 0) + 1 },
+        },
+      )
+      if (!captureValid(token)) return recorded
+      // The picture just read becomes the new baseline. If the copy fails the
+      // next pass simply reads the full frame again.
+      let refPath = ''
+      try {
+        const candidatePath = join(dir, `ocr-scene-ref-${randomUUID()}.png`)
+        await copyFile(saved.path, candidatePath)
+        refPath = candidatePath
+      } catch {
+        refPath = ''
+      }
+      const previousRef = state.refPath
+      const filtered = Object.values(rejected).reduce((sum, count) => sum + (Number(count) || 0), 0)
+      Object.assign(state, {
+        mode,
+        dedupe,
+        refPath,
+        refAt: refPath === '' ? 0 : at,
+        cropKey,
+        cutsAtRef: Number(watcher.cuts) || 0,
+        lastSweepAt: plan.full ? at : state.lastSweepAt,
+        passes: state.passes + 1,
+        fullPasses: state.fullPasses + (plan.full ? 1 : 0),
+        changePasses: state.changePasses + (plan.full ? 0 : 1),
+        kept: state.kept + recorded.length,
+        lastAt: at,
+        lastMs: parsed.ms,
+        lastReason: plan.reason,
+        lastRegions: plan.full ? 1 : parsed.regions.length,
+        lastLines: parsed.lines.length,
+        fallbackReason: '',
+        error: '',
+      })
+      if (previousRef !== '' && previousRef !== refPath && !watcher.pinnedFrames.has(previousRef)) {
+        void rm(previousRef, { force: true }).catch(() => {})
+      }
+      void appendDecision(scenePassDecision({
+        mode,
+        full: plan.full,
+        reason: plan.reason,
+        regions: state.lastRegions,
+        lines: parsed.lines.length,
+        kept: recorded.length,
+        filtered,
+        rejected,
+        at,
+        ms: parsed.ms,
+        w: parsed.w,
+        h: parsed.h,
+      }))
+      return recorded
+    } catch (error) {
+      watcher.sceneFrame.error = error instanceof Error ? error.message : String(error)
+      void appendDecision({
+        t: Date.now(),
+        kind: 'ocr-frame-error',
+        mode,
+        error: String(watcher.sceneFrame.error).slice(0, 180),
+      })
+      return []
+    }
   }
 
   /** OCR the newest band plus the recent ones, and record whatever survived. */
   async function ocrAndRecord(agent, token) {
     const engine = ocrEngine()
     if (engine === 'off' || !captureValid(token)) return []
+    // Frame modes normally use the local RapidOCR service. The one cloud frame
+    // path is 'full' + deepseek-flash, which needs explicit consent because the
+    // whole (cropped) picture leaves the machine; the subtitle band path keeps
+    // its own "subtitle crop only" guarantee untouched.
+    const frameMode = ocrFrameMode()
+    if (frameMode !== 'band') {
+      if (engine === 'rapidocr') {
+        const availability = ocrFrameAvailability()
+        if (availability.ok) return ocrFrameAndRecord(agent, token)
+        noteOcrFrameFallback(availability.reason)
+      } else if (engine === FLASH_OCR_ENGINE && frameMode === 'full') {
+        if (!ocrFrameCloudConsent()) noteOcrFrameFallback('cloud-consent-required')
+        else {
+          const availability = ocrFrameCloudAvailability()
+          if (availability.ok) return ocrFrameCloudAndRecord(agent, token)
+          noteOcrFrameFallback(availability.reason)
+        }
+      } else if (engine === FLASH_OCR_ENGINE) {
+        // Change mode needs per-region crops and positions; the cloud vision
+        // answer has neither, so it stays a local-RapidOCR-only mode.
+        noteOcrFrameFallback('cloud-change-needs-rapidocr')
+      } else if (engine === 'xiaomi-ocr' && frameMode === 'full') {
+        // Local Ollama model: no upload consent needed, but the picture is slow
+        // and the answer is generative (no boxes/evidence). Browser windows still
+        // wait for a crop so the model is not asked to read an address bar.
+        const availability = ocrFrameAvailability()
+        if (availability.ok) return ocrFrameXiaomiAndRecord(agent, token)
+        noteOcrFrameFallback(availability.reason)
+      } else if (engine === 'xiaomi-ocr') {
+        noteOcrFrameFallback('xiaomi-change-needs-rapidocr')
+      } else {
+        noteOcrFrameFallback('engine:' + engine)
+      }
+    }
     if (engine === FLASH_OCR_ENGINE) {
       const result = await ocrWithFlash(agent, undefined, token)
       if (!result?.current()) return []
@@ -3890,6 +4635,38 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  /**
+   * One whole-picture read with the local Ollama model.
+   *
+   * Shares the same single-flight request slot and retry backoff as the subtitle
+   * path: the model is slow on CPU, so two full-picture calls must never queue
+   * behind each other, and a failed call backs off for ten seconds. The capture
+   * is already downscaled to the model's byte cap by the caller.
+   */
+  async function recognizeXiaomiFrame(path, stillCurrent) {
+    if (xiaomiOcrRequest || Date.now() < xiaomiOcrRetryAt || !stillCurrent()) return null
+    const request = new AbortController()
+    xiaomiOcrRequest = request
+    try {
+      const file = await stat(path)
+      if (file.size > XIAOMI_OCR_MAX_BYTES) throw new Error('小米 OCR 整帧超过 2 MiB，无法上送本地模型。')
+      const bytes = await readFile(path)
+      if (!stillCurrent()) return null
+      const result = await createXiaomiOcr({ port: xiaomiOcrPort() }).recognizeFrame(bytes, { signal: request.signal })
+      if (!stillCurrent() || request.signal.aborted) return null
+      if (watcher.error === watcher.ocrError) watcher.error = ''
+      watcher.ocrError = ''
+      return result
+    } catch (error) {
+      if (request.signal.aborted || !stillCurrent()) return null
+      xiaomiOcrRetryAt = Date.now() + 10_000
+      watcher.ocrError = error instanceof Error ? error.message : String(error)
+      throw error
+    } finally {
+      if (xiaomiOcrRequest === request) xiaomiOcrRequest = null
+    }
+  }
+
   /** Strip the spaces Windows OCR inserts between CJK characters. */
   function normalizeText(text) {
     return String(text)
@@ -4242,13 +5019,29 @@ export function apply(ctx, rawConfig) {
   const ASR_ENGINE_QWEN = 'qwen3-asr'
   const ASR_ENGINE_HTTP = 'http-api'
   const ASR_ENGINE_DSH = 'dsh-speech'
-  const ASR_ENGINES = new Set([ASR_ENGINE_WHISPER, ASR_ENGINE_QWEN, ASR_ENGINE_HTTP, ASR_ENGINE_DSH, ASR_ENGINE_DEEPSEEK])
-  const hostAsrEngine = (engine) => engine === ASR_ENGINE_DSH || engine === ASR_ENGINE_DEEPSEEK
+  const ASR_ENGINES = new Set([ASR_ENGINE_WHISPER, ASR_ENGINE_QWEN, ASR_ENGINE_HTTP, ASR_ENGINE_DSH, ASR_ENGINE_DEEPSEEK, ASR_ENGINE_QWEN_CLOUD])
+  const hostAsrEngine = (engine) => engine === ASR_ENGINE_DSH || isCloudAsrEngine(engine)
   const cloudAsrSelectedForWatch = () => watcher.settings?.cloudAsrRevoked !== true
     && cloudAsrEnabledForWatch(watcher.running, watcher.settings?.asrEngine, asrEngine())
   const asrEngine = () => {
     const value = String(readOption(config, 'asrEngine', '')).trim().toLowerCase()
     return ASR_ENGINES.has(value) ? value : ''
+  }
+  /** 千问AI平台 Qwen-ASR settings; inert unless that engine is chosen. */
+  // The engine originally shipped with the Alibaba Bailian host; a saved legacy
+  // default must not keep pointing a 千问AI平台 key at the wrong gateway.
+  const LEGACY_QWEN_BASE_URLS = new Set(['https://dashscope.aliyuncs.com/api/v1'])
+  const asrQwenCloudBaseUrl = () => {
+    const value = String(readOption(config, 'asrQwenCloudBaseUrl', QWEN_ASR_DEFAULT_BASE_URL)).trim() || QWEN_ASR_DEFAULT_BASE_URL
+    return LEGACY_QWEN_BASE_URLS.has(value) ? QWEN_ASR_DEFAULT_BASE_URL : value
+  }
+  /** A typed key wins; blank keeps the DASHSCOPE_API_KEY env/credential fallback. */
+  const asrQwenCloudApiKey = () => String(readOption(config, 'asrQwenCloudApiKey', '')).trim()
+  const asrQwenCloudModel = () => String(readOption(config, 'asrQwenCloudModel', QWEN_ASR_DEFAULT_MODEL)).trim() || QWEN_ASR_DEFAULT_MODEL
+  /** Hotwords for Qwen's instant-vocabulary field: confirmed names + fixed spellings. */
+  const qwenHotwords = () => {
+    const names = [...hotwordList(), ...activeVideoAliases.values()]
+    return [...new Set(names.map((name) => String(name || '').trim()).filter((name) => name !== ''))]
   }
   /**
    * The Host's official SenseVoice service, when the voice-input bundle is mounted.
@@ -4450,6 +5243,8 @@ export function apply(ctx, rawConfig) {
   }
   /** Pending handle of the static clue scan; null while it is off. */
   let puzzleScanTimer = null
+  /** Timed full-frame sweep for ocrFrameMode='change'; null while not armed. */
+  let ocrFrameSweepTimer = null
   /** Notice arbitration: a short batch window instead of two messages in one second. */
   const NOTICE_BATCH_MS = 250
   /**
@@ -4913,7 +5708,11 @@ export function apply(ctx, rawConfig) {
   // ---- wake input knobs ---------------------------------------------------
   /** Names the transcriber should hear right; also the first cast hints for memory. */
   let activeVideoHotwords = ''
+  /** Spellings the engine got wrong for those names: 听错→正确, per game. */
+  let activeVideoAliases = new Map()
   const asrHotwordsByVideo = () => readOption(config, 'asrHotwordsByVideo', false) === true
+  /** 动态热词总开关：关着时热词表只能读，不能由模型追加。 */
+  const dynamicHotwords = () => readOption(config, 'dynamicHotwords', false) === true
   const asrMinConfidence = () => Math.min(1, Math.max(0, numberOption(readOption(config, 'asrMinConfidence', 0.55), 0, 1, 0.55)))
   const globalAsrHotwords = () => String(readOption(config, 'asrHotwords', '')).trim().slice(0, 400)
   const asrHotwords = () => asrHotwordsByVideo() && activeVideoHotwords !== '' ? activeVideoHotwords : globalAsrHotwords()
@@ -5106,8 +5905,6 @@ export function apply(ctx, rawConfig) {
   const petMaxChars = () => Math.round(numberOption(readOption(config, 'petMaxChars', 28), 16, 28, 28))
   /** Only lines the model explicitly marked as worth telling reach the pet. */
   const petOnlyMarked = () => readOption(config, 'petOnlyMarked', true) !== false
-  /** Also mirror the model's answer to a player-typed question onto the pet. */
-  const petChatReplyEnabled = () => readOption(config, 'petChatReplyEnabled', true) !== false
   /**
    * 裁切与排队交给桌宠自己。
    *
@@ -5146,7 +5943,10 @@ export function apply(ctx, rawConfig) {
   /** 鱼你一起：语气词开关（默认关，会真的出声）。 */
   const fishWithUToneEnabled = () => readOption(config, 'fishWithUTone', false) === true
   const fishWithURequireTag = () => readOption(config, 'fishWithURequireTag', false) === true
-  const strictFishTagEnabled = () => petBackendKind() === 'fish-withu' && fishWithURequireTag()
+  // Honor the old Fish with U override until the user explicitly picks a mode.
+  const markedRepliesOnly = () => petOnlyMarked() || (petBackendKind() === 'fish-withu' && fishWithURequireTag())
+  // The saved chat preference belongs to highlights mode only.
+  const petChatReplyEnabled = () => !markedRepliesOnly() || readOption(config, 'petChatReplyEnabled', true) !== false
   const decisionLog = () => readOption(config, 'decisionLog', true) !== false
 
   // ---- banter mode -------------------------------------------------------
@@ -6007,14 +6807,23 @@ export function apply(ctx, rawConfig) {
 
   async function loadVideoHotwords() {
     activeVideoHotwords = ''
+    activeVideoAliases = new Map()
     if (!asrHotwordsByVideo() || !canUseObservedMemory()) return
     const dir = memoryDir()
     const token = captureToken()
     try {
       const text = (await readFile(join(dir, 'hotwords.txt'), 'utf8')).trim().slice(0, 400)
-      if (dir === memoryDir() && (!watcher.running || captureValid(token))) activeVideoHotwords = text
+      let aliases = new Map()
+      try {
+        aliases = parseAliasText((await readFile(join(dir, 'hotword-aliases.txt'), 'utf8')).slice(0, 2000))
+      } catch {}
+      if (dir === memoryDir() && (!watcher.running || captureValid(token))) {
+        activeVideoHotwords = text
+        activeVideoAliases = aliases
+      }
     } catch {
       activeVideoHotwords = ''
+      activeVideoAliases = new Map()
     }
   }
 
@@ -6024,6 +6833,14 @@ export function apply(ctx, rawConfig) {
     await mkdir(dir, { recursive: true })
     await writeFile(join(dir, 'hotwords.txt'), text + '\n', 'utf8')
     activeVideoHotwords = text
+  }
+
+  /** The "听错→正确" map. It never rewrites a transcript; it rides in front of the model. */
+  async function saveVideoAliases(map) {
+    const dir = memoryDir()
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'hotword-aliases.txt'), formatAliasText(map) + '\n', 'utf8')
+    activeVideoAliases = map instanceof Map ? map : new Map()
   }
 
   async function reloadVideoHotwords() {
@@ -6241,6 +7058,11 @@ export function apply(ctx, rawConfig) {
       captureRect: String(key('captureRect') || ''),
       autoVideoBox: autoVideoBox(), videoBoxIntervalSec: videoBoxIntervalMs() / 1000,
       ocrBandRect: String(key('ocrBandRect') || ''),
+      ocrFrameMode: ocrFrameMode(),
+      ocrFrameSweepSec: ocrFrameSweepSec(),
+      ocrFrameDedupe: ocrFrameDedupe(),
+      ocrFrameCloudConsent: ocrFrameCloudConsent(),
+      ocrFrameCloudMaxPer10Min: ocrFrameCloudMaxPer10Min(),
       lockWindow: key('lockWindow') !== false,
       petBackend: String(key('petBackend') || ''),
       standalonePort: numberOption(key('standalonePort'), 1024, 65535, STANDALONE_DEFAULT_PORT),
@@ -6784,8 +7606,11 @@ export function apply(ctx, rawConfig) {
    * rejects prompt/role leakage and cuts to the grapheme budget. Kept here as a
    * thin seam so the rest of the plugin reads one name.
    */
-  function shapeForPet(raw, limit = PET_LINE_CAP) {
-    return shapePetLine(raw, { limit: Math.min(Number(limit) || PET_LINE_CAP, PET_PUZZLE_CAP) })
+  function shapeForPet(raw, limit = PET_LINE_CAP, allowInternalState = false) {
+    return shapePetLine(raw, {
+      limit: Math.min(Number(limit) || PET_LINE_CAP, PET_PUZZLE_CAP),
+      allowInternalState: allowInternalState === true,
+    })
   }
 
   // The model prefixes a wake reply with a marker when it is worth showing on the
@@ -7050,8 +7875,7 @@ export function apply(ctx, rawConfig) {
       material,
       avoided: earlier,
       instruction,
-      marker: PET_MARKER,
-      extra: TAG_HINT,
+      marker: markedRepliesOnly() ? PET_MARKER : '',
     })
     // Claim the slot and the lines now: the awaits below are where the duplicate
     // beats came from, and a failed send gets an earlier retry instead.
@@ -8006,19 +8830,22 @@ export function apply(ctx, rawConfig) {
       sourceAt: Date.now(),
       token: captureToken(),
     }
-    const options = { limit, marker: 'fish', ttlMs: PET_LINE_TTL_MS }
-    if (plan.segments.length > 1) await petSaySequence(plan.segments, receipt, options)
-    else await petSay(plan.segments[0], receipt, options)
+    const options = { limit, marker: 'fish', ttlMs: PET_LINE_TTL_MS, allowInternalState: true }
+    const delivered = plan.segments.length > 1
+      ? await petSaySequence(plan.segments, receipt, options)
+      : await petSay(plan.segments[0], receipt, options)
     void appendDecision({
       t: Date.now(),
       kind: 'chat-mirror',
-      status: 'accepted',
+      // Never report "accepted" for a line the pet layer already dropped: that was
+      // exactly what made a missing bubble look like a delivery (2026-12-12).
+      status: delivered ? 'accepted' : 'dropped',
       messageId: receipt.messageId,
       chars: plan.text.length,
       segments: plan.segments.length,
       shortened: plan.shortened === true,
     })
-    return true
+    return delivered === true
   }
 
   async function petSay(text, receipt = null, options = {}) {
@@ -8031,6 +8858,10 @@ export function apply(ctx, rawConfig) {
     // 托管：不设预算、不拆条，只清洗和判泄漏。事实句（HUD 读数）例外——它是
     // 一行数字，本来就不该有长度以外的形态。
     const delegate = petDelegatesNative() && marker !== 'fact'
+    // 玩家主动问答镜像时，整段（含 OCR/线索本这类内部状态词）都该念出来；
+    // 这条许可要一路带进 petSay，否则这里放行、下面又按「泄漏」拦掉，
+    // 镜像日志还会写成 accepted（2026-12-12 复盘）。
+    const allowInternalState = options.allowInternalState === true
     // Fish with U hides a 〔cue〕 in the bubble but still counts it toward her
     // bubbleMaxChars, so a watch line is shaped smaller before the cue goes on.
     // A puzzle line keeps its budget on purpose: she splits the hint rather than
@@ -8049,8 +8880,8 @@ export function apply(ctx, rawConfig) {
         })
         : limit
     const shaped = delegate
-      ? { ...preparePetText(text), limit: 0, shortened: false }
-      : shapeForPet(text, shapedLimit)
+      ? { ...preparePetText(text, { allowInternalState }), limit: 0, shortened: false }
+      : shapeForPet(text, shapedLimit, allowInternalState)
     if (!shaped.ok) {
       void appendDecision({
         t: Date.now(),
@@ -8063,7 +8894,20 @@ export function apply(ctx, rawConfig) {
       return false
     }
     const clean = shaped.text
-    if (clean === '' || clean === watcher.petLastText) return false
+    // 空文本和「与上一条一字不差」都在这里被丢掉。这不是错误，是去重；但以前
+    // 它一声不响地 return，事后只能看到气泡没出现、日志里却什么都没有
+    // （2026-12-12 复盘）。现在留一行 outcome，原因是可查的。
+    if (clean === '' || clean === watcher.petLastText) {
+      void appendDecision({
+        t: Date.now(),
+        kind: 'pet-outcome',
+        beatId: receipt?.beatId || '',
+        status: 'duplicate',
+        reason: clean === '' ? 'empty' : 'same-as-last',
+        chars: clean.length,
+      })
+      return false
+    }
     watcher.petLastText = clean
     const sourceAt = Number(receipt?.sourceAt) || Date.now()
     const reviewReplyId = reviewActive() && marker !== 'puzzle' && receipt ? (receipt.messageId || receipt.beatId) : ''
@@ -8738,8 +9582,8 @@ export function apply(ctx, rawConfig) {
         if (typeof bodyWithImage === 'string') bodyWithImage += note
       }
       // Apply the outlet contract at the final send, including text wakes, banter and busy merges.
-      if (strictFishTagEnabled() && !options.puzzleOnly) {
-        const rule = '\n' + STRICT_FISH_TAG_HINT
+      if (petBackendKind() !== 'off' && !options.puzzleOnly) {
+        const rule = '\n' + petReplyHint(markedRepliesOnly(), petAnimations())
         body += rule
         if (typeof bodyWithImage === 'string') bodyWithImage += rule
       }
@@ -8964,11 +9808,12 @@ export function apply(ctx, rawConfig) {
     // describe a different companion, so the two could drift apart.
     const defaultInstruction = WAKE_PROMPT_PRESETS.buddy.text
     // Give the model the scene as well as the response, including when to stay quiet.
+    const exampleMarker = markedRepliesOnly() ? PET_MARKER : ''
     const fewShot = sceneKind === 'emotional' || sceneKind === 'revelation'
-      ? '示例——迟到的朋友连声说对不起，大家接着聊天 → 无。朋友说旧地方拆了还想去看看 → ' + PET_MARKER + ' 嗯，我也想回去看一眼。'
-        + ' 坏：' + PET_MARKER + ' 「一起走」这句话，听得人心里发凉。（把遗言当恐怖桥段，不要学）'
-      : '示例——朋友笑着说小时候每天都很开心，话还在往下聊 → 无。几个人互相推谁请客 → ' + PET_MARKER + ' 哈哈，到底谁请啊。'
-        + ' 坏：' + PET_MARKER + ' 画面切回拨号那一拍了：工位旁冒出个气泡…（复述画面，不要学）'
+      ? '示例——迟到的朋友连声说对不起，大家接着聊天 → 无。朋友说旧地方拆了还想去看看 → ' + exampleMarker + ' 嗯，我也想回去看一眼。'
+        + ' 坏：' + exampleMarker + ' 「一起走」这句话，听得人心里发凉。（把遗言当恐怖桥段，不要学）'
+      : '示例——朋友笑着说小时候每天都很开心，话还在往下聊 → 无。几个人互相推谁请客 → ' + exampleMarker + ' 哈哈，到底谁请啊。'
+        + ' 坏：' + exampleMarker + ' 画面切回拨号那一拍了：工位旁冒出个气泡…（复述画面，不要学）'
     const selectedInstruction = wakePrompt()
     // The style sentence is chosen from what is on screen *and* what was just
     // said. A farewell and a threat share vocabulary ("一起走", "死亡"), so the
@@ -8999,9 +9844,9 @@ export function apply(ctx, rawConfig) {
     const saidBlock = recentlySaid.length === 0
       ? ''
       : '（你刚说过：' + recentlySaid.join(' / ') + '。不要重复这些梗或句式。）'
-    // The marker rule is what keeps the pet quiet: only a marked line is shown,
-    // so "无" and other chatter never reach it.
-    const markerRule = '（如果值得说，把这句话以 ' + PET_MARKER + ' 开头；没什么值得说的就只回「无」，不要加 ' + PET_MARKER + '。）' + TAG_HINT
+    const markerRule = markedRepliesOnly()
+      ? '（如果值得说，把这句话以 ' + PET_MARKER + ' 开头；没什么值得说的就只回「无」。）'
+      : '（直接回复正文，不加鱼标记；没什么值得说的就只回「无」。）'
     // Story memory rides in front: who is who, what is unresolved, what just
     // happened. Without it every wake re-derives the cast from one frame.
     const digest = await memoryDigest()
@@ -9023,6 +9868,10 @@ export function apply(ctx, rawConfig) {
     const sceneBlock = sceneFactBlock()
     // 巡场留下的那句「没被破坏」的描述，只在这一轮当补充；不进线索、不进记忆。
     const ambientBlock = ambientSupplementBlock()
+    // 动作描述小节：仅 actionCaption=on 时注入最近两条 ok 描述（shadow 只记录不注入）。
+    const actionBlock = actionCaption() === 'on' && branchRuntime !== null
+      ? formatActionBlock(branchRuntime.recentActionCaptions())
+      : ''
     // A frame the OCR could not read is exactly what the local caption is for.
     const captionBlock = uiText === '' && info && typeof info.frame === 'string'
       ? await wakeCaptionBlock({
@@ -9050,11 +9899,11 @@ export function apply(ctx, rawConfig) {
     // Recall (experiment): related earlier lines ride in front of the wake, so a
     // long session can call back to something the screen has already left.
     const recallEcho = await semanticRecallEcho(uiText, speechLines)
-    const text = memo + recallEcho + prefix + speechBlock + screenBlock + ambientBlock + sceneBlock + captionBlock + instruction + '\n' + fewShot + saidBlock + markerRule + wrapUpHint + salientHint + cropHint + memoryHint + nounBlock
+    const text = memo + recallEcho + prefix + speechBlock + screenBlock + ambientBlock + sceneBlock + captionBlock + actionBlock + instruction + '\n' + fewShot + saidBlock + markerRule + wrapUpHint + salientHint + cropHint + memoryHint + nounBlock
     // With a frame attached the model does not need the game_look round trip.
     // The note goes last so it wins over a custom instruction that still says
     // "call game_look first".
-    const textWithImage = memo + recallEcho + prefix + speechBlock + screenBlock + ambientBlock + sceneBlock + captionBlock + instruction + '\n' + fewShot + '（本条消息已附图，直接看，不必再调 game_look。）' + saidBlock + markerRule + wrapUpHint + salientHint + cropHint + memoryHint + nounBlock
+    const textWithImage = memo + recallEcho + prefix + speechBlock + screenBlock + ambientBlock + sceneBlock + captionBlock + actionBlock + instruction + '\n' + fewShot + '（本条消息已附图，直接看，不必再调 game_look。）' + saidBlock + markerRule + wrapUpHint + salientHint + cropHint + memoryHint + nounBlock
     // Overlay appendix: appended after the untouched watch contract, trimmed by
     // its own budget. With the overlay off this is '' and the prompt is exactly
     // the historical string.
@@ -9067,7 +9916,7 @@ export function apply(ctx, rawConfig) {
         + '房间/道具用 game_world，内容类型用 game_classify；改判必须写理由，插件会记 history。'
         + '三层要分开：观察=游戏明确给出，推断=由观察推出，假设=未验证且不进摘要。'
         + '同一时刻既值得吐槽又值得说线索时，先说线索、吐槽让位；一次只发一句。'
-        + '句首用 ' + PUZZLE_MARKER + ' 表示解谜句，用 ' + PET_MARKER + ' 表示陪看句。'
+        + '句首用 ' + PUZZLE_MARKER + ' 表示解谜句。' + (markedRepliesOnly() ? '陪看句以 ' + PET_MARKER + ' 开头。' : '陪看句直接写正文。')
         + '提示默认停在 L' + puzzleHintDefault() + '，只有玩家要求才升级，不直接给答案。'
       : ''
     const composed = composePrompt({ base: text, appendix: puzzleAppendix, budget: puzzlePromptBudget() })
@@ -9161,35 +10010,27 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  /**
-   * Plan B for the pet window: echo the model's own answer, not a mechanical
-   * summary. A wake opens a short window; the first assistant text inside it is
-   * handed to the pet backend, then the window closes so ordinary chat replies
-   * are not mirrored.
-   */
+  // The binding exists before the first notice; notifyAgent alone may still point at a previous session.
+  const isWatchSession = session => (session?.header?.id || session?.id) === watchDialogue.targetId()
   ctx.on('session/event', async (session, event) => {
     if (petBackendKind() === 'off' || !watcher.running) return
-    const agent = watcher.notifyAgent
-    const own = agent && agent.session ? (agent.session.id || (agent.session.header && agent.session.header.id)) : ''
-    const incoming = session ? (session.id || (session.header && session.header.id)) : ''
-    if (own && incoming && own !== incoming) return
-    if (!event || event.type !== 'assistant/message') return
+    if (event?.type !== 'assistant/message' || !isWatchSession(session)) return
     const message = sessionMessageOf(event)
     if (!message || message.role !== 'assistant') return
-    const content = Array.isArray(message.content) ? message.content : null
-    if (!Array.isArray(content)) return
-    const block = [...content].reverse().find((item) => item && item.type === 'text' && typeof item.text === 'string')
-    if (!block) return
+    if (!message.text) return
     const receipt = activeDelivery
-    const strictFishTag = strictFishTagEnabled()
+    const onlyMarked = markedRepliesOnly()
     if (!receipt) {
-      // The first text consumed the receipt; later text in the same automatic
-      // turn must not bypass strict watch delivery through the chat mirror.
-      if (strictFishTag && companionTurnToken !== null && splitMarker(block.text).marker !== 'puzzle') return
-      // The player's own question can still be mirrored without 🐟 or a tag.
-      if (petChatReplyEnabled()) detach(mirrorChatReplyToPet(message, block.text), 'pet-chat-mirror')
+      // A stale automatic turn must never be reclassified as a player question.
+      if (companionTurnToken !== null && !captureValid(companionTurnToken)) return
+      if (onlyMarked && companionTurnToken !== null && splitMarker(message.text).marker !== 'puzzle') return
+      if (petChatReplyEnabled()) detach(mirrorChatReplyToPet(message, message.text), 'pet-chat-mirror')
       return
     }
+    // Automatic notices use the final visible text block, not intermediate tool commentary.
+    const block = Array.isArray(message.content)
+      ? message.content.findLast(item => item?.type === 'text' && typeof item.text === 'string' && item.text.trim())
+      : { text: message.text }
     if (!captureValid(receipt.token) || Date.now() - receipt.sourceAt > 90_000) {
       activeDelivery = null
       return
@@ -9200,8 +10041,12 @@ export function apply(ctx, rawConfig) {
       void appendDecision({ t: Date.now(), kind: 'notice-outcome', beatId: receipt.beatId, noticeMessageId: receipt.messageId, assistantMessageId: message.id, status: 'expired', model: receipt.model || '', delayMs: Date.now() - receipt.sourceAt })
       return
     }
-    // A note glued to 「无」 is still a no-op line: 「无」 is one token, and the
-    // explanation belongs in the chat, not in a pet bubble.
+    const tagged = parsePetReply(value, {
+      onlyMarked, animations: petAnimations(), puzzle: puzzleMode(), fact: receipt.kind === 'fact',
+    })
+    value = tagged.body
+    const replyMarker = tagged.marker
+    // Check silence after stripping control tokens, including a stray marker before 「无」.
     const normalized = normalizeWakeReply(value)
     if (normalized.kind === 'none') {
       void appendDecision({ t: Date.now(), kind: 'notice-outcome', beatId: receipt.beatId, noticeMessageId: receipt.messageId, assistantMessageId: message.id, status: 'model-silent', model: receipt.model || '', delayMs: Date.now() - receipt.sourceAt })
@@ -9209,38 +10054,15 @@ export function apply(ctx, rawConfig) {
       if (!isScareMutedNow()) maybeIdleAnim()
       return
     }
-    // A trailing （吓）/（困）/… becomes an animation; unknown brackets stay as text.
-    const tagged = splitTag(value)
-    value = tagged.text
-    // A scared action needs the same evidence as a scared line: a confirmed
-    // event from the gate. Without one the text stays in chat, the action is
-    // dropped (the old behaviour fired on the model's mood alone).
+    if (!tagged.allowed) {
+      const reason = replyMarker === 'puzzle' ? 'unexpected-puzzle-marker' : 'missing-fish-marker'
+      void appendDecision({ t: Date.now(), kind: 'notice-outcome', beatId: receipt.beatId, noticeMessageId: receipt.messageId, assistantMessageId: message.id, status: 'chat-only', reason, model: receipt.model || '', delayMs: Date.now() - receipt.sourceAt })
+      return
+    }
     let animation = tagged.anim
     if (animation === TAG_ANIMATIONS.吓 && !scareTagAllowed()) {
       void appendDecision({ t: Date.now(), kind: 'pet-tag', beatId: receipt.beatId, status: 'dropped', tag: tagged.tag, reason: 'no-confirmed-scare' })
       animation = null
-    }
-    const marked = splitMarker(value)
-    const strictSkip = strictFishTag ? strictFishTagSkip(marked.marker, animation) : ''
-    if (strictSkip !== '') {
-      void appendDecision({ t: Date.now(), kind: 'notice-outcome', beatId: receipt.beatId, noticeMessageId: receipt.messageId, assistantMessageId: message.id, status: 'chat-only', reason: strictSkip, model: receipt.model || '', delayMs: Date.now() - receipt.sourceAt })
-      return
-    }
-    /** Which marker opened the line: 'fish', 'puzzle', or null (logged with reply). */
-    let replyMarker = null
-    if (petOnlyMarked() || receipt.kind === 'fact' || (strictFishTag && marked.marker === 'fish')) {
-      // Overlay markers: 🐟 is the watch sentence, 🧩 is the puzzle sentence. Each
-      // keeps its own length cap. With the overlay off only 🐟 is accepted, which
-      // is exactly the historical rule (a stray 🧩 stays chat-only).
-      replyMarker = marked.marker
-      const allowed = marked.marker === 'fish' || (puzzleMode() && marked.marker === 'puzzle')
-      if (receipt.kind === 'fact' && marked.marker !== 'fish') return
-      if (!allowed) {
-        // "无" means nothing worth saying — body language can still answer for it.
-        if (value === '无' || value === '无异常') maybeIdleAnim()
-        return
-      }
-      value = marked.body
     }
     if (value === '') return
     // One output contract for every automatic line: reject prompt/role leakage,
@@ -9381,10 +10203,7 @@ export function apply(ctx, rawConfig) {
    */
   ctx.on('session/event', (session, event) => {
     if (!watcher.running || !event || event.type !== 'user/message') return
-    const owner = watcher.notifyAgent?.session
-    const expected = owner?.id || owner?.header?.id
-    const incoming = session?.id || session?.header?.id
-    if (!expected || expected !== incoming) return
+    if (!isWatchSession(session)) return
     const normalized = userMessageOf(event)
     if (!normalized) return
     const id = normalized.id
@@ -9422,6 +10241,9 @@ export function apply(ctx, rawConfig) {
       return {
         engine,
         ...(engine === ASR_ENGINE_DSH ? { language: dshSpeechLanguage() } : {}),
+        // The sidecar never transcribes cloud engines; the model is passed only
+        // so its status page can say which cloud model the Host is calling.
+        ...(engine === ASR_ENGINE_QWEN_CLOUD ? { model: asrQwenCloudModel() } : {}),
         tags: readOption(config, 'asrTags', true) !== false,
         filterArtifacts: false,
         vadEngine: String(readOption(config, 'asrVad', 'auto')).trim().toLowerCase(),
@@ -9616,10 +10438,23 @@ export function apply(ctx, rawConfig) {
     const fresh = (segment) => current() && audioEventRoute(segment)?.allowCloud === true
       && audioChannels().channels.some((route) => route.channel === segment.channel && route.enabled && route.allowCloud)
       && cloudAsrSegmentFresh(segment, { activeSince: captureScope.snapshot().activeSince })
+    // The engine is the one this watch started with, not a half-saved transition.
+    const engine = watcher.settings?.asrEngine
+    const qwen = engine === ASR_ENGINE_QWEN_CLOUD
+    const uploadSignal = () => AbortSignal.any([controller.signal, AbortSignal.timeout(qwen ? 12_000 : 6_000)])
     try {
       await pollHostSpeechSegments((wav) => {
         cloudAsrNextRequestAt = Date.now() + CLOUD_ASR_MIN_GAP_MS
-        return transcribeWithDeepSeek(ctx, wav, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]) })
+        if (!qwen) return transcribeWithDeepSeek(ctx, wav, { signal: uploadSignal() })
+        // Hotwords travel as the Qwen instant-vocabulary field, so the names
+        // already confirmed on screen steer this utterance directly.
+        return transcribeWithQwen(ctx, wav, {
+          baseUrl: asrQwenCloudBaseUrl(),
+          model: asrQwenCloudModel(),
+          apiKey: asrQwenCloudApiKey(),
+          vocabulary: buildQwenVocabulary(qwenHotwords()),
+          signal: uploadSignal(),
+        })
       }, { current, fresh, signal: controller.signal, cloud: true })
     } catch (error) {
       if (!current()) return
@@ -9768,6 +10603,8 @@ export function apply(ctx, rawConfig) {
       if (!existsSync(python)) throw new Error(`audio sidecar venv is missing: ${python}`)
       const env = { ...process.env }
       if (engine === ASR_ENGINE_DEEPSEEK) delete env.DEEPSEEK_API_KEY
+      // Cloud transcription runs in the Host; the sidecar never needs the key.
+      if (engine === ASR_ENGINE_QWEN_CLOUD) delete env.DASHSCOPE_API_KEY
       if (qwen && python === qwenPython) {
         env.HF_HUB_OFFLINE = '1'
         env.TRANSFORMERS_OFFLINE = '1'
@@ -10022,22 +10859,28 @@ export function apply(ctx, rawConfig) {
     void appendDecision({ t: Date.now(), kind: 'audio-channels', ...watcher.audioRouting })
     if (!watcher.audioRunning && !windowRoute) return { running: false, device: null }
     const speech = asrConfig()
-    const external = speech?.engine === ASR_ENGINE_HTTP || speech?.engine === ASR_ENGINE_DEEPSEEK
+    const external = speech?.engine === ASR_ENGINE_HTTP || isCloudAsrEngine(speech?.engine)
     // Reserve a game ASR lane before binding, so changing windows restarts only capture.
     const asrChannels = allowedAsrChannels(routing.channels.map((route) => route === windowRoute ? { ...route, ready: true } : route), { external })
     const qwenIssue = speech?.engine === ASR_ENGINE_QWEN ? await qwenInstallIssue(speech.model) : ''
-    const missingDeepSeekKey = speech?.engine === ASR_ENGINE_DEEPSEEK && asrChannels.length > 0
-      && cloudAsrSelectedForWatch() && !(await hasDeepSeekCloudKey(ctx))
+    const cloudKeyHelp = speech?.engine === ASR_ENGINE_DEEPSEEK
+      ? DEEPSEEK_KEY_HELP
+      : '千问云 ASR 需要千问AI平台 API Key：请在 platform.qianwenai.com 控制台获取后保存到 DSH 凭据库，或设置 DASHSCOPE_API_KEY 环境变量。'
+    const missingCloudKey = isCloudAsrEngine(speech?.engine) && asrChannels.length > 0
+      && cloudAsrSelectedForWatch()
+      && !(speech.engine === ASR_ENGINE_DEEPSEEK
+        ? await hasDeepSeekCloudKey(ctx)
+        : await hasQwenCloudKey(ctx, asrQwenCloudApiKey()))
     if (!current()) return
     // dsh-speech transcribes in the Host; the sidecar still cuts and tags. A
     // missing voice-input bundle is a configuration fault, not a crash: report
     // it once and keep capture + acoustic tags alive.
     if (external && asrChannels.length === 0) {
       watcher.audioError = '没有为任何可用音源授权远程转写。'
-    } else if (speech?.engine === ASR_ENGINE_DEEPSEEK && !cloudAsrSelectedForWatch()) {
-      watcher.audioError = '请重新开关盯屏以启用 DeepSeek 云端 ASR。'
-    } else if (missingDeepSeekKey) {
-      watcher.audioError = DEEPSEEK_KEY_HELP
+    } else if (isCloudAsrEngine(speech?.engine) && !cloudAsrSelectedForWatch()) {
+      watcher.audioError = '请重新开关盯屏以启用云端 ASR。'
+    } else if (missingCloudKey) {
+      watcher.audioError = cloudKeyHelp
     } else if (asrEngine() === ASR_ENGINE_DSH && speechToTextService() === null) {
       watcher.audioError = 'DSH 内置语音服务不可用：请在插件页启用官方「语音输入」bundle（实验功能）。'
     } else if (qwenIssue) {
@@ -10059,7 +10902,7 @@ export function apply(ctx, rawConfig) {
           // The sidecar restarts its utterance ids with the session; align the
           // reader so the first lines of a restart are not skipped.
           watcher.asrNextId = 0
-          cloudAsrStarted = speech.engine === ASR_ENGINE_DEEPSEEK && started?.ok === true
+          cloudAsrStarted = isCloudAsrEngine(speech.engine) && started?.ok === true
             && (watcher.audioRunning || windowRoute !== undefined) && cloudAsrSelectedForWatch()
           if (cloudAsrStarted) watcher.dshSpeechRecent = []
           if (started && started.vad) watcher.asrInfo = { ...(watcher.asrInfo || {}), engine: asrEngine(), vad: started.vad }
@@ -10145,7 +10988,7 @@ export function apply(ctx, rawConfig) {
         if (audioActiveEngine === ASR_ENGINE_DSH) {
           // The Host engine: the sidecar queued WAV segments, we transcribe here.
           await pollDshSpeechSegments(current)
-        } else if (audioActiveEngine === ASR_ENGINE_DEEPSEEK) {
+        } else if (isCloudAsrEngine(audioActiveEngine)) {
           await pollCloudSpeechSegments(current)
         } else {
           const speech = await fetch(`${audioUrl()}/asr/events?since=${watcher.asrNextId}`, { signal: AbortSignal.timeout(3000) })
@@ -10350,6 +11193,52 @@ export function apply(ctx, rawConfig) {
     }, wait)
     if (typeof handle.unref === 'function') handle.unref()
     puzzleScanTimer = handle
+    loopTimers.add(handle)
+  }
+
+  // ---- frame-mode full sweep (ocrFrameMode='change') ---------------------
+
+  /** Stop the frame-mode full sweep, if it is running. */
+  function stopOcrFrameSweep() {
+    if (ocrFrameSweepTimer !== null) {
+      clearTimeout(ocrFrameSweepTimer)
+      ocrFrameSweepTimer = null
+    }
+  }
+
+  /**
+   * Arm the periodic full-frame sweep used by ocrFrameMode='change'.
+   *
+   * Change-driven OCR only runs when the picture moves, so a prompt that fades
+   * in without crossing the change threshold would never be read. The timer asks
+   * for a full pass on its own schedule; the actual full/region decision still
+   * lives in planScenePass(), which also sweeps on the first pass, after a cut,
+   * and when the player crop moved.
+   *
+   * Same self-rescheduling `setTimeout` + `unref()` shape as the other loops: an
+   * interval can overlap itself, and a stray handle keeps the Host alive.
+   */
+  function armOcrFrameSweep(delayMs = null) {
+    stopOcrFrameSweep()
+    // Only the local change mode has a timed full read; full mode reads every
+    // triggered pass and the cloud path has no region diff at all.
+    if (!watcher.running || ocrFrameMode() !== 'change' || ocrEngine() !== 'rapidocr') return
+    const sweepMs = ocrFrameSweepSec() * 1000
+    if (sweepMs <= 0) return
+    const generation = watcher.generation
+    const wait = delayMs === null ? sweepMs : Math.max(1000, Math.min(sweepMs, Math.round(delayMs)))
+    const handle = setTimeout(() => {
+      ocrFrameSweepTimer = null
+      loopTimers.delete(handle)
+      if (!watcher.running || ocrFrameMode() !== 'change' || ocrEngine() !== 'rapidocr' || generation !== watcher.generation) return
+      // Mark the full read before asking for a pass: if the OCR slot is busy the
+      // request is dropped but the next change-triggered pass will still sweep.
+      watcher.sceneFrame.sweepDue = true
+      kickOcr()
+      armOcrFrameSweep()
+    }, wait)
+    if (typeof handle.unref === 'function') handle.unref()
+    ocrFrameSweepTimer = handle
     loopTimers.add(handle)
   }
 
@@ -10757,7 +11646,9 @@ export function apply(ctx, rawConfig) {
   async function onAgentFrame(frame) {
     noteCapture(frame)
     // 切窗、裁剪版本变化或超长断帧都会让旧候选失去意义：支路自己清队列并 epoch+1。
-    if (actionMode() !== 'off') void branchRuntime?.handleCaptureChange(captureScope.snapshot())
+    // actionMode=off 但只开动作描述时，描述分支的 epoch 同样要跟随采集变化，
+    // 否则 handleCaptureChange 永远不被调用，caption 的 epoch 停在启动值。
+    if (actionMode() !== 'off' || actionCaption() !== 'off') void branchRuntime?.handleCaptureChange(captureScope.snapshot())
     const token = captureToken()
     if (!captureAccepted(frame, token)) return
     const boxChanged = observeVideoBox(frame)
@@ -11045,7 +11936,7 @@ export function apply(ctx, rawConfig) {
       const puzzleSection = puzzleMode()
         ? ' A puzzle overlay is active on top of the watch companion this session: the watch contract above still holds, and the overlay adds clue reading and hint discipline. '
           + 'Conflict resolution, in order: the player\'s own question first; then a clue worth recording; then a watch remark; then banter. One message = one sentence; '
-          + 'open a watch sentence with ' + PET_MARKER + ' and a puzzle sentence with ' + PUZZLE_MARKER + ', never both. When the overlay policy suppresses a watch remark, do not try to smuggle it back into the puzzle line. '
+          + 'open a puzzle sentence with ' + PUZZLE_MARKER + ', never combine it with a watch marker. When the overlay policy suppresses a watch remark, do not try to smuggle it back into the puzzle line. '
           + 'Numbers, symbols, dates, colours and directions that appear on screen are clues, not scenery; strong story facts about death, identity, rules and places also enter the text clue notebook automatically. '
           + 'Record what you find with game_clues (every observation needs an evId from game_evidence), use action=book to read the current clue notebook, and define what the clues belong to with game_puzzle. '
           + 'Track rooms and items with game_world; classify a room as story, bonus menu, easter egg, credits or debug with game_classify (a revision must carry a reason and is recorded). '
@@ -11068,7 +11959,10 @@ export function apply(ctx, rawConfig) {
         + 'and game_look with frames:N for a grid of the last few moments when one still picture is not enough. '
         + 'A frames:N sheet comes with one line per cell (cell number, clock, seconds since the first cell, how much changed, what kind of change) and the list gives the whole span, so a burst and a pause are distinguishable; '
         + 'to read one moment closely call game_look with cell:"03" instead of re-reading the whole sheet. '
-        + 'A wake reply that is worth showing on the desktop pet starts with ' + PET_MARKER + '; a wake reply with nothing to say is just 「无」. '
+        + (markedRepliesOnly()
+          ? 'A watch reply worth showing on the desktop pet starts with ' + PET_MARKER + '. '
+          : 'All watch replies are shown on the desktop pet. Write the reply without a fish marker. ')
+        + 'A wake reply with nothing to say is just 「无」. '
         + 'Stay a hint-giver, not a walkthrough: open with what the scene shows and what it implies, ask before escalating, '
         + 'and give the concrete solution only when they ask for it directly. Never claim to have moved the mouse or pressed a key — you cannot control the game.'
         + puzzleSection
@@ -11509,13 +12403,18 @@ export function apply(ctx, rawConfig) {
       push('asr', '语音转写（ASR）', 'off', '没有启用转写：只有响度和声音事件，没有台词。')
     } else if (qwenIssue) {
       push('asr', '语音转写（ASR）', 'fail', qwenIssue)
-    } else if (asr === ASR_ENGINE_DEEPSEEK) {
-      const configured = await hasDeepSeekCloudKey(ctx)
+    } else if (isCloudAsrEngine(asr)) {
+      const qwen = asr === ASR_ENGINE_QWEN_CLOUD
+      const configured = qwen ? await hasQwenCloudKey(ctx, asrQwenCloudApiKey()) : await hasDeepSeekCloudKey(ctx)
+      const keyHelp = qwen
+        ? '千问云 ASR 需要千问AI平台 API Key：请在 platform.qianwenai.com 控制台获取后保存到 DSH 凭据库，或设置 DASHSCOPE_API_KEY 环境变量。'
+        : DEEPSEEK_KEY_HELP
+      const label = qwen ? `千问云 ASR（${asrQwenCloudModel()}）` : 'DeepSeek 云端 ASR'
       const received = watcher.dshSpeechRecent.length > 0
       push('asr', '语音转写（ASR）', !configured ? 'fail' : !watcher.running ? 'off'
         : watcher.audioError ? 'fail' : received ? 'ok' : 'warn',
-      !configured ? DEEPSEEK_KEY_HELP : !watcher.running ? 'DeepSeek 云端 ASR 已选，盯屏关闭时不上传。'
-        : watcher.audioError || (received ? 'DeepSeek 云端 ASR 已收到转写。'
+      !configured ? keyHelp : !watcher.running ? `${label} 已选，盯屏关闭时不上传。`
+        : watcher.audioError || (received ? `${label} 已收到转写。`
           : cloudAsrStarted ? '等待语音分段及云端转写；仅确认本机配置，尚未验证云端响应。'
             : '云端转写未启动：请选择音源，并重新开关盯屏。'))
     } else if (!watcher.running) {
@@ -11792,6 +12691,9 @@ export function apply(ctx, rawConfig) {
     watcher.mutedRepeats = new Set()
     watcher.ocrBands = []
     void cleanupOcrBands()
+    // A new switch-on is a new frame-OCR session: no baseline picture may be
+    // inherited from a different crop, and the presence tracker starts empty.
+    resetOcrFrameState('start')
     // A fresh session should not inherit a bubble that was still waiting when the
     // last one was switched off.
     petQueueFor().clear()
@@ -11810,6 +12712,7 @@ export function apply(ctx, rawConfig) {
     factTracker.clear()
     hudAnchor = null
     activeDelivery = null
+    companionTurnToken = null
     pendingDeliveries.clear()
     scareGate.reset()
     sceneEvidence.reset()
@@ -11901,6 +12804,9 @@ export function apply(ctx, rawConfig) {
     // vault starts empty because its plaintext only ever lives in this process.
     if (captureValid() && !puzzleLoaded) await queuePuzzleLoad()
     if (watcher.running && generation === watcher.generation) armPuzzleScan(1000)
+    // Frame mode 'change' also needs a clock: a static screen must still be read
+    // whole once in a while, which no change event would ever request.
+    if (watcher.running && generation === watcher.generation) armOcrFrameSweep(1000)
     if (watcher.running && generation === watcher.generation) startStandaloneLease()
     return watchState()
   }
@@ -11919,6 +12825,7 @@ export function apply(ctx, rawConfig) {
     // the session and gate the first line of the next one.
     resetPetAvailability()
     stopPuzzleScan()
+    stopOcrFrameSweep()
     stopNoticeQueue()
     stopSolverSidecar()
     await stopShadowBranches('watch-stopped')
@@ -11940,6 +12847,7 @@ export function apply(ctx, rawConfig) {
     watcher.ocrOwner = null
     stopNoticeQueue()
     await cleanupOcrBands()
+    resetOcrFrameState('stop')
     return watchState()
   }
 
@@ -12215,7 +13123,8 @@ export function apply(ctx, rawConfig) {
       + 'action=candidates lists repeated strings from the subtitles and the audio with their evidence and sample lines: '
       + 'use it to decide whether a recurring word is a person name, a place, or just an ordinary word before recording it. '
       + 'action=spaces lists existing game/video memory folders and marks the current one. '
-      + 'action=hotwords reads or sets the current game/video hotword list when asrHotwordsByVideo is on. '
+      + 'action=hotwords reads or writes this game\'s ASR hotword list and its 听错→正确 map (add/remove/aliases); '
+      + 'add a name only once on-screen text or a name plate confirmed it, because every term is fed to the transcriber as a prompt. '
       + 'action=consolidate folds what happened into the global game card (no model call): use it when the player asks '
       + 'to save a recap of this run, or before switching to another game. '
       + 'Only record what the game actually showed — no guesses, and nothing the player has not seen yet.',
@@ -12235,6 +13144,10 @@ export function apply(ctx, rawConfig) {
         known: { type: 'boolean', description: 'Whether the player has seen this yet. Default true; set false only for things you inferred ahead of the game.' },
         layer: { type: 'string', enum: ['observation', 'inference', 'hypothesis'], description: 'How sure this record is. observation = the game plainly showed it; inference = follows from observations; hypothesis = a guess. Hypotheses never ride in the digest, so an unproven guess cannot be quoted back as a setting.' },
         hotwords: { type: 'string', description: 'action=hotwords: comma-separated names/terms for the current game or video. Omit to read; pass an empty string to clear.' },
+        add: { type: 'array', items: { type: 'string' }, description: 'action=hotwords: names to add to this game\'s hotword list (2–12 chars each, capped at 20). Add only names you have actually confirmed — from on-screen text, a name plate or a repeated address — because every entry is fed back to the transcriber as a prompt.' },
+        remove: { type: 'array', items: { type: 'string' }, description: 'action=hotwords: names to drop from this game\'s list (a misheard name, or a character that turned out not to exist).' },
+        aliases: { type: 'array', items: { type: 'string' }, description: 'action=hotwords: "听错→正确" pairs, e.g. "美丽→梅莉". Stored per game and shown to the model so a homophone is not mistaken for an ordinary word; transcripts are never rewritten.' },
+        evidence: { type: 'array', items: { type: 'string' }, description: 'action=hotwords: evIds that back the addition, so the reason a name entered the prompt stays checkable.' },
       },
     },
     output: {
@@ -12253,6 +13166,14 @@ export function apply(ctx, rawConfig) {
           candidates: { type: 'array', items: { type: 'object', additionalProperties: true } },
           spaces: { type: 'array', items: { type: 'object', additionalProperties: true } },
           hotwords: { type: 'string' },
+          aliases: { type: 'string' },
+          added: { type: 'array', items: { type: 'string' } },
+          removed: { type: 'array', items: { type: 'string' } },
+          rejected: { type: 'array', items: { type: 'string' } },
+          aliasAdded: { type: 'array', items: { type: 'string' } },
+          aliasRejected: { type: 'array', items: { type: 'string' } },
+          enabled: { type: 'boolean' },
+          limit: { type: 'integer' },
           created: { type: 'boolean' },
           suspected: { type: 'string' },
           summary: { type: 'object', additionalProperties: true },
@@ -12274,7 +13195,15 @@ export function apply(ctx, rawConfig) {
           }]
         }
         if (value.action === 'hotwords') {
-          return [{ type: 'text', text: '当前空间热词（' + value.space + '）：' + (value.hotwords || '（空）') }]
+          const parts = ['当前空间热词（' + value.space + '）：' + (value.hotwords || '（空）')]
+          if (value.aliases) parts.push('听错→正确：' + value.aliases)
+          if (Array.isArray(value.added) && value.added.length > 0) parts.push('已加入：' + value.added.join('、'))
+          if (Array.isArray(value.removed) && value.removed.length > 0) parts.push('已移除：' + value.removed.join('、'))
+          if (Array.isArray(value.aliasAdded) && value.aliasAdded.length > 0) parts.push('已记别名：' + value.aliasAdded.join('、'))
+          if (Array.isArray(value.rejected) && value.rejected.length > 0) parts.push('未加入：' + value.rejected.join('、'))
+          if (Array.isArray(value.aliasRejected) && value.aliasRejected.length > 0) parts.push('未记别名：' + value.aliasRejected.join('、'))
+          parts.push('上限 ' + (value.limit || MAX_HOTWORDS) + ' 个；改完立刻影响下一次转写。')
+          return [{ type: 'text', text: parts.join('\n') }]
         }
         if (value.action === 'candidates') {
           const list = Array.isArray(value.candidates) ? value.candidates : []
@@ -12321,14 +13250,86 @@ export function apply(ctx, rawConfig) {
         return { ok: true, action: 'spaces', space: memorySpace(), spaces: await listMemorySpaces() }
       }
       if (args && args.action === 'hotwords') {
-        if (!asrHotwordsByVideo()) return { ok: false, action: 'hotwords', reason: '先开启 asrHotwordsByVideo，再为当前视频保存热词。' }
-        if (Object.prototype.hasOwnProperty.call(args, 'hotwords')) {
-          await saveVideoHotwords(args.hotwords)
-          detach(reloadVideoHotwords(), 'video-hotwords')
-        } else {
-          await loadVideoHotwords()
+        // 空间热词：模型确认过一个名字，就写进这个游戏的空间，下一句转写立刻用上。
+        const writable = Object.prototype.hasOwnProperty.call(args, 'hotwords')
+          || Array.isArray(args.add) || Array.isArray(args.remove) || Array.isArray(args.aliases)
+        if (writable && !dynamicHotwords()) {
+          return {
+            ok: false,
+            action: 'hotwords',
+            reason: '「动态热词」关着：热词表是转写提示词，要由你在设置里打开后，模型才能追加。现在仍然可以读。',
+          }
         }
-        return { ok: true, action: 'hotwords', space: memorySpace(), hotwords: activeVideoHotwords }
+        // 写入落在空间里（hotwords.txt），所以「按视频保存」关着时先打开它，
+        // 否则写进去的热词永远不会被 asrHotwords() 读到。只读不碰配置。
+        if (writable && !asrHotwordsByVideo()) {
+          const editor = ctx.get('configEditor')
+          const entry = ctx.fiber === undefined ? undefined : ctx.fiber.entry
+          if (editor !== undefined && typeof editor.edit === 'function' && entry !== undefined) {
+            await editor.edit(entry, (existing) => ({ ...(existing ?? {}), asrHotwordsByVideo: true }))
+          }
+        }
+        await loadVideoHotwords()
+        if (!writable) {
+          return {
+            ok: true, action: 'hotwords', space: memorySpace(),
+            hotwords: activeVideoHotwords,
+            aliases: formatAliasText(activeVideoAliases).replace(/\n/g, '、'),
+            limit: MAX_HOTWORDS,
+          }
+        }
+        let terms = parseHotwordText(activeVideoHotwords)
+        let added = []
+        let removed = []
+        let rejected = []
+        if (Object.prototype.hasOwnProperty.call(args, 'hotwords')) {
+          terms = parseHotwordText(args.hotwords)
+        }
+        if (Array.isArray(args.remove) && args.remove.length > 0) {
+          const result = removeHotwords(terms, args.remove)
+          terms = result.terms
+          removed = result.removed
+        }
+        if (Array.isArray(args.add) && args.add.length > 0) {
+          const result = mergeHotwords(terms, args.add)
+          terms = result.terms
+          added = result.added
+          rejected = result.rejected
+        }
+        await saveVideoHotwords(formatHotwordText(terms))
+        let aliasAdded = []
+        let aliasRejected = []
+        if (Array.isArray(args.aliases) && args.aliases.length > 0) {
+          const result = mergeAliases(activeVideoAliases, args.aliases)
+          aliasAdded = result.added
+          aliasRejected = result.rejected
+          await saveVideoAliases(result.map)
+        }
+        detach(reloadVideoHotwords(), 'video-hotwords')
+        // 审计：谁因为哪条证据进了提示词，复盘时还要能查。
+        try {
+          const dir = memoryDir()
+          await mkdir(dir, { recursive: true })
+          await appendFile(join(dir, 'hotword-log.jsonl'), JSON.stringify({
+            t: Date.now(),
+            terms,
+            added,
+            removed,
+            aliases: [...activeVideoAliases.entries()].map(([from, to]) => `${from}→${to}`),
+            evidence: Array.isArray(args.evidence) ? args.evidence.filter((id) => /^ev_\d+$/.test(String(id))) : [],
+          }) + '\n', 'utf8')
+        } catch {}
+        return {
+          ok: true, action: 'hotwords', space: memorySpace(),
+          hotwords: activeVideoHotwords,
+          aliases: formatAliasText(activeVideoAliases).replace(/\n/g, '、'),
+          added,
+          removed,
+          rejected,
+          aliasAdded,
+          aliasRejected,
+          limit: MAX_HOTWORDS,
+        }
       }
       if (args && args.action === 'candidates') {
         return {
@@ -14011,8 +15012,45 @@ export function apply(ctx, rawConfig) {
           `静默整理：${value.values?.silentReviewEnabled ? '开（不发言，只记线索和回复复盘）' : '关'}`,
           `记忆整理：${value.values?.memoryConsolidate ? '开 · 后台单次调用写前情，失败退避 · 已尝试 ' + consolidateState.attempts + ' 次' + (consolidateState.disabled ? ' · 本局已停用' : '') : '关'}`,
           `人味：${value.values?.toneEnabled ? '开（' + (value.values?.toneStrength === 'normal' ? '中' : '轻') + '，只给 🐟 气泡加语气字；禁区 引号/数字 ' + (value.values?.toneGuardSpans === false ? '关' : '开') + '、沉重词 ' + (value.values?.toneGuardSerious === false ? '关' : '开') + '）' : '关'}`,
-          `语音进唤醒 ${value.values?.wakeSpeechSec ?? '?'} 秒 / ${value.values?.wakeSpeechLines ?? '?'} 句 · 播报上限 ${value.values?.wakeMaxChars ?? '?'} 字 · OCR band ${value.values?.ocrBandRect ? value.values.ocrBandRect : (value.values?.ocrBandTop ?? '?') + '~' + (value.values?.ocrBandBottom ?? '?')} · 遮罩 ${JSON.stringify(value.values?.maskWindows ?? '')} · 锁窗 ${value.values?.lockWindow ? '开' : '关'} · 热词 ${(value.values?.asrHotwords || '(空)').slice(0, 40)}${value.values?.asrHotwordsByVideo ? '（按视频）' : ''} · 置信度 ≥${value.values?.asrMinConfidence ?? 0.55}`,
+          `语音进唤醒 ${value.values?.wakeSpeechSec ?? '?'} 秒 / ${value.values?.wakeSpeechLines ?? '?'} 句 · 播报上限 ${value.values?.wakeMaxChars ?? '?'} 字 · OCR band ${value.values?.ocrBandRect ? value.values.ocrBandRect : (value.values?.ocrBandTop ?? '?') + '~' + (value.values?.ocrBandBottom ?? '?')} · 遮罩 ${JSON.stringify(value.values?.maskWindows ?? '')} · 锁窗 ${value.values?.lockWindow ? '开' : '关'} · 热词 ${(value.values?.asrHotwords || '(空)').slice(0, 40)}${value.values?.asrHotwordsByVideo ? '（按视频）' : ''} · 动态热词 ${value.values?.dynamicHotwords ? '开' : '关'} · 置信度 ≥${value.values?.asrMinConfidence ?? 0.55}`,
+          (() => {
+            const frameMode = value.values?.ocrFrameMode ?? 'band'
+            const frameLabel = OCR_FRAME_MODE_LABELS[frameMode] || OCR_FRAME_MODE_LABELS.band
+            const stats = value.values?.ocrFrameStats || {}
+            if (frameMode === 'band') return '文字读取：字幕条带（默认）'
+            const engine = String(value.values?.ocrEngine ?? '')
+            const cloudFull = frameMode === 'full' && engine === FLASH_OCR_ENGINE
+            const xiaomiFull = frameMode === 'full' && engine === 'xiaomi-ocr'
+            const cloudConsent = value.values?.ocrFrameCloudConsent === true
+            const last = Number(stats.lastAt) > 0
+              ? `${ago(Number(stats.lastAt))}前 ${stats.lastReason === 'change' ? (Number(stats.lastRegions) || 0) + ' 区' : '整帧'} / ${Number(stats.lastLines) || 0} 行`
+              : '还没跑过'
+            const base = `文字读取：${frameLabel}${frameMode === 'change' ? ' · 补扫 ' + (value.values?.ocrFrameSweepSec ?? DEFAULT_FRAME_SWEEP_SEC) + ' 秒' : ''} · 文字+位置去重 ${value.values?.ocrFrameDedupe === false ? '关' : '开'} · 最近 ${last} · 累计 ${Number(stats.passes) || 0} 次（整帧 ${Number(stats.fullPasses) || 0} / 局部 ${Number(stats.changePasses) || 0}）· 新记 ${Number(stats.kept) || 0} 行`
+            if (cloudFull) {
+              return base + (cloudConsent
+                ? ` · 云端 DeepSeek 整帧（≤${value.values?.ocrFrameCloudMaxPer10Min ?? 6} 次/10 分钟）`
+                : ' · 整帧上云未同意（实际退回字幕条带）')
+            }
+            if (xiaomiFull) return base + ' · 本地小米 OCR 整帧（慢，仅上下文，不写证据）'
+            if (frameMode === 'change' && engine === 'xiaomi-ocr') return base + ' · 变化区域需要本地 RapidOCR（实际退回字幕条带）'
+            if (engine !== 'rapidocr') return base + ' · 当前引擎不支持该模式（实际退回字幕条带）'
+            return base
+          })(),
           `听觉：情绪打标 ${value.values?.asrTags === false ? '关' : '开'} · 声音事件 ${value.values?.asrSounds === false ? '关' : '开'} · 静音判定 ${value.values?.asrVad ?? 'auto'} · 编造过滤 ${value.values?.asrArtifactFilter === false ? '关' : '开'} · 剧情依据 ${storyChannelLabels().length === 0 ? '(没有通道开)' : storyChannelLabels().join('/')}`,
+          (() => {
+            const engine = String(value.values?.asrEngine || '')
+            if (engine === ASR_ENGINE_QWEN_CLOUD) {
+              const hotwords = String(value.values?.asrHotwords || '').split(/[,，;；、\s]+/).filter((word) => word !== '').length
+              const source = String(value.values?.asrQwenCloudKeySource || '')
+              const keyState = value.values?.asrQwenCloudKeySet !== true ? '未配置'
+                : source === 'credential' ? '已存 DSH 凭据库'
+                  : source === 'environment' ? '来自环境变量'
+                    : source === 'config' ? '旧版配置内明文（建议重新保存到凭据库）' : '已配置'
+              return `语音转写：千问云 ASR（${value.values?.asrQwenCloudModel || QWEN_ASR_DEFAULT_MODEL}）· ${value.values?.asrQwenCloudBaseUrl || QWEN_ASR_DEFAULT_BASE_URL} · API Key ${keyState} · 热词 ${hotwords} 个（即时热词）`
+            }
+            if (engine === ASR_ENGINE_DEEPSEEK) return '语音转写：DeepSeek 官方云端 ASR'
+            return `语音转写：${engine || '关'}`
+          })(),
           `唤醒权重：疑问 ${value.values?.textWakeQuestionScore ?? TEXT_WAKE_DEFAULTS.questionScore} / 惊恐 ${value.values?.textWakeSurpriseScore ?? TEXT_WAKE_DEFAULTS.surpriseScore} / 自问自答 ${value.values?.textWakeSelfAskScore ?? TEXT_WAKE_DEFAULTS.selfAskScore} 分 · 插队 ${value.values?.textWakeUrgentBypass === false ? '关' : '开（门槛 ' + (value.values?.textWakeUrgentMinScore ?? TEXT_WAKE_DEFAULTS.urgentMinScore) + ' 分、间隔 ≥' + (value.values?.textWakeUrgentMinGapSec ?? TEXT_WAKE_DEFAULTS.urgentMinGapSec) + ' 秒）'}`,
           `回声过滤：${value.values?.echoSplitSentences === false ? '整句比对' : '先分句（片段 ≥' + (value.values?.echoMinClauseLength ?? ECHO_CLAUSE_DEFAULTS.minClauseLength) + ' 字、相似度 ≥' + (value.values?.echoMinClauseSimilarity ?? ECHO_CLAUSE_DEFAULTS.minClauseSimilarity) + '）'}`,
           `惊吓通道：闪屏 ${value.values?.flashWakeEnabled === false ? '关' : '开（间隔 ≥' + (value.values?.flashWakeGapSec ?? 60) + ' 秒、每 10 分钟 ≤' + (value.values?.flashWakeMaxPer10Min ?? 4) + ' 次' + (watcher.flashWake.count > 0 ? '、已用 ' + watcher.flashWake.count : '') + '）'} · 确认惊吓 ${value.values?.scareWakeEnabled === false ? '固定台词' : '模型说（兜底 ' + (value.values?.scareWakeFallbackSec ?? 4) + ' 秒）'}`,
@@ -14030,7 +15068,8 @@ export function apply(ctx, rawConfig) {
         const configValues = value.values ?? {}
         lines.push(`采样：全屏常驻代理 ${configValues.screenProbeAgent ? '开' : '关'} · 积分 ${configValues.onlineSampling ? '开' : '关'}（下次盯屏：积分 ${configValues.sampleChangeUnits}，补帧 ${configValues.sampleMaxGapMs}ms，上限 ${configValues.sampleFrameLimit || '不限'}）`)
         lines.push(`交付：拼图 ${configValues.sheetColumnsPolicy} · 双图唤醒 ${configValues.wakeSheet ? '开' : '关'} · 看图闸门 ${configValues.requireLook ? '开' : '关'} · 逐段结论 ${configValues.requireSegmentAnalysis ? '开' : '关'}`)
-        if (configValues.petBackend === 'fish-withu') lines.push(`鱼你一起 · 自动播报严格标签：${configValues.fishWithURequireTag ? '开' : '关'} · 裁切/排队：${configValues.petDelegateToPet ? '交给桌宠（本地不裁不排队）' : '本地处理'}`)
+        if (configValues.petBackend && configValues.petBackend !== 'off') lines.push(`桌宠 · 自动播报：${configValues.petOnlyMarked ? '只播有料' : '无话不谈'} · 加动作标签：${configValues.petAnimations ? '开' : '关'}`)
+        if (configValues.petBackend === 'fish-withu') lines.push(`鱼你一起 · 裁切/排队：${configValues.petDelegateToPet ? '交给桌宠（本地不裁不排队）' : '本地处理'}`)
         if (value.applied === true) lines.unshift('配置已保存。积分参数在下次开启盯屏时生效。')
         if (value.message) lines.push(value.message)
         return [{ type: 'text', text: lines.join('\n') }]
@@ -14086,7 +15125,7 @@ export function apply(ctx, rawConfig) {
         standaloneToken: standaloneToken(),
         petDurationMs: petDurationMs(),
         petMaxChars: petMaxChars(),
-        petOnlyMarked: petOnlyMarked(),
+        petOnlyMarked: markedRepliesOnly(),
         fishWithURequireTag: fishWithURequireTag(),
         petDelegateToPet: petDelegatesNative(),
         toneEnabled: toneEnabled(),
@@ -14128,7 +15167,13 @@ export function apply(ctx, rawConfig) {
         notifyUnlimited: notifyUnlimited(),
         notifyMaxPer10Min: notifyMaxPer10Min(),
         asrHotwords: asrHotwords(),
+        asrEngine: asrEngine(),
+        asrQwenCloudBaseUrl: asrQwenCloudBaseUrl(),
+        // Never expose the key itself in status/tool output: only whether it exists.
+        asrQwenCloudKeySet: asrQwenCloudApiKey() !== '',
+        asrQwenCloudModel: asrQwenCloudModel(),
         asrHotwordsByVideo: asrHotwordsByVideo(),
+        dynamicHotwords: dynamicHotwords(),
         asrMinConfidence: asrMinConfidence(),
         asrTags: readOption(config, 'asrTags', true) !== false,
         asrArtifactFilter: readOption(config, 'asrArtifactFilter', true) !== false,
@@ -14139,6 +15184,13 @@ export function apply(ctx, rawConfig) {
         ocrBandTop: numberOption(readOption(config, 'ocrBandTop', 0.55), 0, 1, 0.55),
         ocrBandBottom: numberOption(readOption(config, 'ocrBandBottom', 0.9), 0, 1, 0.9),
         ocrBandRect: String(readOption(config, 'ocrBandRect', '')).trim(),
+        ocrFrameMode: ocrFrameMode(),
+        ocrFrameSweepSec: ocrFrameSweepSec(),
+        ocrFrameDedupe: ocrFrameDedupe(),
+        ocrEngine: configuredOcrEngine(),
+        ocrFrameCloudConsent: ocrFrameCloudConsent(),
+        ocrFrameCloudMaxPer10Min: ocrFrameCloudMaxPer10Min(),
+        ocrFrameStats: sceneFrameSummary(watcher.sceneFrame),
         captureRect: String(readOption(config, 'captureRect', '')).trim(),
         autoVideoBox: autoVideoBox(), videoBoxIntervalSec: videoBoxIntervalMs() / 1000,
         maskWindows: maskWindows().join(','),
@@ -14189,11 +15241,24 @@ export function apply(ctx, rawConfig) {
       const schemaLoaded = Config !== undefined
 
       if (args.action === 'status') {
+        // The key now lives in the DSH credential store, so presence/source is
+        // an async fact; values carry only booleans and a layer id, never the key.
+        const credential = await qwenCredentialState(ctx)
+        const values = { ...current(), frameDisk: await frameDiskStatus() }
+        const legacyKey = asrQwenCloudApiKey()
+        values.asrQwenCloudKeySet = values.asrQwenCloudKeySet === true || credential.configured
+        values.asrQwenCloudKeyStored = credential.stored === true
+        values.asrQwenCloudKeyWritable = credential.writable === true
+        values.asrQwenCloudKeySource = !values.asrQwenCloudKeySet ? ''
+          : credential.stored ? 'credential'
+            : credential.source === 'env' || credential.source.endsWith('-env') ? 'environment'
+              : legacyKey !== '' ? 'config' : credential.source || 'unknown'
+        values.asrQwenCloudKeyRef = QWEN_ASR_CREDENTIAL_REF
         return {
           namespace: served,
           schemaLoaded,
           schemaSource,
-          values: { ...current(), frameDisk: await frameDiskStatus() },
+          values,
           namespaces: namespaces.slice(0, 60),
           message: served
             ? '配置页可用。'
@@ -14304,7 +15369,9 @@ export function apply(ctx, rawConfig) {
       if (typeof args.petAnimations === 'boolean') patch.petAnimations = args.petAnimations
       if (typeof args.fishWithUScript === 'boolean') patch.fishWithUScript = args.fishWithUScript
       if (typeof args.fishWithUTone === 'boolean') patch.fishWithUTone = args.fishWithUTone
-      if (typeof args.fishWithURequireTag === 'boolean') patch.fishWithURequireTag = args.fishWithURequireTag
+      if (typeof args.petOnlyMarked === 'boolean') {
+        if (fishWithURequireTag()) patch.fishWithURequireTag = false
+      } else if (typeof args.fishWithURequireTag === 'boolean') patch.fishWithURequireTag = args.fishWithURequireTag
       if (typeof args.petDelegateToPet === 'boolean') patch.petDelegateToPet = args.petDelegateToPet
       if (typeof args.decisionLog === 'boolean') patch.decisionLog = args.decisionLog
       if (typeof args.petWithFrame === 'boolean') patch.petWithFrame = args.petWithFrame
@@ -14352,6 +15419,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.notifyMaxPer10Min === 'number') patch.notifyMaxPer10Min = Math.round(numberOption(args.notifyMaxPer10Min, 0, 1000, 10))
       if (typeof args.asrHotwords === 'string') patch.asrHotwords = args.asrHotwords.trim().slice(0, 400)
       if (typeof args.asrHotwordsByVideo === 'boolean') patch.asrHotwordsByVideo = args.asrHotwordsByVideo
+      if (typeof args.dynamicHotwords === 'boolean') patch.dynamicHotwords = args.dynamicHotwords
       if (typeof args.asrMinConfidence === 'number') patch.asrMinConfidence = Math.round(numberOption(args.asrMinConfidence, 0, 1, 0.55) * 100) / 100
       if (typeof args.asrTags === 'boolean') patch.asrTags = args.asrTags
       if (typeof args.asrArtifactFilter === 'boolean') patch.asrArtifactFilter = args.asrArtifactFilter
@@ -14368,6 +15436,21 @@ export function apply(ctx, rawConfig) {
       if (Number.isFinite(args.actionQueueBlocks)) patch.actionQueueBlocks = Math.round(numberOption(args.actionQueueBlocks, 1, 6, 2))
       if (typeof args.actionRetainDebugFrames === 'boolean') patch.actionRetainDebugFrames = args.actionRetainDebugFrames
       if (Number.isFinite(args.actionWorkerTimeoutMs)) patch.actionWorkerTimeoutMs = Math.round(numberOption(args.actionWorkerTimeoutMs, 1000, 30000, 5000))
+      // 动作描述支路（2026-12-11 计划）：默认全关；云端 key 只收环境变量名。
+      if (['off', 'shadow', 'on'].includes(args.actionCaption)) patch.actionCaption = args.actionCaption
+      if (typeof args.actionCaptionModel === 'string') patch.actionCaptionModel = args.actionCaptionModel.trim().slice(0, 256)
+      if (Number.isFinite(args.actionCaptionMaxPer10Min)) patch.actionCaptionMaxPer10Min = Math.round(numberOption(args.actionCaptionMaxPer10Min, 0, 60, 6))
+      if (Number.isFinite(args.actionCaptionTimeoutMs)) patch.actionCaptionTimeoutMs = Math.round(numberOption(args.actionCaptionTimeoutMs, 1000, 60000, 12000))
+      if (Number.isFinite(args.actionCaptionStripFrames)) patch.actionCaptionStripFrames = Math.round(numberOption(args.actionCaptionStripFrames, 4, 8, 8))
+      if (['local', 'cloud'].includes(args.actionCaptionBackend)) patch.actionCaptionBackend = args.actionCaptionBackend
+      if (typeof args.actionCaptionCloudUrl === 'string') patch.actionCaptionCloudUrl = args.actionCaptionCloudUrl.trim().slice(0, 512)
+      if (typeof args.actionCaptionCloudModel === 'string') patch.actionCaptionCloudModel = args.actionCaptionCloudModel.trim().slice(0, 256)
+      if (typeof args.actionCaptionCloudKeyEnv === 'string') patch.actionCaptionCloudKeyEnv = args.actionCaptionCloudKeyEnv.trim().slice(0, 128)
+      if (Number.isFinite(args.actionCaptionCloudTimeoutMs)) patch.actionCaptionCloudTimeoutMs = Math.round(numberOption(args.actionCaptionCloudTimeoutMs, 1000, 60000, 15000))
+      if (Number.isFinite(args.actionCaptionCloudMaxPer10Min)) patch.actionCaptionCloudMaxPer10Min = Math.round(numberOption(args.actionCaptionCloudMaxPer10Min, 0, 60, 6))
+      if (typeof args.actionCaptionCloudConsent === 'boolean') patch.actionCaptionCloudConsent = args.actionCaptionCloudConsent
+      if (typeof args.actionCaptionCloudAllowUncropped === 'boolean') patch.actionCaptionCloudAllowUncropped = args.actionCaptionCloudAllowUncropped
+      if (typeof args.actionCaptionLogText === 'boolean') patch.actionCaptionLogText = args.actionCaptionLogText
       if (['off', 'shadow', 'assist'].includes(args.musicMode)) patch.musicMode = args.musicMode
       if (['mert_v1_95m', 'baseline_mfcc'].includes(args.musicModel)) patch.musicModel = args.musicModel
       if (Number.isFinite(args.musicWindowMs)) patch.musicWindowMs = Math.round(numberOption(args.musicWindowMs, 3000, 8000, 5000))
@@ -14378,6 +15461,21 @@ export function apply(ctx, rawConfig) {
       if (typeof args.ocrBandTop === 'number') patch.ocrBandTop = numberOption(args.ocrBandTop, 0, 1, 0.55)
       if (typeof args.ocrBandBottom === 'number') patch.ocrBandBottom = numberOption(args.ocrBandBottom, 0, 1, 0.9)
       if (typeof args.ocrBandRect === 'string') patch.ocrBandRect = args.ocrBandRect.trim()
+      if (args.ocrFrameMode !== undefined) {
+        // A typo must not silently fall back to the band: the caller asked to
+        // change what OCR reads, and a wrong value would look saved but do
+        // nothing. (An *absent* field still means the band for legacy rows.)
+        if (!isOcrFrameMode(args.ocrFrameMode)) {
+          throw new Error('ocrFrameMode 不合法：需要 band / full / change（收到 ' + JSON.stringify(args.ocrFrameMode) + '）')
+        }
+        patch.ocrFrameMode = normalizeOcrFrameMode(args.ocrFrameMode)
+      }
+      if (typeof args.ocrFrameSweepSec === 'number') patch.ocrFrameSweepSec = Math.round(numberOption(args.ocrFrameSweepSec, 0, MAX_FRAME_SWEEP_SEC, DEFAULT_FRAME_SWEEP_SEC))
+      if (typeof args.ocrFrameDedupe === 'boolean') patch.ocrFrameDedupe = args.ocrFrameDedupe
+      // Whole-picture cloud upload is a separate permission from the subtitle
+      // path: turning it off is the rollback and never needs a restart.
+      if (typeof args.ocrFrameCloudConsent === 'boolean') patch.ocrFrameCloudConsent = args.ocrFrameCloudConsent
+      if (typeof args.ocrFrameCloudMaxPer10Min === 'number') patch.ocrFrameCloudMaxPer10Min = Math.round(numberOption(args.ocrFrameCloudMaxPer10Min, 0, 60, 6))
       if (typeof args.captureRect === 'string') patch.captureRect = args.captureRect.trim()
       if (typeof args.autoVideoBox === 'boolean') patch.autoVideoBox = args.autoVideoBox
       if (Number.isFinite(args.videoBoxIntervalSec)) patch.videoBoxIntervalSec = Math.min(120, Math.max(5, args.videoBoxIntervalSec))
@@ -14460,7 +15558,7 @@ export function apply(ctx, rawConfig) {
       if (typeof args.toneGuardSpans === 'boolean') patch.toneGuardSpans = args.toneGuardSpans
       if (typeof args.toneGuardSerious === 'boolean') patch.toneGuardSerious = args.toneGuardSerious
       if (Object.keys(patch).length === 0) {
-        throw new Error('nothing to set: pass captureMode, windowCaptureBackend, windowTitle, processName, standalonePort, standaloneToken, intervalMs, changeThreshold, minGapMs, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, textWakeEnabled, textWakeMinScore, textWakeGapSec, textWakeMaxPer10Min, textWakeKinds, textWakeStaticSec, textWakeDedupeSec, textWakeShadow, wakeMergeWhileBusy, changeDrift, changeDriftSec, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, globalMemoryEnabled, globalMemoryAutoWrite, globalMemoryInject, globalMemoryMaxChars, globalMemoryMaxFacts, globalMemoryRecallLimit, globalMemoryRetentionDays, globalMemoryMirrorMode, globalMemoryDigestCards, memoryConsolidate, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, shadowMode, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, captureRect, autoVideoBox, videoBoxIntervalSec, visionSalient, visionSalientMaxPer10Min, visionSalientGapSec, visionSalientHoldSec, visionAmbient, visionAmbientSec, visionAmbientAfterWakeSec, visionAmbientMaxPer10Min, goreFastChannel, videoBoxSource, captureRectModelMaxPer10Min, captureRectModelMinIoU, captureRectModelMinArea, captureRectModelMaxArea, captureRectModelAspectMin, captureRectModelAspectMax, captureRectModelHoldSec, captureRectModelAllowClear, captureRectModelHistory, captureRectModelVerifySec, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota, petInterruptOnAsk, petInterruptOnVoice or puzzleTotalWritesPer10Min')
+        throw new Error('nothing to set: pass captureMode, windowCaptureBackend, windowTitle, processName, standalonePort, standaloneToken, intervalMs, changeThreshold, minGapMs, keepFrames, frameHistory, eventCapacity, keepTextEvents, keepOcrBands, ocrBatchSize, muteAfter, autoNotify, textWakeEnabled, textWakeMinScore, textWakeGapSec, textWakeMaxPer10Min, textWakeKinds, textWakeStaticSec, textWakeDedupeSec, textWakeShadow, wakeMergeWhileBusy, changeDrift, changeDriftSec, wakePromptPreset, useCustomWakePrompt, wakePrompt, banterMode, banterEverySec, banterWindowSec, banterTrigger, banterMinScore, useCustomBanterPrompt, banterPrompt, memoryEnabled, memorySpace, memoryByVideoTitle, memoryWritesPer10Min, globalMemoryEnabled, globalMemoryAutoWrite, globalMemoryInject, globalMemoryMaxChars, globalMemoryMaxFacts, globalMemoryRecallLimit, globalMemoryRetentionDays, globalMemoryMirrorMode, globalMemoryDigestCards, memoryConsolidate, notifyMinGapMs, notifyUnlimited, notifyMaxPer10Min, shadowMode, asrHotwords, asrHotwordsByVideo, asrMinConfidence, asrTags, asrArtifactFilter, asrVad, asrSounds, asrTagModel, asrSoundModel, ocrBandTop, ocrBandBottom, ocrBandRect, ocrFrameMode, ocrFrameSweepSec, ocrFrameDedupe, ocrFrameCloudConsent, ocrFrameCloudMaxPer10Min, captureRect, autoVideoBox, videoBoxIntervalSec, visionSalient, visionSalientMaxPer10Min, visionSalientGapSec, visionSalientHoldSec, visionAmbient, visionAmbientSec, visionAmbientAfterWakeSec, visionAmbientMaxPer10Min, goreFastChannel, videoBoxSource, captureRectModelMaxPer10Min, captureRectModelMinIoU, captureRectModelMinArea, captureRectModelMaxArea, captureRectModelAspectMin, captureRectModelAspectMax, captureRectModelHoldSec, captureRectModelAllowClear, captureRectModelHistory, captureRectModelVerifySec, maskWindows, lockWindow, wakeSpeechSec, wakeSpeechLines, wakeMaxChars, memoryAutoCharacter, gameMode, puzzleGameId, puzzlePlaythrough, puzzleScanSec, puzzleClueRegion, puzzleOcrEnhance, puzzleMaxChars, puzzleWritesPer10Min, puzzleSolverPort, puzzleEvidenceKeep, puzzleScareMuteSec, puzzleScareReaction, puzzleTensionQuiet, puzzleSpoilerLog, puzzleNoticeGapSec, puzzleHintDefault, puzzleWakePolicy, puzzleBanterPolicy, puzzlePromptBudget, puzzleOcrPriority, puzzleSpoilerGuard, puzzleShareQuota, petInterruptOnAsk, petInterruptOnVoice or puzzleTotalWritesPer10Min')
       }
 
       const editor = ctx.get('configEditor')
@@ -14544,6 +15642,28 @@ export function apply(ctx, rawConfig) {
         return result
       })
     },
+  })
+
+  // One-time migration: older builds wrote the Qwen ASR key as plaintext in the
+  // plugin config. Move it into the DSH credential store on load, then clear the
+  // config copy. No credentials service (or no legacy value) means no-op; the
+  // plaintext fallback stays readable until the migration can run.
+  ctx.inject(['credentials'], (credentialCtx) => {
+    const legacy = asrQwenCloudApiKey()
+    if (legacy === '') return
+    void (async () => {
+      try {
+        const info = await credentialCtx.credentials.describe(QWEN_ASR_CREDENTIAL_REF)
+        if (info?.source !== 'file') await credentialCtx.credentials.set(QWEN_ASR_CREDENTIAL_REF, legacy)
+        const editor = ctx.get('configEditor')
+        const entry = ctx.fiber === undefined ? undefined : ctx.fiber.entry
+        if (editor !== undefined && typeof editor.edit === 'function' && entry !== undefined) {
+          await editor.edit(entry, (existing) => ({ ...(existing ?? {}), asrQwenCloudApiKey: '' }))
+        }
+      } catch {
+        /* keep the readable plaintext fallback when the store cannot take it */
+      }
+    })()
   })
 
   // The configuration page's dropdowns need the live window list, and the page
@@ -14663,6 +15783,66 @@ export function apply(ctx, rawConfig) {
       })
       request.on('error', () => resolve({}))
     })
+
+    // 千问云 ASR 的 Key 属于凭据库，不属于插件配置。旧版本把 Key 明文写进了
+    // asrQwenCloudApiKey；第一次从这里保存/清除时顺手把它清掉，避免两份副本。
+    async function clearLegacyQwenPlaintextKey() {
+      if (asrQwenCloudApiKey() === '') return false
+      const editor = ctx.get('configEditor')
+      const entry = ctx.fiber === undefined ? undefined : ctx.fiber.entry
+      if (editor === undefined || typeof editor.edit !== 'function' || entry === undefined) return false
+      await editor.edit(entry, (existing) => ({ ...(existing ?? {}), asrQwenCloudApiKey: '' }))
+      return true
+    }
+
+    // Save/clear the Qwen ASR key in the DSH credential store. Only loopback
+    // peers may change it, the value is written once and never echoed back.
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: '/dsh-game-companion/qwen-key',
+      handler: (request, response) => {
+        const sendJson = (status, body) => {
+          response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          response.end(JSON.stringify(body))
+        }
+        if (request.method !== 'POST') {
+          response.writeHead(405, { allow: 'POST' })
+          response.end()
+          return
+        }
+        const remote = String(request.socket === undefined ? '' : request.socket.remoteAddress ?? '')
+        const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
+        if (!loopback) {
+          sendJson(403, { ok: false, error: 'only loopback peers may change the credential' })
+          return
+        }
+        void readJsonBody(request).then(async (body) => {
+          const action = String(body.action || '')
+          if (action === 'save') {
+            const raw = String(body.key === undefined || body.key === null ? '' : body.key).trim().replace(/^Bearer\s+/i, '').trim()
+            if (raw.length < 8 || raw.length > 512 || /[\s\u0000-\u001f\u007f]/.test(raw)) {
+              sendJson(400, { ok: false, error: 'API Key 格式不对：粘贴千问AI平台控制台生成的 Key 即可。' })
+              return
+            }
+            await storeQwenCloudKey(ctx, raw)
+            const plaintextCleared = await clearLegacyQwenPlaintextKey()
+            const state = await qwenCredentialState(ctx)
+            sendJson(200, { ok: true, action: 'save', configured: state.configured, source: state.source, plaintextCleared })
+            return
+          }
+          if (action === 'clear') {
+            await clearQwenCloudKey(ctx)
+            const plaintextCleared = await clearLegacyQwenPlaintextKey()
+            const state = await qwenCredentialState(ctx)
+            sendJson(200, { ok: true, action: 'clear', configured: state.configured, source: state.source, plaintextCleared })
+            return
+          }
+          sendJson(400, { ok: false, error: 'action 需要 save 或 clear。' })
+        }).catch((error) => {
+          sendJson(500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        })
+      },
+    }))
 
     webCtx.effect(() => webCtx.webServer.register({
       kind: 'exact',
@@ -15292,6 +16472,11 @@ export function apply(ctx, rawConfig) {
   let appliedCaptureRect = String(readOption(config, 'captureRect', '')).trim()
   let appliedFactsConfig = [hudRect(), banterMode(), banterShadow()].join('|')
   let appliedPetBackend = petBackendKind()
+  /** The OCR read range the running watch last used; a live switch re-arms the sweep. */
+  let appliedOcrFrameMode = ocrFrameMode()
+  /** Engine and cloud consent decide whether a frame pass can run at all. */
+  let appliedOcrFrameEngine = configuredOcrEngine()
+  let appliedOcrFrameConsent = ocrFrameCloudConsent()
   // Configuration drift is invisible after the fact: round 5 lost window capture
   // and the ASR hotwords between rounds and nothing recorded when or why. The
   // configuration page re-applies the plugin rather than calling a tool, so the
@@ -15320,6 +16505,24 @@ export function apply(ctx, rawConfig) {
     }
     if (savedOcr === 'off') resetSubtitleOcr()
     else if (ocrEngine() !== FLASH_OCR_ENGINE) flashOcr.interrupt()
+    // Read range is read live by the next OCR pass, but the mode decides whether
+    // the sweep clock should exist and which baseline picture is still valid, so
+    // a switch must take effect here as well as on the next pass.
+    const nextOcrFrameMode = ocrFrameMode()
+    if (nextOcrFrameMode !== appliedOcrFrameMode) {
+      appliedOcrFrameMode = nextOcrFrameMode
+      resetOcrFrameState('mode-change')
+      if (watcher.running) armOcrFrameSweep(500)
+    }
+    const nextOcrFrameEngine = configuredOcrEngine()
+    const nextOcrFrameConsent = ocrFrameCloudConsent()
+    if (nextOcrFrameEngine !== appliedOcrFrameEngine || nextOcrFrameConsent !== appliedOcrFrameConsent) {
+      appliedOcrFrameEngine = nextOcrFrameEngine
+      appliedOcrFrameConsent = nextOcrFrameConsent
+      // The steady sweep exists only for local change mode; the cloud full path
+      // has no clock. Re-arming also stops it when the new pair cannot use it.
+      if (watcher.running) armOcrFrameSweep(500)
+    }
     // A saved token/port must win over the settings cache; otherwise the next
     // lease tick or bubble keeps using the old app config for up to the TTL.
     standaloneSettingsCache.invalidate()
@@ -15331,8 +16534,8 @@ export function apply(ctx, rawConfig) {
       appliedPetBackend = nextPetBackend
       if (watcher.running && nextPetBackend === 'standalone') startStandaloneLease()
     }
-    if (asrEngine() !== ASR_ENGINE_DEEPSEEK) {
-      if (watcher.running && watcher.settings?.asrEngine === ASR_ENGINE_DEEPSEEK) watcher.settings.cloudAsrRevoked = true
+    if (!isCloudAsrEngine(asrEngine())) {
+      if (watcher.running && isCloudAsrEngine(watcher.settings?.asrEngine)) watcher.settings.cloudAsrRevoked = true
       resetCloudAsr()
     }
     const nextAudioSettings = audioSettingsKey()

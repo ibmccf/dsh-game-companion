@@ -47,7 +47,11 @@ function harness(t, initial) {
       if (!dependencies.includes('webServer')) return
       register({ effect(fn) { fn() }, webServer: { register(route) { routes.set(route.path, route.handler) } } })
     },
-    get(name) { return name === 'configEditor' ? editor : undefined },
+    get(name) {
+      if (name === 'configEditor') return editor
+      if (name === 'credentials') return store.__credentials
+      return undefined
+    },
     fiber: { entry: { id: 'game-companion' } },
   }, store)
   return {
@@ -104,6 +108,21 @@ test('Fish with U strict tags default off and round-trip independently of the sc
   } finally {
     host.cleanup()
   }
+})
+
+test('an explicit broadcast mode supersedes the legacy Fish with U filter independently of gestures', async (t) => {
+  const host = harness(t, { petBackend: 'fish-withu', petOnlyMarked: false, fishWithURequireTag: true })
+  t.after(() => host.cleanup())
+  assert.equal((await host.config.execute({ action: 'status' })).values.petOnlyMarked, true)
+  await host.config.execute({ action: 'set', petAnimations: false })
+  assert.equal(host.store.fishWithURequireTag, true)
+  const all = await host.config.execute({ action: 'set', petOnlyMarked: false })
+  assert.equal(host.store.fishWithURequireTag, false)
+  assert.equal(all.values.petOnlyMarked, false)
+  assert.equal(all.values.petAnimations, false)
+  const marked = await host.config.execute({ action: 'set', petOnlyMarked: true })
+  assert.equal(marked.values.petOnlyMarked, true)
+  assert.equal(marked.values.petAnimations, false)
 })
 
 test('live branch options round-trip and reach runtime.start under their profile keys', async (t) => {
@@ -443,6 +462,172 @@ test('the status reports attempts next to successes, so "never called" is distin
     )
     assert.equal(status.values.visionLastError, '')
     assert.equal(status.values.sheetColumnsPolicy, 'legibility', 'the P0 switches are visible in the same payload')
+  } finally {
+    host.cleanup()
+  }
+})
+
+test('OCR read range round-trips, defaults to the band and rejects a typo', async (t) => {
+  const host = harness(t, { captureMode: 'window', processName: 'msedge' })
+  try {
+    // A legacy row has no field: status must report today's behaviour.
+    assert.equal(host.store.ocrFrameMode, undefined, 'the fixture really is a legacy row')
+    const before = await host.config.execute({ action: 'status' })
+    assert.equal(before.values.ocrFrameMode, 'band')
+    assert.equal(before.values.ocrFrameSweepSec, 20)
+    assert.equal(before.values.ocrFrameDedupe, true)
+    assert.equal(before.values.ocrFrameStats.mode, 'band')
+    assert.equal(before.values.ocrFrameStats.passes, 0)
+
+    const full = await host.config.execute({ action: 'set', ocrFrameMode: 'full', ocrFrameSweepSec: 40, ocrFrameDedupe: false })
+    assert.equal(full.applied, true)
+    assert.equal(full.values.ocrFrameMode, 'full')
+    assert.equal(full.values.ocrFrameSweepSec, 40)
+    assert.equal(full.values.ocrFrameDedupe, false)
+    assert.deepEqual(host.writes.at(-1).sort(), ['ocrFrameDedupe', 'ocrFrameMode', 'ocrFrameSweepSec'])
+
+    const change = await host.config.execute({ action: 'set', ocrFrameMode: 'change', ocrFrameSweepSec: 5000 })
+    assert.equal(change.values.ocrFrameMode, 'change')
+    assert.equal(change.values.ocrFrameSweepSec, 300, 'sweep is clamped to the schema maximum')
+
+    // The status renderer is what a player actually sees; a mode it cannot
+    // format would only fail in the UI, not in the JSON above.
+    const rendered = host.config.output.render({ action: 'status' }, change)
+      .map((part) => part.text || '').join('\n')
+    assert.match(rendered, /文字读取：变化区域 · 补扫 300 秒 · 文字\+位置去重 关/)
+    const bandRendered = host.config.output.render({ action: 'status' }, before)
+      .map((part) => part.text || '').join('\n')
+    assert.match(bandRendered, /文字读取：字幕条带（默认）/)
+
+    await assert.rejects(
+      host.config.execute({ action: 'set', ocrFrameMode: 'frame' }),
+      /ocrFrameMode 不合法/,
+      'a typo must fail loudly instead of silently keeping the band',
+    )
+    assert.equal(host.store.ocrFrameMode, 'change', 'a rejected value must not rewrite the row')
+  } finally {
+    host.cleanup()
+  }
+})
+
+test('whole-picture cloud consent is opt-in, reported and clamped', async (t) => {
+  const host = harness(t, {
+    captureMode: 'window', processName: 'msedge',
+    ocrEngine: 'deepseek-flash', ocrFrameMode: 'full',
+  })
+  const statusText = (value) => host.config.output.render({ action: 'status' }, value)
+    .map((part) => part.text || '').join('\n')
+  try {
+    const before = await host.config.execute({ action: 'status' })
+    assert.equal(before.values.ocrFrameCloudConsent, false, 'never on by default')
+    assert.equal(before.values.ocrFrameCloudMaxPer10Min, 6)
+    assert.match(statusText(before), /整帧上云未同意/)
+
+    const on = await host.config.execute({ action: 'set', ocrFrameCloudConsent: true, ocrFrameCloudMaxPer10Min: 3 })
+    assert.equal(on.applied, true)
+    assert.equal(on.values.ocrFrameCloudConsent, true)
+    assert.equal(on.values.ocrFrameCloudMaxPer10Min, 3)
+    assert.match(statusText(on), /云端 DeepSeek 整帧（≤3 次\/10 分钟）/)
+
+    const clamped = await host.config.execute({ action: 'set', ocrFrameCloudMaxPer10Min: 999 })
+    assert.equal(clamped.values.ocrFrameCloudMaxPer10Min, 60)
+    const unlimited = await host.config.execute({ action: 'set', ocrFrameCloudMaxPer10Min: 0 })
+    assert.equal(unlimited.values.ocrFrameCloudMaxPer10Min, 0, '0 means unlimited, not a fallback')
+
+    const off = await host.config.execute({ action: 'set', ocrFrameCloudConsent: false })
+    assert.equal(off.values.ocrFrameCloudConsent, false)
+    assert.match(statusText(off), /整帧上云未同意/, 'revoking consent returns to the band fallback')
+    assert.equal(host.store.ocrFrameMode, 'full', 'revoking consent does not rewrite the read range')
+  } finally {
+    host.cleanup()
+  }
+})
+
+test('Qwen cloud ASR reports DashScope defaults and key presence without exposing the key', async (t) => {
+  const host = harness(t, { captureMode: 'window', processName: 'msedge', asrEngine: 'qwen-cloud' })
+  try {
+    const status = await host.config.execute({ action: 'status' })
+    assert.equal(status.values.asrEngine, 'qwen-cloud')
+    assert.equal(status.values.asrQwenCloudBaseUrl, 'https://maas.qianwenaiapi.com/api/v1')
+    assert.equal(status.values.asrQwenCloudKeySet, false)
+    assert.equal(status.values.asrQwenCloudKeySource, '')
+    assert.equal(status.values.asrQwenCloudKeyRef, 'DASHSCOPE_API_KEY')
+    assert.equal(status.values.asrQwenCloudModel, 'qwen-audio-3.1-asr-flash')
+    const text = host.config.output.render({ action: 'status' }, status)
+      .map((part) => part.text || '').join('\n')
+    assert.match(text, /语音转写：千问云 ASR（qwen-audio-3\.1-asr-flash）/)
+    assert.match(text, /API Key 未配置/)
+    assert.match(text, /热词 0 个（即时热词）/)
+
+    // The host this engine shipped with first must not survive as a saved value.
+    host.store.asrQwenCloudBaseUrl = 'https://dashscope.aliyuncs.com/api/v1'
+    assert.equal((await host.config.execute({ action: 'status' })).values.asrQwenCloudBaseUrl,
+      'https://maas.qianwenaiapi.com/api/v1')
+    delete host.store.asrQwenCloudBaseUrl
+
+    // Legacy plaintext value: readable, but labelled as legacy and never echoed.
+    host.store.asrQwenCloudApiKey = 'sk-secret-value'
+    const legacy = await host.config.execute({ action: 'status' })
+    assert.equal(legacy.values.asrQwenCloudKeySet, true)
+    assert.equal(legacy.values.asrQwenCloudKeySource, 'config')
+    assert.ok(!JSON.stringify(legacy.values).includes('sk-secret-value'), 'the key must not appear in status values')
+    assert.match(host.config.output.render({ action: 'status' }, legacy)
+      .map((part) => part.text || '').join('\n'), /旧版配置内明文/)
+    host.store.asrQwenCloudApiKey = ''
+
+    // A key saved in the DSH credential store is reported as stored, still without the value.
+    const credential = {
+      value: 'sk-credential-value',
+      describe: async () => ({ configured: true, source: 'file', writable: true }),
+      resolve: async () => ({ value: 'sk-credential-value', source: 'file' }),
+    }
+    host.store.__credentials = credential
+    const stored = await host.config.execute({ action: 'status' })
+    assert.equal(stored.values.asrQwenCloudKeySet, true)
+    assert.equal(stored.values.asrQwenCloudKeyStored, true)
+    assert.equal(stored.values.asrQwenCloudKeySource, 'credential')
+    assert.equal(stored.values.asrQwenCloudKeyWritable, true)
+    assert.ok(!JSON.stringify(stored.values).includes('sk-credential-value'))
+    assert.match(host.config.output.render({ action: 'status' }, stored)
+      .map((part) => part.text || '').join('\n'), /已存 DSH 凭据库/)
+  } finally {
+    host.cleanup()
+  }
+})
+
+test('the qwen-key route stores into the DSH credential store and clears the legacy plaintext', async (t) => {
+  const host = harness(t, { asrEngine: 'qwen-cloud', asrQwenCloudApiKey: 'sk-old-plaintext' })
+  const stored = { value: undefined, sets: [], unsets: [] }
+  host.store.__credentials = {
+    describe: async () => stored.value === undefined
+      ? { configured: false, writable: true }
+      : { configured: true, source: 'file', writable: true },
+    resolve: async () => stored.value === undefined ? undefined : { value: stored.value, source: 'file' },
+    set: async (ref, value) => { stored.sets.push([ref, value]); stored.value = value },
+    unset: async (ref) => { stored.unsets.push(ref); stored.value = undefined },
+  }
+  try {
+    const route = host.routes.get('/dsh-game-companion/qwen-key')
+    assert.ok(route, 'the qwen-key route is registered')
+    const saved = await reply(route, 'POST', { action: 'save', key: 'sk-new-stored' })
+    assert.equal(saved.status, 200)
+    assert.equal(saved.value.ok, true)
+    assert.equal(saved.value.configured, true)
+    assert.equal(saved.value.source, 'file')
+    assert.deepEqual(stored.sets, [['DASHSCOPE_API_KEY', 'sk-new-stored']])
+    assert.equal(host.store.asrQwenCloudApiKey, '', 'the legacy plaintext copy is cleared')
+    assert.ok(!JSON.stringify(saved.value).includes('sk-new-stored'), 'the route never echoes the key')
+
+    const cleared = await reply(route, 'POST', { action: 'clear' })
+    assert.equal(cleared.status, 200)
+    assert.equal(cleared.value.ok, true)
+    assert.equal(cleared.value.configured, false)
+    assert.deepEqual(stored.unsets, ['DASHSCOPE_API_KEY'])
+
+    const bad = await reply(route, 'POST', { action: 'save', key: 'short' })
+    assert.equal(bad.status, 400)
+    assert.equal(bad.value.ok, false)
+    assert.deepEqual(stored.sets.length, 1, 'a malformed key is not stored')
   } finally {
     host.cleanup()
   }

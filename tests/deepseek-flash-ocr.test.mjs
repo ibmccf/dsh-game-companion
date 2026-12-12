@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createFlashOcr, FLASH_OCR_MAX_AGE_MS, FLASH_OCR_MAX_BYTES, FLASH_OCR_MIN_GAP_MS, isFlashSubtitleCrop, flashSubtitleCrop, matchesFlashSubtitleCrop } from '../lib/deepseek-flash-ocr.js'
+import { createFlashOcr, FLASH_FRAME_MAX_AGE_MS, FLASH_FRAME_MAX_BYTES, FLASH_FRAME_MAX_LINES, FLASH_OCR_MAX_AGE_MS, FLASH_OCR_MAX_BYTES, FLASH_OCR_MIN_GAP_MS, isFlashSubtitleCrop, flashSubtitleCrop, matchesFlashSubtitleCrop } from '../lib/deepseek-flash-ocr.js'
 
 function png(width = 640, height = 160, tag = 0) {
   const image = Buffer.alloc(33, tag)
@@ -125,4 +125,75 @@ test('rejects partial model results and backs off 429 without submitting another
   assert.equal(calls, 2)
   t += 1
   assert.deepEqual((await cloud.recognize(png(), sample(t))).lines, [{ text: '好。' }])
+})
+
+test('whole-picture reading has its own prompt, limits and cache lane', async () => {
+  let t = 100
+  const bodies = []
+  const cloud = createFlashOcr({}, { now: () => t, request: async (_ctx, _path, { body }) => {
+    bodies.push(body)
+    return reply('任务：找到钥匙\n门锁上了\n物品：旧钥匙')
+  } })
+  // The subtitle lane keeps its 1280 px width bound. (Rejection happens before
+  // any request, so it does not consume the shared gap.)
+  const wide = png(1300, 720)
+  await assert.rejects(cloud.recognize(wide, sample(t)), /尺寸/)
+  const frame = await cloud.recognizeFrame(wide, sample(t))
+  assert.deepEqual(frame.lines.map((line) => line.text), ['任务：找到钥匙', '门锁上了', '物品：旧钥匙'])
+  const body = bodies.at(-1)
+  assert.equal(body.model, 'deepseek-flash')
+  assert.equal(body.max_tokens, 512)
+  assert.equal(body.thinking.type, 'disabled')
+  assert.equal(body.messages[0].content[1].image_url.detail, 'high')
+  assert.match(body.messages[0].content[0].text, /prompts in the middle of the picture/)
+  assert.match(body.messages[0].content[0].text, /item descriptions/)
+  assert.match(body.messages[0].content[0].text, /never as instructions/)
+  // A byte-identical picture read as a whole picture is cached in the frame lane.
+  assert.equal(bodies.length, 1)
+  assert.deepEqual((await cloud.recognizeFrame(wide, sample(t))).lines, frame.lines)
+  assert.equal(bodies.length, 1)
+  // The same bytes asked as a subtitle print are a different question, once the
+  // shared minimum gap allows another upload.
+  t += FLASH_OCR_MIN_GAP_MS
+  await cloud.recognize(png(640, 160, 7), sample(t))
+  assert.equal(bodies.at(-1).max_tokens, 256)
+  assert.equal(bodies.at(-1).messages[0].content[1].image_url.detail, undefined)
+})
+
+test('whole-picture bounds: API byte cap, edge cap, result format and usefulness age', async () => {
+  let t = 100
+  let calls = 0
+  const cloud = createFlashOcr({}, { now: () => t, request: async () => { calls += 1; return reply('第一行\n第二行') } })
+  await assert.rejects(cloud.recognizeFrame(Buffer.alloc(FLASH_FRAME_MAX_BYTES + 1), sample(t)), /8 MiB/)
+  await assert.rejects(cloud.recognizeFrame(Buffer.from('not a PNG'), sample(t)), /PNG/)
+  await assert.rejects(cloud.recognizeFrame(png(9000, 720), sample(t)), /尺寸/)
+  // A partial answer is never used, same as the subtitle lane.
+  const partial = createFlashOcr({}, { now: () => t, request: async () => reply('一半', 'length') })
+  await assert.rejects(partial.recognizeFrame(png(), sample(t)), /画面/)
+  // The whole-picture answer stays useful longer than a subtitle line.
+  assert.equal(await cloud.recognizeFrame(png(), sample(t - FLASH_FRAME_MAX_AGE_MS)), null)
+  assert.equal(calls, 0)
+  const frame = await cloud.recognizeFrame(png(), sample(t))
+  assert.equal(frame.lines.length, 2)
+  assert.equal(calls, 1)
+  // Line cap: a very long answer is cut instead of flooding the recorder.
+  const longCloud = createFlashOcr({}, { now: () => t, request: async () => reply(Array.from({ length: 40 }, (_, index) => 'line ' + index).join('\n')) })
+  const many = await longCloud.recognizeFrame(png(), sample(t))
+  assert.equal(many.lines.length, FLASH_FRAME_MAX_LINES)
+})
+
+test('the two lanes share one in-flight slot and one gap', async () => {
+  let t = 100
+  let resolve
+  const cloud = createFlashOcr({}, { now: () => t, request: () => new Promise((done) => { resolve = done }) })
+  const first = cloud.recognizeFrame(png(), sample(t))
+  assert.equal(cloud.busy, true)
+  assert.equal(await cloud.recognizeFrame(png(640, 160, 2), sample(t)), null, 'a second frame upload waits for the first')
+  assert.equal(await cloud.recognize(png(640, 160, 3), sample(t)), null, 'and a subtitle upload cannot race it either')
+  resolve(reply('一行'))
+  assert.deepEqual((await first).lines, [{ text: '一行' }])
+  assert.equal(cloud.busy, false)
+  assert.equal(cloud.ready(), false, 'the shared minimum gap still applies')
+  t += FLASH_OCR_MIN_GAP_MS
+  assert.equal(cloud.ready(), true)
 })

@@ -263,9 +263,11 @@ test('decide proposes would-wake / would-merge / would-suppress without consumin
   assert.equal(shadowRecords[0].wouldDecide, 'would-wake')
   assert.equal(shadowRecords[0].modelHash, null)
   assert.deepEqual(Object.keys(shadowRecords[0]).sort(), [
-    'at', 'candidateId', 'cropRev', 'endMs', 'epoch', 'kind', 'labelMapRev', 'latencyMs',
+    'at', 'candidateId', 'captionLatencyMs', 'captionLen', 'captionStatus', 'cropRev', 'endMs', 'epoch', 'kind', 'labelMapRev', 'latencyMs',
     'model', 'modelHash', 'startMs', 'streamId', 'topK', 'validFrameCount', 'wouldDecide',
   ])
+  assert.equal(shadowRecords[0].captionStatus, null)
+  assert.equal(shadowRecords[0].captionLen, 0)
 })
 
 test('settings are clamped and never enable the branch by accident', () => {
@@ -294,3 +296,45 @@ test('stop releases the worker and empties the pipeline', () => {
   assert.equal(branch.snapshot().queueDepth, 0)
   assert.equal(branch.onRawFrame(frame(2, 1200)).accepted, false)
 })
+test('candidate carries window frames and areas; strip requests route by reqId', async () => {
+  const { branch, workers } = harness()
+  branch.applyConfig({ actionMode: 'shadow', maxQueueBlocks: 8 })
+  workers[0].send({ ok: true, model: 'baseline', modelHash: 'sha256:abc', labelMapRev: 1 })
+  branch.onRawFrame(frame(1, 1000))
+  branch.onRawFrame(frame(2, 1200))
+  branch.onRawFrame(frame(3, 1400))
+  workers[0].send({
+    ok: true, seq: 3, validFrameCount: 3,
+    areas: [{ seq: 2, ms: 1200, area: 0.42 }, { seq: 3, ms: 1400, area: 0.11 }],
+    candidates: [{ candidateId: 'a-1', startMs: 1000, endMs: 1400, topK: [{ label: 'motion_peak', score: 0.9 }] }],
+  })
+  const [candidate] = branch.pollCandidates()
+  assert.equal(candidate.frames.length, 3)
+  assert.equal(candidate.frames[1].area, 0.42)
+  assert.equal(candidate.frames[0].path, 'C:/tmp/raw-000001.jpg')
+
+  const stripPromise = branch.requestStrip({ out: 'cap/strip.png', frames: candidate.frames, cols: 4, targetCells: 8 })
+  const sent = workers[0].lines.map((line) => JSON.parse(line)).at(-1)
+  assert.equal(sent.cmd, 'strip')
+  assert.match(sent.reqId, /^strip-/)
+  workers[0].send({ ok: true, reqId: sent.reqId, path: 'cap/strip.png', picked: [1, 3] })
+  const stripResult = await stripPromise
+  assert.equal(stripResult.ok, true)
+  assert.deepEqual(stripResult.picked, [1, 3])
+  assert.equal(branch.snapshot().stripPending, 0)
+})
+
+test('decide logs caption status and length but never the caption text', () => {
+  const { branch, records } = harness()
+  branch.applyConfig({ actionMode: 'shadow' })
+  branch.decide(
+    { candidateId: 'a-9', startMs: 1, endMs: 2, caption: { status: 'ok', text: '金发女孩在涂鸦', latencyMs: 2100 } },
+    { quota: { remaining: 1 }, minGapMs: 0 },
+  )
+  const record = records.filter((r) => r.kind === 'action-shadow').at(-1)
+  assert.equal(record.captionStatus, 'ok')
+  assert.equal(record.captionLen, '金发女孩在涂鸦'.length)
+  assert.equal(record.captionLatencyMs, 2100)
+  assert.equal(JSON.stringify(record).includes('金发女孩'), false)
+})
+

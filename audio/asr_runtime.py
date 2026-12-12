@@ -1,7 +1,8 @@
 """Channel-local VAD with one ASR worker and bounded, isolated queues.
 
-Local engines emit text; dsh-speech and deepseek-asr emit timestamped WAVs for
-Host transcription. No cloud credentials are needed on this side of the API.
+Local engines emit text; dsh-speech, deepseek-asr and qwen-cloud emit timestamped
+WAVs for Host transcription. No cloud credentials are needed on this side of the
+API.
 """
 
 import base64
@@ -352,7 +353,7 @@ class AsrSession:
         self.config = dict(config)
         self.engine = engine
         self.allowed = allowed
-        self.deferred = engine in ("dsh-speech", "deepseek-asr")
+        self.deferred = engine in ("dsh-speech", "deepseek-asr", "qwen-cloud")
         self.running = self.loading = engine != "off"
         self.vad = str(config.get("vadEngine") or "auto") if self.running else ""
         self.gates = {}

@@ -8,6 +8,9 @@ only names what it sees.
     in : {"cmd":"init","model":"baseline|movinet_a0|movinet_a2",
           "windowMs":3000,"strideMs":1000,"fps":5}
          {"cmd":"frame","seq":17,"ms":184000,"path":"...","cropRev":2,"epoch":3}
+         {"cmd":"strip","reqId":1,"candidateId":"a-17","out":"...png",
+           "frames":[{"seq":17,"ms":184000,"path":"..."}],"cols":4,
+           "tileW":320,"burnTime":true,"targetCells":8}
          {"cmd":"reset","reason":"crop-changed"}
          {"cmd":"status"}
          {"cmd":"quit"}
@@ -52,7 +55,7 @@ from collections import deque
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 # ---------------------------------------------------------------------------
 # Tuning constants. They are calibration targets, not game rules: all of them
@@ -68,6 +71,9 @@ BASELINE_ENTER = 0.15        # changed-block ratio that starts an episode
 BASELINE_EXIT = 0.07         # ratio that ends it (hysteresis, no repeat nomination)
 MOVINET_ENTER = 0.12         # top-1 Kinetics-600 probability that starts an episode
 MOVINET_EXIT = 0.05
+STRIP_MAX_GAP_MS = 1200.0    # picked strip frames should cover time at this density
+STRIP_DEFAULT_CELLS = 8      # default targetCells cap when the host does not send one
+STRIP_LABEL_H = 18           # burned-in timecode bar height, only when burnTime is on
 # 首窗默认不提名：流式状态在开头几秒还没有上下文，实测的两次伪信号都在这段。
 DEFAULT_WARMUP_MS = 3000.0
 
@@ -150,13 +156,44 @@ class BaselineModel:
         gray = image.convert('L').resize(BASELINE_GRID, Image.BILINEAR)
         return np.asarray(gray, dtype=np.uint8)
 
-    def _block_means(self, diff: np.ndarray) -> np.ndarray:
+    @staticmethod
+    def _block_means(diff: np.ndarray) -> np.ndarray:
         height, width = diff.shape
         rows, cols = BASELINE_BLOCK[1], BASELINE_BLOCK[0]
         bh, bw = height // rows, width // cols
         cropped = diff[: bh * rows, : bw * cols]
         return cropped.reshape(rows, bh, cols, bw).mean(axis=(1, 3))
 
+    @staticmethod
+    def _gray_array(gray) -> np.ndarray:
+        '''Accept a PIL image or a gray array; return a float array in 0..1.'''
+        if hasattr(gray, 'convert') and hasattr(gray, 'resize'):
+            gray = gray.convert('L').resize(BASELINE_GRID, Image.BILINEAR)
+            return np.asarray(gray, dtype=np.float64) / 255.0
+        arr = np.asarray(gray, dtype=np.float64)
+        if arr.ndim == 3:
+            arr = arr.mean(axis=2)
+        if arr.size and float(arr.max()) > 1.0:
+            arr = arr / 255.0
+        return arr
+
+    @staticmethod
+    def change_area(prev_gray, cur_gray) -> float:
+        '''Changed-block ratio (0..1) between two gray frames.
+
+        Uses exactly the local-change signal of evaluate: 8x6 same-position
+        blocks over the 64x36 grid, a block counting as changed when its mean
+        |delta| (0..1 scale) exceeds BASELINE_BLOCK_DIFF.
+        '''
+        prev = BaselineModel._gray_array(prev_gray)
+        cur = BaselineModel._gray_array(cur_gray)
+        if prev.shape != cur.shape:
+            prev = BaselineModel._gray_array(Image.fromarray(np.clip(prev * 255.0, 0, 255).astype(np.uint8)))
+            cur = BaselineModel._gray_array(Image.fromarray(np.clip(cur * 255.0, 0, 255).astype(np.uint8)))
+        if prev.size == 0 or cur.size == 0:
+            return 0.0
+        blocks = BaselineModel._block_means(np.abs(cur - prev))
+        return round(float((blocks > BASELINE_BLOCK_DIFF).mean()), 4)
     def _block_means_with_context(self, diff: np.ndarray) -> np.ndarray:
         """Same-position blocks, each measured with one block of edge context."""
         height, width = diff.shape
@@ -475,6 +512,15 @@ def build_model(model_name: str, weights_dir: Path | None = None):
     raise InitError(model_name + ' unavailable (' + '; '.join(errors) + ')')
 
 
+def _ms_value(ms):
+    """Reply ms as int when it is integral, else float (input ms may be either)."""
+    try:
+        value = float(ms)
+    except Exception:
+        return ms
+    return int(value) if value.is_integer() else value
+
+
 class ActionWorker:
     """Bounded window, stride evaluation and hysteresis (no event naming)."""
 
@@ -489,6 +535,9 @@ class ActionWorker:
         self.warmup_ms = max(0.0, float(warmup_ms))
         capacity = int(np.ceil(self.window_ms * self.fps / 1000.0)) + 4
         self.frames = deque(maxlen=capacity)
+        # Recent per-frame change areas for the frame reply (baseline only;
+        # movinet frames carry no pixel feature, so they are omitted there).
+        self.areas = deque(maxlen=capacity)
         self.min_valid = max(2, int(np.ceil(self.window_ms * self.fps / 1000.0 * WINDOW_FILL_RATIO)))
         self.dropped = 0
         self.seen = 0
@@ -500,6 +549,7 @@ class ActionWorker:
 
     def reset(self, reason: str = '') -> None:
         self.frames.clear()
+        self.areas.clear()
         self.episode = False
         self.last_eval_ms = None
         self.last_latency_ms = 0.0
@@ -512,11 +562,12 @@ class ActionWorker:
         span = self.frames[-1][0] - self.frames[0][0]
         return span >= self.window_ms * WINDOW_FILL_RATIO
 
-    def on_frame(self, image: Image.Image, ms: float):
+    def on_frame(self, image: Image.Image, ms: float, seq=None):
         started = time.perf_counter()
         if self.frames and ms <= self.frames[-1][0]:
             self.dropped += 1
             return []
+        prev_feature = self.frames[-1][1] if self.frames else None
         try:
             feature = self.model.push(image, ms)
         except Exception:
@@ -525,10 +576,17 @@ class ActionWorker:
             self.dropped += 1
             self.model.reset()
             return []
+        # Baseline area vs the previous frame; omit frames with no pixel
+        # feature (movinet streams) instead of inventing a number.
+        if isinstance(self.model, BaselineModel) and feature is not None:
+            area = BaselineModel.change_area(prev_feature, feature) if prev_feature is not None else 0.0
+            self.areas.append({'seq': seq, 'ms': _ms_value(ms), 'area': area})
         self.frames.append((float(ms), feature))
         self.seen += 1
         while self.frames and ms - self.frames[0][0] > self.window_ms:
             self.frames.popleft()
+        while self.areas and ms - float(self.areas[0]['ms']) > self.window_ms:
+            self.areas.popleft()
         self.last_latency_ms = (time.perf_counter() - started) * 1000.0
         if self.last_eval_ms is None:
             self.last_eval_ms = ms
@@ -588,6 +646,245 @@ def make_worker(message: dict, weights_dir: Path | None = None) -> ActionWorker:
     fps = float(message.get('fps', 5))
     warmup_ms = float(message.get('warmupMs', DEFAULT_WARMUP_MS))
     return ActionWorker(model, window_ms, stride_ms, fps, warmup_ms)
+
+
+
+def _meta_ms(meta) -> float:
+    if isinstance(meta, dict):
+        value = meta.get('ms', 0)
+    else:
+        value = getattr(meta, 'ms', 0)
+    try:
+        return float(value)
+    except Exception:
+        return 0.0
+
+
+def _meta_seq(meta):
+    if isinstance(meta, dict):
+        return meta.get('seq')
+    return getattr(meta, 'seq', None)
+
+
+def _area_values(frames_meta, areas):
+    # Align areas to frames_meta as floats (missing -> 0.0). Accepted forms:
+    # None, a list of numbers by position, a list of {seq, area} dicts
+    # (matched by seq, falling back to position), or a dict by seq/position.
+    count = len(frames_meta)
+    values = [0.0] * count
+    if areas is None:
+        return values
+    if isinstance(areas, dict):
+        for index, meta in enumerate(frames_meta):
+            seq = _meta_seq(meta)
+            for key in (seq, str(seq) if seq is not None else None, index, str(index)):
+                if key is not None and key in areas:
+                    try:
+                        values[index] = float(areas[key])
+                    except Exception:
+                        pass
+                    break
+        return values
+    try:
+        items = list(areas)
+    except Exception:
+        return values
+    seq_map = {}
+    for item in items:
+        if isinstance(item, dict) and 'seq' in item and 'area' in item:
+            seq_map[item.get('seq')] = item.get('area')
+    for index, meta in enumerate(frames_meta):
+        seq = _meta_seq(meta)
+        if seq in seq_map:
+            try:
+                values[index] = float(seq_map[seq])
+                continue
+            except Exception:
+                pass
+        if index < len(items):
+            item = items[index]
+            raw = item.get('area') if isinstance(item, dict) else item
+            try:
+                values[index] = float(raw)
+            except Exception:
+                pass
+    return values
+
+
+
+def select_strip_frames(frames_meta, areas, target):
+    # Pure selection: no I/O, no model state. Returns indices into the
+    # original frames_meta list, sorted by time. Keep first and last; while
+    # the largest gap between consecutive picks exceeds 1.2 s and picks
+    # remain, add the frame nearest that gap midpoint; spend leftover slots
+    # on the largest areas (ties: time closest to the overall midpoint).
+    metas = list(frames_meta or [])
+    count = len(metas)
+    if count == 0:
+        return []
+    if target is None:
+        target = min(count, STRIP_DEFAULT_CELLS)
+    try:
+        target = int(target)
+    except Exception:
+        target = min(count, STRIP_DEFAULT_CELLS)
+    target = max(1, min(target, count))
+    order = sorted(range(count), key=lambda i: (_meta_ms(metas[i]), i))
+    if target >= count:
+        return order
+    values = _area_values(metas, areas)
+    times = [_meta_ms(metas[i]) for i in order]
+    area_by_pos = [values[i] for i in order]
+    overall_mid = (times[0] + times[-1]) / 2.0
+    picked_pos = {0, count - 1}
+    while len(picked_pos) < target:
+        chosen = sorted(picked_pos)
+        best = None
+        for pair in range(len(chosen) - 1):
+            lo, hi = chosen[pair], chosen[pair + 1]
+            gap = times[hi] - times[lo]
+            if gap <= STRIP_MAX_GAP_MS or hi - lo < 2:
+                continue
+            if best is None or gap > best[0]:
+                mid = (times[lo] + times[hi]) / 2.0
+                cand = min(
+                    range(lo + 1, hi),
+                    key=lambda p: (abs(times[p] - mid), -area_by_pos[p], abs(times[p] - overall_mid), p),
+                )
+                best = (gap, cand)
+        if best is None:
+            break
+        picked_pos.add(best[1])
+    if len(picked_pos) < target:
+        rest = [p for p in range(count) if p not in picked_pos]
+        rest.sort(key=lambda p: (-area_by_pos[p], abs(times[p] - overall_mid), times[p], p))
+        for pos in rest[: target - len(picked_pos)]:
+            picked_pos.add(pos)
+    return [order[p] for p in sorted(picked_pos)]
+
+
+
+def _tile_cover(image: Image.Image, tile_w: int, tile_h: int) -> Image.Image:
+    # Resize preserving aspect to cover the tile, then centre-crop.
+    src = image.convert('RGB')
+    width, height = src.size
+    if width <= 0 or height <= 0:
+        return Image.new('RGB', (tile_w, tile_h), (0, 0, 0))
+    scale = max(tile_w / float(width), tile_h / float(height))
+    new_w = max(tile_w, int(round(width * scale)))
+    new_h = max(tile_h, int(round(height * scale)))
+    resized = src.resize((new_w, new_h), Image.BILINEAR)
+    left = (new_w - tile_w) // 2
+    top = (new_h - tile_h) // 2
+    return resized.crop((left, top, left + tile_w, top + tile_h))
+
+
+def _strip_bool(value, default=True):
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ('0', 'false', 'no', 'off', '')
+    return bool(value)
+
+
+
+def strip_command(message: dict) -> dict:
+    # Build the contact strip for one candidate window. Never raises.
+    # Success: ok/reqId/path/width/height/cells/picked/areas/
+    # modelRuntime="pillow"/skipped (plus candidateId when supplied).
+    # Failure is exactly ok:false, reqId, error.
+    req_id = message.get('reqId') if isinstance(message, dict) else None
+    try:
+        out = str(message.get('out', '') or '')
+        if not out:
+            raise ValueError('missing out')
+        frames_in = message.get('frames')
+        if not isinstance(frames_in, list) or not frames_in:
+            raise ValueError('missing frames')
+        cols_raw = message.get('cols', 4)
+        cols = int(cols_raw) if cols_raw is not None else 4
+        if cols < 1:
+            raise ValueError('cols must be >= 1')
+        tile_w_raw = message.get('tileW', 320)
+        tile_w = int(tile_w_raw) if tile_w_raw is not None else 320
+        if tile_w < 1:
+            raise ValueError('tileW must be >= 1')
+        burn_time = _strip_bool(message.get('burnTime', True), True)
+        loaded = []
+        skipped = []
+        for entry in frames_in:
+            if isinstance(entry, dict):
+                seq = entry.get('seq')
+                ms = entry.get('ms', 0)
+                path = str(entry.get('path', '') or '')
+            else:
+                seq, ms, path = None, 0, ''
+            try:
+                if not path:
+                    raise ValueError('missing path')
+                with Image.open(path) as opened:
+                    opened.load()
+                    image = opened.convert('RGB')
+                gray = image.convert('L').resize(BASELINE_GRID, Image.BILINEAR)
+                loaded.append({
+                    'seq': seq, 'ms': ms, 'path': path, 'image': image,
+                    'gray': np.asarray(gray, dtype=np.uint8),
+                })
+            except Exception as error:
+                skipped.append({'seq': seq, 'ms': _ms_value(ms), 'path': path, 'error': str(error)[:200]})
+        if not loaded:
+            raise ValueError('no readable frames')
+        loaded.sort(key=lambda item: (_meta_ms(item), item['seq'] if isinstance(item['seq'], (int, float)) else 0))
+        areas_all = []
+        prev_gray = None
+        for item in loaded:
+            area = BaselineModel.change_area(prev_gray, item['gray']) if prev_gray is not None else 0.0
+            areas_all.append(area)
+            item['area'] = area
+            prev_gray = item['gray']
+        target = message.get('targetCells', None)
+        if target is None:
+            target = message.get('target', None)
+        if target is None:
+            target = min(len(loaded), STRIP_DEFAULT_CELLS)
+        picked_idx = select_strip_frames(loaded, areas_all, target)
+        picked = [loaded[i] for i in picked_idx]
+        tile_h = int(round(tile_w * 9 / 16))
+        label_h = STRIP_LABEL_H if burn_time else 0
+        cells = len(picked)
+        rows = int(np.ceil(cells / cols)) if cells else 0
+        width = cols * tile_w
+        height = rows * (tile_h + label_h)
+        canvas = Image.new('RGB', (width, height), (0, 0, 0))
+        draw = ImageDraw.Draw(canvas)
+        for cell, item in enumerate(picked):
+            col, row = cell % cols, cell // cols
+            x, y = col * tile_w, row * (tile_h + label_h)
+            canvas.paste(_tile_cover(item['image'], tile_w, tile_h), (x, y))
+            if burn_time:
+                draw.rectangle([x, y + tile_h, x + tile_w - 1, y + tile_h + label_h - 1], fill=(0, 0, 0))
+                seconds = _meta_ms(item) / 1000.0
+                draw.text((x + 4, y + tile_h + 2), 't=%.1fs' % seconds, fill=(255, 255, 255))
+        out_path = Path(out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        canvas.save(str(out_path), format='PNG')
+        payload = {
+            'ok': True,
+            'reqId': req_id,
+            'path': out,
+            'width': width,
+            'height': height,
+            'cells': cells,
+            'picked': [item['seq'] for item in picked],
+            'areas': [{'seq': item['seq'], 'ms': _ms_value(item['ms']), 'area': item['area']} for item in picked],
+            'modelRuntime': 'pillow',
+            'skipped': skipped,
+        }
+        if message.get('candidateId') is not None:
+            payload['candidateId'] = message.get('candidateId')
+        return payload
+    except Exception as error:
+        return {'ok': False, 'reqId': req_id, 'error': str(error)[:600] or error.__class__.__name__}
 
 
 def serve(stdin=None, stdout=None, weights_dir: Path | None = None) -> int:
@@ -657,7 +954,7 @@ def serve(stdin=None, stdout=None, weights_dir: Path | None = None) -> int:
                     'candidates': [],
                 })
                 continue
-            candidates = worker.on_frame(image, float(message.get('ms', 0)))
+            candidates = worker.on_frame(image, float(message.get('ms', 0)), seq=message.get('seq'))
             send({
                 'ok': True,
                 'seq': message.get('seq'),
@@ -668,7 +965,11 @@ def serve(stdin=None, stdout=None, weights_dir: Path | None = None) -> int:
                 'signals': worker.last_signals[:3],
                 'latencyMs': round(worker.last_latency_ms, 2),
                 'candidates': candidates,
+                'areas': list(worker.areas),
             })
+        elif command == 'strip':
+            # Standalone Pillow path: never touches worker state, never raises.
+            send(strip_command(message))
         elif command == 'reset':
             if worker is not None:
                 worker.reset(str(message.get('reason', '')))

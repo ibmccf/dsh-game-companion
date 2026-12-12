@@ -80,7 +80,7 @@ test('Qwen hydrates with its own controls, shared filter and context hotwords, b
   const { render } = openForm({ asrEngine: 'qwen3-asr', asrLanguage: 'yue', asrArtifactFilter: false })
   const view = render()
   assert.equal(control(view, '转写引擎').props.value, 'qwen3-asr')
-  assert.deepEqual(values(control(view, '转写引擎')), ['faster-whisper', 'qwen3-asr', 'http-api', 'deepseek-asr', 'dsh-speech'])
+  assert.deepEqual(values(control(view, '转写引擎')), ['faster-whisper', 'qwen3-asr', 'http-api', 'qwen-cloud', 'deepseek-asr', 'dsh-speech'])
   assert.deepEqual(values(control(view, 'asrQwenDevice')), ['cpu', 'cuda'])
   assert.equal(control(view, 'asrQwenDevice').props.value, 'cpu')
   assert.equal(control(view, 'asrQwenModelPath').props.value, '')

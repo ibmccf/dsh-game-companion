@@ -25,6 +25,11 @@ test('default message carries head, material, instruction and marker rule', () =
   assert.ok(text.endsWith('（把这句话以 🐟 开头。）'))
 })
 
+test('all replies mode can omit the marker instruction', () => {
+  const text = composeBanterMessage({ windowSec: 30, material, marker: '' })
+  assert.ok(text.endsWith(DEFAULT_BANTER_INSTRUCTION))
+})
+
 test('no history means no "do not repeat" clause', () => {
   const text = composeBanterMessage({ windowSec: 30, material, avoided: [] })
   assert.equal(text.includes('你刚说过'), false)

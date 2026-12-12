@@ -23,6 +23,19 @@ window.__ModuleLoader__.load({
     const LOCALE_NS = 'dsh-game-companion'
     const localeCopy = {
       zh: {
+        allReminderSettings: '全部提醒设置 →',
+        petDeliveryMode: '自动播报模式',
+        petDeliveryAll: '无话不谈',
+        petDeliveryMarked: '只播有料',
+        petDeliveryHint: '「无话不谈」包含自动陪看和聊天回复。「只播有料」只播带鱼标记的自动回复，聊天回复可单独开关。两种模式都不显示或朗读开头的鱼标记，不播「无」。',
+        petChatIncluded: '「无话不谈」已包含聊天回复。切换到「只播有料」后可单独设置。',
+        petChatHint: '在「只播有料」模式下，陪看会话中你主动提问的回复也可以发给桌宠，不需要鱼标记。',
+        petActionTags: '加动作标签',
+        petActionTagsToggle: '让模型在句尾加动作标签',
+        petActionTagsHint: '例如（乐）或（疑）。动作标签不决定是否播报；鱼你一起如何表演由「脚本」单独控制。',
+        petRequiresBackend: '选择一个桌宠后端。',
+        banterShadowNotice: '全局影子运行已开启，吐槽只记录、不播报。前往提醒设置 →',
+        memoryConsolidateTitle: '记忆整理（实验）',
         silentReviewTitle: '静默整理（实验）',
         silentReviewToggle: '启用静默整理',
         silentReviewHint: '盯屏时遇到新线索、对话停顿或连续回复后，可能向配置的模型发送近期字幕、音频转写和已送达的搭子回复等文字资料，用于做短笔记。不上传截图或音频，不发言；可独立于主动提醒开启，会增加模型用量。保存后生效。',
@@ -107,6 +120,19 @@ window.__ModuleLoader__.load({
         ocrEngine: '识别引擎',
       },
       en: {
+        allReminderSettings: 'All reminder settings →',
+        petDeliveryMode: 'Automatic messages',
+        petDeliveryAll: 'All replies',
+        petDeliveryMarked: 'Highlights only',
+        petDeliveryHint: 'All replies includes automatic comments and direct chat replies. Highlights only filters automatic comments by the fish marker and lets you choose whether to include chat replies. Neither mode shows the leading marker or plays “无”.',
+        petChatIncluded: 'All replies already includes chat replies. Select Highlights only to set this separately.',
+        petChatHint: 'In Highlights only, also send answers to your questions in the watch conversation, even without a fish marker.',
+        petActionTags: 'Add action tags',
+        petActionTagsToggle: 'Ask the model to end replies with an action tag',
+        petActionTagsHint: 'Tags such as （乐） or （疑） never determine which replies appear. The separate Script setting controls how Fish with U acts them out.',
+        petRequiresBackend: 'Select a desktop pet backend.',
+        banterShadowNotice: 'Global shadow mode is on. Banter is logged only. Go to Reminders →',
+        memoryConsolidateTitle: 'Memory consolidation (experimental)',
         silentReviewTitle: 'Silent review (experimental)',
         silentReviewToggle: 'Enable silent review',
         silentReviewHint: 'While watching, new clues, a pause in dialogue, or several replies may send recent subtitles, audio transcripts, and delivered companion replies as text to the configured model for short notes. It does not upload screenshots or audio or send a reply. It works with proactive alerts off and adds model usage. Changes take effect after saving.',
@@ -192,7 +218,7 @@ window.__ModuleLoader__.load({
       },
     }
     const fallbackTranslate = key => localeCopy.zh[key]
-    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'minGapMs', 'autoCrop', 'captureRect', 'autoVideoBox', 'videoBoxIntervalSec', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrHotwords', 'asrHotwordsByVideo', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'textWakeEnabled', 'textWakeMinScore', 'textWakeGapSec', 'textWakeMaxPer10Min', 'textWakeStaticSec', 'textWakeQuestionScore', 'textWakeSurpriseScore', 'textWakeSelfAskScore', 'textWakeUrgentBypass', 'textWakeUrgentMinGapSec', 'textWakeUrgentMinScore', 'echoSplitSentences', 'echoMinClauseLength', 'echoMinClauseSimilarity', 'flashWakeEnabled', 'flashWakeGapSec', 'flashWakeMaxPer10Min', 'scareWakeEnabled', 'scareWakeFallbackSec', 'changeDrift', 'changeDriftSec', 'wakeMergeWhileBusy', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'standalonePort', 'standaloneToken', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petChatReplyEnabled', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min', 'petSplitSegments', 'banterPace', 'memoryFactsPerCharacter', 'globalMemoryEnabled', 'globalMemoryAutoWrite', 'globalMemoryInject', 'globalMemoryMaxChars', 'globalMemoryMaxFacts', 'globalMemoryRecallLimit', 'globalMemoryRetentionDays', 'globalMemoryCompactEnabled', 'globalMemoryMaxFactsPerScope', 'globalMemoryArchive', 'globalMemoryArchiveKeepDays', 'audioChannels', 'changeLocalCut', 'changeAreaCut', 'visionVlm', 'visionVlmModel', 'visionVlmMaxPer10Min', 'visionVlmPort']
+    const FIELDS = ['captureMode', 'windowCaptureBackend', 'windowTitle', 'processName', 'intervalMs', 'changeThreshold', 'minGapMs', 'autoCrop', 'captureRect', 'autoVideoBox', 'videoBoxIntervalSec', 'keepFrames', 'frameHistory', 'eventCapacity', 'keepTextEvents', 'retentionPreset', 'keepOcrBands', 'ocrBatchSize', 'ocrFrameMode', 'ocrFrameSweepSec', 'ocrFrameDedupe', 'ocrFrameCloudConsent', 'ocrFrameCloudMaxPer10Min', 'muteAfter', 'showMemorySettings', 'ocrEngine', 'ocrLanguage', 'audioSource', 'asrEngine', 'asrModel', 'asrDevice', 'asrComputeType', 'asrLanguage', 'asrApiUrl', 'asrApiKeyEnv', 'asrQwenCloudBaseUrl', 'asrQwenCloudModel', 'asrHotwords', 'asrHotwordsByVideo', 'dynamicHotwords', 'asrMinConfidence', 'asrVad', 'asrVadThreshold', 'asrTags', 'asrSounds', 'asrArtifactFilter', 'autoNotify', 'textWakeEnabled', 'textWakeMinScore', 'textWakeGapSec', 'textWakeMaxPer10Min', 'textWakeStaticSec', 'textWakeQuestionScore', 'textWakeSurpriseScore', 'textWakeSelfAskScore', 'textWakeUrgentBypass', 'textWakeUrgentMinGapSec', 'textWakeUrgentMinScore', 'echoSplitSentences', 'echoMinClauseLength', 'echoMinClauseSimilarity', 'flashWakeEnabled', 'flashWakeGapSec', 'flashWakeMaxPer10Min', 'scareWakeEnabled', 'scareWakeFallbackSec', 'changeDrift', 'changeDriftSec', 'wakeMergeWhileBusy', 'wakeWithImage', 'wakePromptPreset', 'useCustomWakePrompt', 'wakePrompt', 'wakeSpeechSec', 'wakeSpeechLines', 'petBackend', 'petName', 'standalonePort', 'standaloneToken', 'petDurationMs', 'petMaxChars', 'petOnlyMarked', 'petSpeak', 'petChatReplyEnabled', 'petAnimations', 'decisionLog', 'petWithFrame', 'petEndpoint', 'banterMode', 'hudRect', 'banterShadow', 'shadowMode', 'dedicatedWatchDialogue', 'trustAudioSource', 'banterEverySec', 'banterWindowSec', 'banterTrigger', 'banterMinScore', 'useCustomBanterPrompt', 'banterPrompt', 'memoryEnabled', 'memoryAutoCharacter', 'memorySpace', 'memoryByVideoTitle', 'memoryWritesPer10Min', 'notifyMinGapMs', 'notifyUnlimited', 'notifyMaxPer10Min', 'gameMode', 'puzzleGameId', 'puzzlePlaythrough', 'puzzleScanSec', 'puzzleClueRegion', 'puzzleOcrEnhance', 'puzzleMaxChars', 'puzzleWritesPer10Min', 'puzzleSolverPort', 'puzzleEvidenceKeep', 'puzzleScareMuteSec', 'puzzleScareReaction', 'puzzleTensionQuiet', 'puzzleSpoilerLog', 'puzzleNoticeGapSec', 'puzzleHintDefault', 'puzzleWakePolicy', 'puzzleBanterPolicy', 'puzzlePromptBudget', 'puzzleOcrPriority', 'puzzleSpoilerGuard', 'puzzleShareQuota', 'puzzleTotalWritesPer10Min', 'petSplitSegments', 'banterPace', 'memoryFactsPerCharacter', 'globalMemoryEnabled', 'globalMemoryAutoWrite', 'globalMemoryInject', 'globalMemoryMaxChars', 'globalMemoryMaxFacts', 'globalMemoryRecallLimit', 'globalMemoryRetentionDays', 'globalMemoryCompactEnabled', 'globalMemoryMaxFactsPerScope', 'globalMemoryArchive', 'globalMemoryArchiveKeepDays', 'audioChannels', 'changeLocalCut', 'changeAreaCut', 'visionVlm', 'visionVlmModel', 'visionVlmMaxPer10Min', 'visionVlmPort']
 
     FIELDS.push('ocrQuality', 'ocrXiaomiPort')
     const OCR_XIAOMI_PORT = 11434
@@ -200,6 +226,8 @@ window.__ModuleLoader__.load({
     const OCR_XIAOMI_MAX_PORT = 65535
     const ocrEngineValue = value => ['windows', 'xiaomi-ocr', 'deepseek-flash', 'off'].includes(value) ? value : 'rapidocr'
     const ocrQualityValue = value => value === 'high' ? 'high' : 'standard'
+    // 读取范围：band 是历史默认；未知值（含旧配置）一律按字幕条带处理。
+    const ocrFrameModeValue = value => ['full', 'change'].includes(value) ? value : 'band'
     const ocrXiaomiPortValue = value => value == null || value === '' ? OCR_XIAOMI_PORT : Number(value)
     const validOcrXiaomiPort = value => Number.isInteger(value) && value >= OCR_XIAOMI_MIN_PORT && value <= OCR_XIAOMI_MAX_PORT
 
@@ -220,6 +248,8 @@ window.__ModuleLoader__.load({
     // 两条影子支路（2026-12-11）：默认 off，开关与数值都走同一保存路径。
     FIELDS.push('actionMode', 'actionModel', 'actionFps', 'actionWindowMs', 'actionStrideMs', 'actionRetainDebugFrames')
     FIELDS.push('musicMode', 'musicModel', 'musicWindowMs', 'musicStrideMs', 'musicMinScore')
+    // 动作描述支路（2026-12-11 计划）：默认全关，云端 key 只填环境变量名。
+    FIELDS.push('actionCaption', 'actionCaptionModel', 'actionCaptionMaxPer10Min', 'actionCaptionTimeoutMs', 'actionCaptionStripFrames', 'actionCaptionBackend', 'actionCaptionCloudUrl', 'actionCaptionCloudModel', 'actionCaptionCloudKeyEnv', 'actionCaptionCloudTimeoutMs', 'actionCaptionCloudMaxPer10Min', 'actionCaptionCloudConsent', 'actionCaptionCloudAllowUncropped', 'actionCaptionLogText')
     // 裁剪框来源与模型写入的约束
     FIELDS.push('videoBoxSource', 'captureRectModelMaxPer10Min', 'captureRectModelMinIoU', 'captureRectModelMinArea', 'captureRectModelMaxArea')
     FIELDS.push('captureRectModelAspectMin', 'captureRectModelAspectMax', 'captureRectModelHoldSec', 'captureRectModelAllowClear')
@@ -246,6 +276,7 @@ window.__ModuleLoader__.load({
       { value: 'faster-whisper', label: '本地 faster-whisper（有 GPU 时最准）' },
       { value: 'qwen3-asr', labelKey: 'asrQwenEngine', noteKey: 'asrQwenEngineNote' },
       { value: 'http-api', label: '远端 HTTP API（OpenAI 兼容）' },
+      { value: 'qwen-cloud', label: '千问云 ASR（千问AI平台，支持热词）' },
       { value: 'deepseek-asr', labelKey: 'asrDeepSeekEngine', noteKey: 'asrDeepSeekNote' },
       { value: 'dsh-speech', label: 'DSH 内置 SenseVoice（本机 CPU，零 Python）' },
     ]
@@ -678,55 +709,100 @@ window.__ModuleLoader__.load({
     // Layout and search share this directory. A row absent from the live form is
     // still discoverable, with its prerequisite shown when the user searches.
     function group(title, labels, options = {}) {
-      return { title, labels: labels.split('|'), ...options }
+      const { advanced = '', ...rest } = options
+      return { title, labels: labels.split('|'), advanced: advanced ? advanced.split('|') : [], ...rest }
     }
 
     const pages = {
       '常用设置': [
         group('画面来源', '当前采集来源|文字识别（OCR）'),
-        group('提醒频率', '变化时主动提醒|最短提醒间隔（秒）', { more: '提醒与桌宠' }),
+        group('提醒频率', '变化时主动提醒|最短提醒间隔（秒）', { more: '提醒' }),
       ],
       '画面与字幕': [
-        group('采集目标', '采集范围|窗口目标'),
-        group('画面裁剪', '自动裁黑边|播放器裁剪'),
-        group('字幕识别', '文字识别（OCR）|识别引擎|ocrQuality|OCR 语言|ocrXiaomiPort'),
-        group('采样间隔与变化识别', '采样间隔（毫秒）|存帧最小间隔（毫秒）|变化阈值（%）|局部突变也唤醒|面积变化也唤醒', { advanced: true }),
-        group('字幕精度与缓冲', '一次读几帧|对话带缓冲|重复静音阈值', { advanced: true, requires: '开启文字识别（OCR）。' }),
-        group('非文字画面', '小 VLM 描述|小 VLM 主动唤醒|小 VLM 巡场|血腥/闪光快通道', { advanced: true }),
-        // 两条影子支路（2026-12-11）：默认关，所以放在高级项里。
-        group('影子支路（实验）', '动作候选支路（实验）|动作调试帧|音乐描述支路（实验）', { advanced: true }),
+        group('采集与裁剪', '采集范围|窗口目标|自动裁黑边|播放器裁剪', {
+          advanced: '采样间隔（毫秒）|存帧最小间隔（毫秒）|变化阈值（%）|局部突变也唤醒|面积变化也唤醒', detail: '采样与变化检测',
+        }),
+        group('字幕识别', '文字识别（OCR）|识别引擎|读取范围|补扫间隔（秒）|文字去重|允许整帧上云|每 10 分钟整帧上云次数|ocrQuality|OCR 语言|ocrXiaomiPort', {
+          advanced: '一次读几帧|对话带缓冲|重复静音阈值', detail: '字幕精度与缓冲', requires: '开启文字识别（OCR）。',
+        }),
+        group('非文字画面', '小 VLM 描述|小 VLM 主动唤醒|小 VLM 巡场|血腥/闪光快通道'),
+      ],
+      '动作描述（实验）': [
+        group('动作描述开关组', '动作描述总开关|动作候选支路（实验）|动作调试帧|动作描述支路（实验）'),
       ],
       '声音与转写': [
         group('声音来源', 'audioRouting|audioGame|audioDesktop|audioPlayer'),
-        group('语音转写', '语音转写（ASR）|转写引擎|asrQwenSetup|API 地址|密钥环境变量|语言|热词', { requires: '开启语音转写（ASR）。' }),
-        group('模型与转写精度', '运行设备|模型路径|asrQwenDevice|asrQwenModelPath|asrQwenPython|按视频保存热词|转写置信度|静音判定|响度阈值（dB）|情绪打标|声音事件|编造过滤', { advanced: true, requires: '开启语音转写（ASR）。' }),
+        group('语音转写', '语音转写（ASR）|转写引擎|asrQwenSetup|API 地址|密钥环境变量|API 地址（千问云）|API Key（千问云）|模型（千问云）|语言', {
+          advanced: '运行设备|模型路径|asrQwenDevice|asrQwenModelPath|asrQwenPython|转写置信度|静音判定|响度阈值（dB）|情绪打标|声音事件|编造过滤', detail: '模型与转写精度', requires: '开启语音转写（ASR）。',
+        }),
+        group('转写热词', '热词|动态热词|按视频保存热词'),
+        group('回声过滤', '回声过滤（自己的声音）'),
+        group('音乐描述（实验）', '音乐描述支路（实验）'),
       ],
-      '提醒与桌宠': [
-        group('提醒频率', '变化时主动提醒|最短提醒间隔（秒）|不限提醒条数（实时模式）|每 10 分钟提醒上限（条）|台词/线索也提醒|silentReviewEnabled|memoryConsolidate'),
-        group('回复风格', '唤醒提示词|自定义唤醒指令', { requires: '开启「变化时主动提醒」。' }),
-        group('语音唤醒与回声', '疑问 / 惊讶 / 自问自答的权重|这类事件可插队|回声过滤（自己的声音）'),
-        group('提示词预览与唤醒细节', '实际发送的提示词|文本唤醒的节奏|唤醒时附带画面|带上多少语音|复用专用盯屏对话|全局影子运行', { advanced: true, requires: '开启「变化时主动提醒」。' }),
-        group('桌宠与吐槽', '显示在哪|念出来|聊天回复也上桌宠|严格动作标签|人味（实验）|掰多少|语气词禁区|吐槽模式|吐槽间隔（秒）|事实吐槽间隔（秒）|节奏|什么时候开口', { requires: '选择一个桌宠后端。' }),
-        group('气泡与桌宠连接', '宠物名称|显示时长（毫秒）|气泡字数上限|长回复拆条|裁切与排队交给桌宠（鱼你一起）|只发有料的|配合动作|附带画面|后端地址|独立桌宠端口|配对令牌|脚本|语气词|连接与测试', { advanced: true, requires: '选择一个桌宠后端。' }),
-        group('吐槽触发与指令', 'HUD 区域|影子验证|开腔门槛|取词窗口（秒）|自定义吐槽指令|吐槽指令', { advanced: true, requires: '选择一个桌宠后端。' }),
+      '提醒': [
+        group('提醒频率', '变化时主动提醒|最短提醒间隔（秒）|不限提醒条数（实时模式）|每 10 分钟提醒上限（条）'),
+        group('台词与线索', '台词/线索也提醒|文本唤醒的节奏|疑问 / 惊讶 / 自问自答的权重|这类事件可插队'),
+        group('回复风格', '唤醒提示词|自定义唤醒指令', {
+          advanced: '实际发送的提示词', detail: '提示词预览', requires: '开启「变化时主动提醒」。',
+        }),
+        group('提醒内容与发送', '唤醒时附带画面|带上多少语音|复用专用盯屏对话|全局影子运行', { requires: '开启「变化时主动提醒」。' }),
+      ],
+      '桌宠': [
+        group('桌宠连接', '显示在哪|宠物名称|后端地址|独立桌宠端口|配对令牌|连接与测试', { requires: '选择一个桌宠后端。' }),
+        group('播报内容', 'petDeliveryMode|petActionTags|聊天回复也上桌宠|附带画面', { requires: 'petRequiresBackend' }),
+        group('气泡显示', '显示时长（毫秒）|气泡字数上限|长回复拆条|裁切与排队交给桌宠（鱼你一起）', { requires: '选择一个桌宠后端。' }),
+        group('朗读与动作', '念出来|脚本|语气词', { requires: '选择一个桌宠后端。' }),
+        group('气泡语气', '人味（实验）|掰多少|语气词禁区', { requires: '选择一个桌宠后端。' }),
+        group('吐槽', '吐槽模式|HUD 区域|吐槽间隔（秒）|事实吐槽间隔（秒）|节奏|什么时候开口', {
+          advanced: '影子验证|开腔门槛|取词窗口（秒）|自定义吐槽指令|吐槽指令', detail: '吐槽触发与指令', requires: '选择一个桌宠后端。',
+        }),
       ],
       '记忆与回看': [
-        group('剧情记忆', '记住剧情|记忆空间|按视频标题分区|自动记人物|记忆文件夹', { requires: '开启「记住剧情」。' }),
-        group('全局记忆', '启用全局记忆|自动写入全局记忆|唤醒时注入全局摘要|全局摘要字数上限|全局记忆保留条数|跨游戏召回条数|全局记忆清理天数|自动压缩全局记忆|单个游戏保留条数|压缩时保留归档|归档保留天数', { requires: '开启「启用全局记忆」。' }),
-        group('回看记录', '保留时长（往回查多久）|本档保留|预估磁盘占用'),
-        group('自定义回看容量', '磁盘保留帧数|拼图取帧上限|事件队列容量|文字事件条数', { advanced: true, requires: '将保留时长切换为「自定义」。' }),
-        group('剧情记忆写入', '人物事实条数|写入上限', { advanced: true, requires: '开启「记住剧情」。' }),
-        group('语义记忆（实验）', '总开关|影子模式|语义去重|语义召回|侧车', { advanced: true, requires: '启用语义去重与召回。' }),
+        group('剧情记忆', '记住剧情|记忆空间|按视频标题分区|自动记人物|记忆文件夹', {
+          advanced: '人物事实条数|写入上限', detail: '剧情记忆写入', requires: '开启「记住剧情」。',
+        }),
+        group('后台整理', 'silentReviewEnabled|memoryConsolidate'),
+        group('全局记忆', '启用全局记忆|自动写入全局记忆|唤醒时注入全局摘要|跨游戏召回条数', {
+          advanced: '全局摘要字数上限|全局记忆保留条数|全局记忆清理天数|自动压缩全局记忆|单个游戏保留条数|压缩时保留归档|归档保留天数', detail: '容量与归档', requires: '开启「启用全局记忆」。',
+        }),
+        group('语义记忆（实验）', '总开关|影子模式|语义去重|语义召回|侧车', { requires: '启用语义去重与召回。' }),
+        group('回看记录', '保留时长（往回查多久）|本档保留|预估磁盘占用', {
+          advanced: '磁盘保留帧数|拼图取帧上限|事件队列容量|文字事件条数', detail: '自定义回看容量', requires: '将保留时长切换为「自定义」。',
+        }),
       ],
       '恐怖解谜': [
-        group('解谜陪看', '恐怖解谜扩展|游戏 ID|周目 / 存档|默认提示等级|新线索提醒间隔（秒）', { requires: '开启恐怖解谜扩展。' }),
+        group('解谜陪看', '恐怖解谜扩展|游戏 ID|周目 / 存档', { requires: '开启恐怖解谜扩展。' }),
+        group('提示与防剧透', '默认提示等级|新线索提醒间隔（秒）|回复字数上限|剧透过滤|剧透拦截日志', { requires: '开启恐怖解谜扩展。' }),
         group('惊吓反应', '惊吓静音（秒）|惊吓反应|未确认闪屏唤醒|惊吓反应改由模型说|紧张时降频', { requires: '开启恐怖解谜扩展。' }),
-        group('线索扫描与回复', '静态巡检间隔（秒）|线索识别区域|暗图增强|回复字数上限|剧透拦截日志', { advanced: true, requires: '开启恐怖解谜扩展。' }),
-        group('叠加策略', '陪看唤醒|吐槽|OCR 优先级|提示词附录上限（字）|两路共用配额|剧透过滤|解谜写入总上限（条/10 分钟）', { advanced: true, requires: '开启恐怖解谜扩展。' }),
+        group('线索扫描', '静态巡检间隔（秒）|线索识别区域|暗图增强|OCR 优先级', { requires: '开启恐怖解谜扩展。' }),
+        group('陪看与解谜联动', '陪看唤醒|吐槽|两路共用配额', {
+          advanced: '提示词附录上限（字）|解谜写入总上限（条/10 分钟）', detail: '提示词与写入限制', requires: '开启恐怖解谜扩展。',
+        }),
       ],
       '环境自检': [group('采集链路', '检查当前环境'), group('日志', '决策日志')],
     }
 
+    // Keep the Chinese directory names as stable navigation keys across locales.
+    const headings = {
+      '常用设置': 'Quick settings', '画面与字幕': 'Video and subtitles', '动作描述（实验）': 'Action captions (experimental)',
+      '声音与转写': 'Audio and transcription', '提醒': 'Reminders', '桌宠': 'Desktop pet', '记忆与回看': 'Memory and replay',
+      '恐怖解谜': 'Horror puzzles', '环境自检': 'Diagnostics', '画面来源': 'Capture source', '提醒频率': 'Reminder frequency',
+      '采集与裁剪': 'Capture and cropping', '采样与变化检测': 'Sampling and change detection', '字幕识别': 'Subtitle recognition',
+      '字幕精度与缓冲': 'Subtitle accuracy and buffering', '非文字画面': 'Visual events', '动作描述开关组': 'Action caption controls',
+      '声音来源': 'Audio sources', '语音转写': 'Speech recognition', '模型与转写精度': 'Model and accuracy', '转写热词': 'Hotwords',
+      '回声过滤': 'Echo filtering', '音乐描述（实验）': 'Music descriptions (experimental)', '台词与线索': 'Dialogue and clues',
+      '回复风格': 'Reply style', '提示词预览': 'Prompt preview', '提醒内容与发送': 'Reminder content and delivery',
+      '桌宠连接': 'Pet connection', '播报内容': 'Message selection', '气泡显示': 'Speech bubbles', '朗读与动作': 'Voice and gestures',
+      '气泡语气': 'Bubble tone', '吐槽': 'Banter', '吐槽触发与指令': 'Banter triggers and instructions', '剧情记忆': 'Story memory',
+      '剧情记忆写入': 'Story memory limits', '后台整理': 'Background review', '全局记忆': 'Global memory', '容量与归档': 'Storage and archiving',
+      '语义记忆（实验）': 'Semantic memory (experimental)', '回看记录': 'Replay history', '自定义回看容量': 'Custom replay limits',
+      '解谜陪看': 'Puzzle companion', '提示与防剧透': 'Hints and spoilers', '惊吓反应': 'Scare reactions', '线索扫描': 'Clue scanning',
+      '陪看与解谜联动': 'Watch and puzzle interaction', '提示词与写入限制': 'Prompt and write limits', '采集链路': 'Capture pipeline', '日志': 'Logs',
+    }
+    for (const [key, translation] of Object.entries(headings)) {
+      localeCopy.zh[key] = key
+      localeCopy.en[key] = translation
+    }
     const searchHints = {}
     function requires(labels, message) {
       for (const label of labels.split('|')) searchHints[label] = message
@@ -737,10 +813,13 @@ window.__ModuleLoader__.load({
     requires('ocrQuality', 'ocrQualityRequires')
     requires('ocrXiaomiPort', 'ocrXiaomiRequires')
     requires('一次读几帧|对话带缓冲', 'ocrXiaomiBatchRequires')
+    requires('补扫间隔（秒）', '将「读取范围」切换为「变化区域」，并开启文字识别（OCR）。')
+    requires('文字去重', '将「读取范围」切换为「游戏画面全域」或「变化区域」。')
+    requires('允许整帧上云|每 10 分钟整帧上云次数', '将「读取范围」切到「游戏画面全域」，并选择 DeepSeek Flash 引擎。')
     requires('OCR 语言', '选择 Windows OCR 引擎。')
     requires('运行设备|模型路径', '选择本地 faster-whisper 引擎。')
     requires('asrQwenSetup|asrQwenDevice|asrQwenModelPath|asrQwenPython', 'asrQwenRequires')
-    requires('热词|按视频保存热词|编造过滤', '开启语音转写，并选择 faster-whisper、Qwen3-ASR-0.6B 或远端 HTTP API 引擎。')
+    requires('热词|按视频保存热词|动态热词|编造过滤', '开启语音转写，并选择 faster-whisper、Qwen3-ASR-0.6B 或远端 HTTP API 引擎。')
     requires('转写置信度', '开启语音转写，并选择 faster-whisper 或远端 HTTP API 引擎。')
     requires('小 VLM 主动唤醒|小 VLM 巡场|血腥/闪光快通道', '开启「启用小 VLM」，并填好 Ollama 视觉模型。')
     requires('API 地址|密钥环境变量', '选择远端 HTTP API 引擎。')
@@ -753,8 +832,9 @@ window.__ModuleLoader__.load({
     requires('HUD 区域|影子验证|事实吐槽间隔（秒）', '选择桌宠后端，并将吐槽模式设为「按玩法事实」。')
     requires('开腔门槛', '选择按台词吐槽，并将「什么时候开口」设为「有戏才说」。')
     requires('吐槽指令', '选择按台词吐槽，并开启「自定义吐槽指令」。')
-    requires('独立桌宠端口|配对令牌|连接与测试', '将桌宠显示位置设为「独立桌宠」或「鱼你一起」。')
-    requires('脚本|语气词|严格动作标签', '将桌宠显示位置设为「鱼你一起」。')
+    requires('独立桌宠端口|配对令牌', '将桌宠显示位置设为「独立桌宠」。')
+    requires('连接与测试', '将桌宠显示位置设为「独立桌宠」或「鱼你一起」。')
+    requires('脚本|语气词', '将桌宠显示位置设为「鱼你一起」。')
     requires('裁切与排队交给桌宠（鱼你一起）', '将桌宠显示位置设为「鱼你一起」。')
     requires('后端地址', '选择 dsh-pet 或 Webhook 桌宠后端。')
     requires('掰多少', '先打开「人味（实验）」。')
@@ -762,7 +842,10 @@ window.__ModuleLoader__.load({
     requires('预估磁盘占用', '将保留时长切换为「自定义」。')
 
     const directory = Object.entries(pages).filter(([page]) => page !== '常用设置')
-      .flatMap(([page, groups]) => groups.flatMap(section => section.labels.map(label => ({ page, section, label }))))
+      .flatMap(([page, groups]) => groups.flatMap(section => [
+        ...section.labels.map(label => ({ page, section, label })),
+        ...section.advanced.map(label => ({ page, section, label, detail: section.detail })),
+      ]))
 
     // Collect the constructed rows without mounting controls or running effects from other categories.
     function collectRows(node, rows) {
@@ -817,10 +900,10 @@ window.__ModuleLoader__.load({
       .fgc-head { display: flex; flex-wrap: wrap; gap: 8px 14px; justify-content: space-between; align-items: center; margin: 0 0 14px; }
       .fgc-head h3 { font-size: 19px; line-height: 1.4; margin: 0; }
       .fgc-head input { width: min(100%,245px); border: 1px solid var(--dsw-alias-border-l2); border-radius: 7px; background: var(--dsw-alias-bg-base); color: inherit; font: inherit; font-size: 13px; padding: 7px 10px; }
-      .fgc-group { margin: 0 0 12px; padding: 0 16px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 9px; background: var(--dsw-alias-bg-base); min-width: 0; }
-      .fgc-group h4,.fgc-group summary { font-size: 14px; font-weight: 650; margin: 0; padding: 12px 0; }
-      .fgc-group summary { cursor: pointer; }
-      .fgc-item { padding: 12px 0; border-top: 1px solid var(--dsw-alias-border-l2); scroll-margin-block: 28px 90px; }
+      .fgc-group { min-width: 0; margin: 0 0 20px; }
+      .fgc-group > h4 { margin: 0; padding: 6px 0 10px; border-bottom: 1px solid var(--dsw-alias-border-l2); font-size: 16px; line-height: 1.4; font-weight: 650; }
+      .fgc-group > details > summary { cursor: pointer; padding: 10px 0; font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
+      .fgc-item { padding: 12px 0; scroll-margin-block: 28px 90px; }
       .fgc-item input,.fgc-item select,.fgc-item textarea { min-width: 0; }
       .fgc-item:focus,.fgc-settings :focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
       .fgc-link { display: block; margin: 0 0 9px auto; font-size: 12px; color: var(--dsw-alias-brand-primary); padding: 4px 0; }
@@ -834,7 +917,7 @@ window.__ModuleLoader__.load({
         .fgc-layout { grid-template-columns: minmax(0,1fr); gap: 12px; }
         .fgc-rail { position: static; display: flex; flex-wrap: wrap; gap: 4px; border: 0; border-bottom: 1px solid var(--dsw-alias-border-l2); padding: 0 0 8px; }
         .fgc-rail button { width: auto; padding: 6px 8px; }
-        .fgc-group { padding: 0 12px; }
+        .fgc-group { margin-bottom: 14px; }
       }
     `
 
@@ -848,15 +931,19 @@ window.__ModuleLoader__.load({
       const targetAvailable = rows.has(target)
       const selected = target && directory.find(entry => entry.page === page && entry.label === target)
       const condition = entry => {
+        if (entry.label === '聊天回复也上桌宠' && rows.has('petDeliveryMode')) return t('petChatIncluded')
         const hint = searchHints[entry.label] || entry.section.requires
-        return ['asrQwenRequires', 'ocrQualityRequires', 'ocrXiaomiRequires', 'ocrXiaomiBatchRequires'].includes(hint) ? t(hint) : hint
+        return ['asrQwenRequires', 'ocrQualityRequires', 'ocrXiaomiRequires', 'ocrXiaomiBatchRequires', 'petRequiresBackend'].includes(hint) ? t(hint) : hint
       }
       const displayLabel = label => {
         if (label === 'silentReviewEnabled') return t('silentReviewTitle')
+        if (label === 'memoryConsolidate') return t('memoryConsolidateTitle')
         if (label === '识别引擎') return t('ocrEngine')
+        if (label === 'petDeliveryMode' || label === 'petActionTags') return t(label)
         if (label === 'ocrQuality' || label === 'ocrXiaomiPort' || label.startsWith('asrQwen') || label.startsWith('audio')) return t(label)
         return label
       }
+      const pathFor = entry => [entry.page, entry.section.title, entry.detail].filter(Boolean).map(key => t(key))
       const open = (nextPage, nextTarget = '') => navigate({ page: nextPage, target: nextTarget, query: '' })
 
       React.useEffect(() => {
@@ -875,18 +962,23 @@ window.__ModuleLoader__.load({
             : entry.label === '转写引擎' ? [t('asrDeepSeekEngine'), 'deepseek-asr']
               : entry.label === 'audioRouting' ? [t('audioConsent'), t('audioDisableAll'), 'audioChannels', '音源', '云端']
                 : entry.label === 'audioGame' ? [t('audioWindowSource'), t('audioGameSource'), 'window audio'] : []
-        return [displayLabel(entry.label), entry.page, entry.section.title, hint, ...optionLabels].some(value => value && value.toLowerCase().includes(needle))
+        if (entry.label === 'petDeliveryMode') optionLabels.push(t('petDeliveryAll'), t('petDeliveryMarked'), '只发有料的', '严格动作标签', '只播报值得说的', '自动播报只收 🐟 开头的句子')
+        if (entry.label === 'petActionTags') optionLabels.push(t('petActionTagsToggle'), '让桌宠配合动作')
+        return [displayLabel(entry.label), ...pathFor(entry), hint, ...optionLabels].some(value => value && value.toLowerCase().includes(needle))
       })
 
+      const renderItem = label => h('div', {
+        key: label, className: 'fgc-item', tabIndex: -1, ref: label === target ? destination : undefined,
+      }, rows.get(label))
       const renderGroup = section => {
         const visible = section.labels.filter(label => rows.has(label))
-        if (!visible.length) return null
-        return h(section.advanced ? 'details' : 'section', { key: page + section.title, className: 'fgc-group' },
-          h(section.advanced ? 'summary' : 'h4', null, section.title),
-          visible.map(label => h('div', {
-            key: label, className: 'fgc-item', tabIndex: -1, ref: label === target ? destination : undefined,
-          }, rows.get(label))),
-          section.more ? h('button', { type: 'button', className: 'fgc-link', onClick: () => open(section.more) }, '全部' + section.more + '设置 →') : null)
+        const advanced = section.advanced.filter(label => rows.has(label))
+        if (!visible.length && !advanced.length) return null
+        return h('section', { key: page + section.title, className: 'fgc-group' },
+          h('h4', null, t(section.title)),
+          visible.map(renderItem),
+          advanced.length ? h('details', null, h('summary', null, t(section.detail)), advanced.map(renderItem)) : null,
+          section.more ? h('button', { type: 'button', className: 'fgc-link', onClick: () => open(section.more) }, t('allReminderSettings')) : null)
       }
 
       return h('div', { className: 'fgc-settings', onKeyDown: event => {
@@ -900,10 +992,10 @@ window.__ModuleLoader__.load({
           h('nav', { className: 'fgc-rail', 'aria-label': '肥鱼实况设置分类' },
             Object.keys(pages).map(name => h('button', {
               key: name, type: 'button', onClick: () => open(name), 'aria-current': !needle && page === name ? 'page' : undefined,
-            }, name))),
+            }, t(name)))),
           h('div', { className: 'fgc-main' },
             h('div', { className: 'fgc-head' },
-              h('h3', null, needle ? '搜索结果' : page),
+              h('h3', null, needle ? '搜索结果' : t(page)),
               h('input', { type: 'search', ref: input, value: query, 'aria-label': '搜索设置', placeholder: '搜索设置，例如「热词」',
                 onChange: event => navigate({ page, target: '', query: event.target.value }),
                 onKeyDown: event => { if (event.key === 'Escape') open(page) },
@@ -913,7 +1005,7 @@ window.__ModuleLoader__.load({
               h('p', { role: 'status', className: 'fgc-note' }, results.length ? `找到 ${results.length} 项设置` : '没有匹配的设置，试试「窗口」「热词」或「提醒」。'),
               results.map(entry => h('button', {
                 type: 'button', key: entry.label, className: 'fgc-result', onClick: () => open(entry.page, entry.label),
-              }, h('strong', null, displayLabel(entry.label)), h('small', null, entry.page + ' / ' + entry.section.title + (rows.has(entry.label) ? '' : ' · ' + condition(entry))))))
+              }, h('strong', null, displayLabel(entry.label)), h('small', null, pathFor(entry).join(' / ') + (rows.has(entry.label) ? '' : ' · ' + condition(entry))))))
               : pages[page].map(renderGroup))),
         footer)
     }
@@ -1751,6 +1843,32 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * One labelled number input, for rows that hold several numbers at once.
+     * The label sits above the box so a bare digit cannot be mistaken for the
+     * neighbouring field's unit (the old inline separators read as one long
+     * sentence: "45 分；间隔 30 秒；每 10 分钟最多 15 条").
+     */
+    function NumberField({ label, min, max, step, value, disabled, onChange }) {
+      return h('label', {
+        style: {
+          display: 'flex', flexDirection: 'column', gap: '4px',
+          flex: '1 1 120px', minWidth: '110px',
+        },
+      },
+        h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, label),
+        h('input', {
+          type: 'number',
+          min,
+          max,
+          step,
+          value: String(value),
+          disabled,
+          onChange: (event) => onChange(Number(event.target.value)),
+          style: inputStyle(disabled),
+        }))
+    }
+
+    /**
      * The three capture-range choices. The third is not a third captureMode: it
      * is captureMode=window plus windowCaptureBackend=wgc, and it stays disabled
      * until the Host probe reports that the helper and the OS support it.
@@ -1903,6 +2021,7 @@ window.__ModuleLoader__.load({
       const ocrXiaomiHintId = React.useId ? React.useId() : 'fgc-ocr-xiaomi-hint'
       const ocrFlashHintId = React.useId ? React.useId() : 'fgc-ocr-flash-hint'
       const asrDeepSeekHintId = React.useId ? React.useId() : 'fgc-asr-deepseek-hint'
+      const asrQwenCloudHintId = React.useId ? React.useId() : 'fgc-asr-qwen-cloud-hint'
       const goToEnvironmentCheck = () => setLocation({ page: '环境自检', query: '', target: '检查当前环境' })
       const snapshot = props.snapshot
       const revision = snapshot ? snapshot.revision : undefined
@@ -1914,6 +2033,11 @@ window.__ModuleLoader__.load({
       const [edits, setEdits] = React.useState({})
       const [location, setLocation] = React.useState({ page: '常用设置', query: '', target: '' })
       const [state, setState] = React.useState({ phase: 'idle', message: '' })
+      // 千问云 Key 不经过插件配置：输入值只 POST 给 Host，由 Host 写进 DSH
+      // 凭据库。这里仅保留页面上的临时输入与最近一次写入结果。
+      const [qwenKeyInput, setQwenKeyInput] = React.useState('')
+      const [qwenKeyState, setQwenKeyState] = React.useState(null)
+      const [qwenKeyBusy, setQwenKeyBusy] = React.useState(false)
       // `wgc` is the Host's capability probe for the third capture choice: the
       // page must never offer it on a guess. Absent/unavailable keeps today's
       // two working options and shows the probe's reason.
@@ -2082,6 +2206,21 @@ window.__ModuleLoader__.load({
       const ocrEngine = draft.values.ocrEngine
       const xiaomiOcr = ocrEngine === 'xiaomi-ocr'
       const flashOcr = ocrEngine === 'deepseek-flash'
+      const ocrFrameMode = ocrFrameModeValue(draft.values.ocrFrameMode)
+      const ocrFrameCloudConsent = draft.values.ocrFrameCloudConsent === true
+      // 变化区域只支持本地 RapidOCR（需要按区域裁图并保留坐标）；游戏画面全域
+      // 还支持本地小米 OCR（本机模型、慢、仅上下文）和云端 deepseek-flash（需同意）。
+      const xiaomiFull = xiaomiOcr && ocrFrameMode === 'full'
+      const ocrFrameSupported = ocrEngine === 'rapidocr' || xiaomiFull
+        || (flashOcr && ocrFrameMode === 'full' && ocrFrameCloudConsent)
+      const ocrFrameFallback = ocrFrameMode !== 'band' && !ocrFrameSupported
+      const ocrFrameFallbackText = ocrFrameMode === 'change' && ocrEngine !== 'rapidocr'
+        ? '变化区域需要本地 RapidOCR（要按变化区域裁图并保留坐标）；当前引擎会退回字幕条带。'
+        : ocrFrameMode !== 'band' && !flashOcr && !xiaomiFull && ocrEngine !== 'rapidocr'
+          ? '该模式需要本地 RapidOCR；当前引擎会退回字幕条带。'
+          : ocrFrameMode !== 'band' && flashOcr && !ocrFrameCloudConsent
+            ? '游戏画面全域走云端时，需要先勾选下方的「允许整帧上云」；未勾选时退回字幕条带。'
+            : ''
       const invalidOcrXiaomiPort = !validOcrXiaomiPort(ocrXiaomiPortValue(draft.values.ocrXiaomiPort))
       const asrEngine = draft.values.asrEngine
       const asrEnabled = isAsrEngine(asrEngine)
@@ -2091,15 +2230,21 @@ window.__ModuleLoader__.load({
       const legacyAudio = savedAudio.status === 'empty' && !!String(base.audioSource ?? '').trim()
       const anySavedAudio = legacyAudio || (savedAudio.status === 'saved' && savedAudio.rows.some(row => row.enabled))
       const qwenAsr = asrEngine === 'qwen3-asr'
+      const qwenCloudAsr = asrEngine === 'qwen-cloud'
       const rawAsrLanguage = String(draft.values.asrLanguage ?? '')
       const qwenLanguage = rawAsrLanguage.trim() ? rawAsrLanguage : 'auto'
       const hasCustomQwenLanguage = !ASR_QWEN_LANGUAGES.includes(qwenLanguage)
       const confidenceAsr = asrEngine === 'faster-whisper' || asrEngine === 'http-api'
-      const hotwordAsr = confidenceAsr || qwenAsr
+      const hotwordAsr = confidenceAsr || qwenAsr || qwenCloudAsr
       const asrEngineLabel = option => option.labelKey ? t(option.labelKey) : option.label
       const petKind = ['off', 'dsh-pet', 'webhook', 'standalone', 'fish-withu'].includes(draft.values.petBackend)
         ? draft.values.petBackend
         : 'off'
+      // HUD facts still use the local budget and queue even with delegation on.
+      const isFishWithU = petKind === 'fish-withu'
+      const showLocalBubbles = !isFishWithU || draft.values.petDelegateToPet !== true || draft.values.banterMode === 'facts'
+      // Reflect the old Fish with U filter without migrating an untouched draft.
+      const markedOnly = draft.values.petOnlyMarked !== false || (petKind === 'fish-withu' && draft.values.fishWithURequireTag === true)
       const wakePreset = ['buddy', 'narrator', 'custom'].includes(draft.values.wakePromptPreset)
         ? draft.values.wakePromptPreset
         : (draft.values.useCustomWakePrompt === true ? 'custom' : 'buddy')
@@ -2121,6 +2266,10 @@ window.__ModuleLoader__.load({
       // One radio click can move both captureMode and windowCaptureBackend; the
       // pair is staged together so the Host receives it as one save.
       const selectCapture = (choice) => stage(captureChoiceFields(choice))
+      const selectPetDelivery = (petOnlyMarked) => stage({
+        petOnlyMarked,
+        ...(draft.values.fishWithURequireTag === true ? { fishWithURequireTag: false } : {}),
+      })
 
       // The page is a browser surface: it cannot open a folder itself. The Host
       // creates the space on demand and reveals it in Explorer, then reports the
@@ -2139,6 +2288,57 @@ window.__ModuleLoader__.load({
             path: '',
             error: error && error.message ? error.message : String(error),
           }))
+      }
+
+      // 千问云 Key：值只交给 Host 写进 DSH 凭据库，不进入插件配置草稿，也不参
+      // 与普通「保存」。页面只显示来源（凭据库 / 环境变量 / 旧版明文）。
+      const qwenKeySnapshot = {
+        configured: values?.asrQwenCloudKeySet === true,
+        stored: values?.asrQwenCloudKeyStored === true,
+        source: String(values?.asrQwenCloudKeySource || ''),
+      }
+      const qwenKeyStatus = qwenKeyState === null ? qwenKeySnapshot : qwenKeyState
+      const qwenKeyRef = String(values?.asrQwenCloudKeyRef || 'DASHSCOPE_API_KEY')
+      const postQwenKey = async (body) => {
+        const response = await fetch('/dsh-game-companion/qwen-key', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+        const data = await response.json().catch(() => ({}))
+        if (!response.ok || data.ok !== true) throw new Error(data.error || ('HTTP ' + response.status))
+        return data
+      }
+      const saveQwenCloudKey = async () => {
+        const key = String(qwenKeyInput || '').trim()
+        if (key === '') {
+          setState({ phase: 'error', message: '先粘贴千问云 API Key 再保存。' })
+          return
+        }
+        setQwenKeyBusy(true)
+        try {
+          const data = await postQwenKey({ action: 'save', key })
+          setQwenKeyInput('')
+          setQwenKeyState({ configured: data.configured === true, stored: data.source === 'file', source: String(data.source || '') })
+          setState({ phase: 'saved', message: '已保存到 DSH 凭据库。' + (data.plaintextCleared ? '已清除旧版插件配置里的明文 Key。' : '') })
+        } catch (error) {
+          setState({ phase: 'error', message: '保存失败：' + (error && error.message ? error.message : String(error)) })
+        } finally {
+          setQwenKeyBusy(false)
+        }
+      }
+      const clearQwenCloudKey = async () => {
+        setQwenKeyBusy(true)
+        try {
+          const data = await postQwenKey({ action: 'clear' })
+          setQwenKeyState({ configured: data.configured === true, stored: false, source: String(data.source || '') })
+          setState({ phase: 'saved', message: data.configured ? '已清除已保存的 Key；环境变量仍在生效。' : '已清除已保存的千问云 API Key。' })
+        } catch (error) {
+          setState({ phase: 'error', message: '清除失败：' + (error && error.message ? error.message : String(error)) })
+        } finally {
+          setQwenKeyBusy(false)
+        }
       }
 
       const save = async () => {
@@ -2173,7 +2373,8 @@ window.__ModuleLoader__.load({
             if (ops.some(op => op.path[0] === 'asrEngine')) delayed.push('转写引擎')
             if (ops.some(op => ['asrQwenDevice', 'asrQwenModelPath', 'asrQwenPython'].includes(op.path[0]))) delayed.push(t('asrQwenRestart'))
             if (ops.some(op => ['eventCapacity', 'retentionPreset'].includes(op.path[0]))) delayed.push('事件队列容量')
-            const stoppedCloud = (base.asrEngine === 'deepseek-asr' && asrEngine !== 'deepseek-asr')
+            const stoppedCloud = ((base.asrEngine === 'deepseek-asr' || base.asrEngine === 'qwen-cloud')
+                && asrEngine !== base.asrEngine)
               || (base.ocrEngine === 'deepseek-flash' && ocrEngine !== 'deepseek-flash')
             const message = delayed.length ? `已保存，${delayed.join('、')}在下次开启盯屏时生效。` : '已保存。'
             setState({ phase: 'saved', message: message + (stoppedCloud ? '已停止为切离的云端引擎上传新素材。' : '') })
@@ -2467,7 +2668,14 @@ window.__ModuleLoader__.load({
           })),
         // 两条影子支路（2026-12-11 计划）：默认关。影子档只写决策日志，
         // 既不唤醒也不占提醒配额；辅助档只允许附加到已经要发的那一条。
-        h(Row, { label: '动作候选支路（实验）', hint: '在「画面变了」之外再补一条「像不像一个动作」：连续低清帧 + 同位置前后帧对照。关闭时不起进程、不申请任何帧。' },
+        h(Row, { label: '动作描述总开关', hint: '一键打开：候选切到辅助、描述切到影子（只记录不注入唤醒）；关闭则两条都关。细档位之后可单独改。' },
+          h(Toggle, {
+            label: '开启动作描述（候选辅助 + 描述影子）',
+            checked: draft.values.actionMode !== 'off' || draft.values.actionCaption !== 'off',
+            disabled,
+            onChange: (on) => { if (on) { update('actionMode', 'assist'); update('actionCaption', 'shadow') } else { update('actionMode', 'off'); update('actionCaption', 'off'); update('actionRetainDebugFrames', false) } },
+          })),
+        (draft.values.actionMode !== 'off' || draft.values.actionCaption !== 'off') ? h(Row, { label: '动作候选支路（实验）', hint: '在「画面变了」之外再补一条「像不像一个动作」：连续低清帧 + 同位置前后帧对照。关闭时不起进程、不申请任何帧。' },
           h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
             h('label', { className: 'fgc-region-field', style: { flex: '1 1 150px' } }, '档位',
               h('select', {
@@ -2511,14 +2719,121 @@ window.__ModuleLoader__.load({
                 value: String(draft.values.actionStrideMs ?? 1000),
                 onChange: (event) => update('actionStrideMs', Number(event.target.value)),
                 style: inputStyle(disabled),
-              })))),
-        h(Row, { label: '动作调试帧', hint: '仅 WGC + 动作支路开启时生效。保留最近 30 秒（最多 152 张）低清 JPEG；停止盯屏后留存 10 分钟，再由下次盯屏自动清理。可能包含窗口内容，请只在本机短时调试使用。' },
+              })))) : null,
+        (draft.values.actionMode !== 'off' || draft.values.actionCaption !== 'off') ? h(Row, { label: '动作调试帧', hint: '仅 WGC + 动作支路开启时生效。保留最近 30 秒（最多 152 张）低清 JPEG；停止盯屏后留存 10 分钟，再由下次盯屏自动清理。可能包含窗口内容，请只在本机短时调试使用。' },
           h(Toggle, {
             label: '保留最近 30 秒低清帧用于核验',
             checked: draft.values.actionRetainDebugFrames === true,
             disabled,
             onChange: (on) => update('actionRetainDebugFrames', on),
-          })),
+          })) : null,
+        (draft.values.actionMode !== 'off' || draft.values.actionCaption !== 'off') ? h(Row, { label: '动作描述支路（实验）', hint: '把动作候选里「人物在做什么」写成一句话：本地档画面不出本机。只产出观察、不决定要不要说——影子档只进事件时间线，开启档把最近两条注入唤醒，由大模型自己决定说不说。云端档会把拼好的条带发往第三方，图像会离开本机，必须显式同意，且只发条带、绝不发原始帧或整屏。' },
+          draft.values.actionMode === 'assist' ? null : h('div', { style: { fontSize: '12px', color: '#8a8f98' } }, '先把上面候选支路切到「辅助」，再设置描述。'),
+          draft.values.actionMode === 'assist' ? h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 140px' } }, '档位',
+              h('select', {
+                value: ['shadow', 'on'].includes(draft.values.actionCaption) ? draft.values.actionCaption : 'off',
+                disabled,
+                onChange: (event) => update('actionCaption', event.target.value),
+                style: inputStyle(disabled),
+              }, [
+                { value: 'off', label: '关闭' },
+                { value: 'shadow', label: '影子（只记事件，不注入）' },
+                { value: 'on', label: '开启（注入唤醒）' },
+              ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 150px' } }, '描述后端',
+              h('select', {
+                value: draft.values.actionCaptionBackend === 'cloud' ? 'cloud' : 'local',
+                disabled,
+                onChange: (event) => update('actionCaptionBackend', event.target.value),
+                style: inputStyle(disabled),
+              }, [
+                { value: 'local', label: '本地 Ollama（画面不出本机）' },
+                { value: 'cloud', label: '云端 API（条带会离开本机）' },
+              ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 170px' } }, '本地模型',
+              h('input', {
+                type: 'text', disabled,
+                value: String(draft.values.actionCaptionModel ?? 'qwen3-vl:2b-instruct'),
+                onChange: (event) => update('actionCaptionModel', event.target.value),
+                style: inputStyle(disabled),
+              })),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 110px' } }, '条带格数（4–8）',
+              h('input', {
+                type: 'number', min: 4, max: 8, step: 1, disabled,
+                value: String(draft.values.actionCaptionStripFrames ?? 8),
+                onChange: (event) => update('actionCaptionStripFrames', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 120px' } }, '每 10 分钟次数',
+              h('input', {
+                type: 'number', min: 0, max: 60, step: 1, disabled,
+                value: String(draft.values.actionCaptionMaxPer10Min ?? 6),
+                onChange: (event) => update('actionCaptionMaxPer10Min', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 120px' } }, '超时（毫秒）',
+              h('input', {
+                type: 'number', min: 1000, max: 60000, step: 1000, disabled,
+                value: String(draft.values.actionCaptionTimeoutMs ?? 12000),
+                onChange: (event) => update('actionCaptionTimeoutMs', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }))) : null,
+          draft.values.actionMode === 'assist' && draft.values.actionCaptionBackend === 'cloud' ? h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '8px' } },
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 200px' } }, '云端基址（https）',
+              h('input', {
+                type: 'text', disabled, placeholder: 'https://api.example.com/v1',
+                value: String(draft.values.actionCaptionCloudUrl ?? ''),
+                onChange: (event) => update('actionCaptionCloudUrl', event.target.value),
+                style: inputStyle(disabled),
+              })),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 150px' } }, '云端模型',
+              h('input', {
+                type: 'text', disabled,
+                value: String(draft.values.actionCaptionCloudModel ?? ''),
+                onChange: (event) => update('actionCaptionCloudModel', event.target.value),
+                style: inputStyle(disabled),
+              })),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 170px' } }, 'Key 环境变量名（不存 key）',
+              h('input', {
+                type: 'text', disabled, placeholder: 'QWEN_API_KEY',
+                value: String(draft.values.actionCaptionCloudKeyEnv ?? ''),
+                onChange: (event) => update('actionCaptionCloudKeyEnv', event.target.value),
+                style: inputStyle(disabled),
+              })),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 120px' } }, '云端超时（毫秒）',
+              h('input', {
+                type: 'number', min: 1000, max: 60000, step: 1000, disabled,
+                value: String(draft.values.actionCaptionCloudTimeoutMs ?? 15000),
+                onChange: (event) => update('actionCaptionCloudTimeoutMs', Number(event.target.value)),
+                style: inputStyle(disabled),
+              })),
+            h('label', { className: 'fgc-region-field', style: { flex: '1 1 120px' } }, '云端每 10 分钟次数',
+              h('input', {
+                type: 'number', min: 0, max: 60, step: 1, disabled,
+                value: String(draft.values.actionCaptionCloudMaxPer10Min ?? 6),
+                onChange: (event) => update('actionCaptionCloudMaxPer10Min', Number(event.target.value)),
+                style: inputStyle(disabled),
+              }))) : null,
+          draft.values.actionMode === 'assist' ? h('div', { style: { display: 'flex', gap: '16px', flexWrap: 'wrap', marginTop: '8px' } },
+            draft.values.actionCaptionBackend === 'cloud' ? h(Toggle, {
+              label: '同意发送（图像会离开本机）',
+              checked: draft.values.actionCaptionCloudConsent === true,
+              disabled,
+              onChange: (on) => update('actionCaptionCloudConsent', on),
+            }) : null,
+            draft.values.actionCaptionBackend === 'cloud' ? h(Toggle, {
+              label: '允许无裁剪发送（整屏模式且未设置裁剪时）',
+              checked: draft.values.actionCaptionCloudAllowUncropped === true,
+              disabled,
+              onChange: (on) => update('actionCaptionCloudAllowUncropped', on),
+            }) : null,
+            h(Toggle, {
+              label: '把描述文本写进日志（仅本机调试）',
+              checked: draft.values.actionCaptionLogText === true,
+              disabled,
+              onChange: (on) => update('actionCaptionLogText', on),
+            })) : null) : null,
         h(Row, { label: '音乐描述支路（实验）', hint: '用游戏音频的 48 kHz 旁路判断「有没有可辨的配乐、大致是什么类型」。没完成校准的标签只报听不清，不硬猜曲风；影子档只记分数与时延。' },
           h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
             h('label', { className: 'fgc-region-field', style: { flex: '1 1 150px' } }, '档位',
@@ -2816,6 +3131,74 @@ window.__ModuleLoader__.load({
                 { value: 'deepseek-flash', label: t('ocrFlashEngine') },
               ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
 
+            h(Row, { label: '读取范围', hint: '字幕条带只读底部对话带（默认）；游戏画面全域读整块游戏画面，能看到画面中间的提示和物品说明，OCR 开销最高；变化区域先整帧、之后只识别变化的小块并定期整帧补扫，日常推荐。变化区域需要本地 RapidOCR；游戏画面全域可用本地 RapidOCR，也可在选中 DeepSeek Flash 并同意整帧上云后走云端。不满足条件会退回字幕条带。' },
+              h('select', {
+                'aria-label': '读取范围',
+                value: ocrFrameMode,
+                disabled,
+                onChange: (event) => update('ocrFrameMode', event.target.value),
+                style: inputStyle(disabled),
+              },
+              h('option', { value: 'band' }, '字幕条带（默认）'),
+              h('option', { value: 'full' }, '游戏画面全域'),
+              h('option', { value: 'change' }, '变化区域（省算力）')),
+              ocrFrameFallback
+                ? h('p', { style: { margin: 0, fontSize: '12px', lineHeight: 1.6, color: '#b54708' } },
+                  ocrFrameFallbackText)
+                : null,
+              xiaomiOcr && ocrFrameMode === 'full'
+                ? h('p', { style: { margin: 0, fontSize: '12px', lineHeight: 1.6, color: text.secondary } },
+                  '本地小米 OCR 整帧：画面不出本机，不需要上云同意；但每次整帧识别较慢（可能数秒到数十秒），只适合静态核对。结果是生成式上下文，不写证据、不进线索本。')
+                : null),
+
+            ocrFrameMode === 'change'
+              ? h(Row, { label: '补扫间隔（秒）', hint: '变化区域模式下每隔多久整帧补扫一次，防止只读变化小块漏掉静态提示。0 = 只在画面变化时读；默认 20，范围 0–300。' },
+                h('input', {
+                  type: 'number',
+                  min: 0,
+                  max: 300,
+                  step: 5,
+                  value: String(draft.values.ocrFrameSweepSec ?? 20),
+                  disabled,
+                  onChange: (event) => update('ocrFrameSweepSec', Number(event.target.value)),
+                  style: inputStyle(disabled),
+                }))
+              : null,
+
+            ocrFrameMode !== 'band'
+              ? h(Row, { label: '文字去重', hint: '按文字和位置去重：持续显示的字只报一次；同一句消失后重新出现会再记录。云端整帧没有坐标，按整句判断。默认开启。' },
+                h(Toggle, {
+                  label: '按文字和位置去重',
+                  checked: draft.values.ocrFrameDedupe !== false,
+                  disabled,
+                  onChange: (on) => update('ocrFrameDedupe', on),
+                }))
+              : null,
+
+            flashOcr && ocrFrameMode === 'full'
+              ? h(Row, { label: '允许整帧上云', hint: '把经播放器/播放器裁剪后的整帧游戏画面发给 DeepSeek 官方视觉接口；字幕条带路径仍只发字幕裁图，不受这个开关影响。按图片 token 计费；全屏或浏览器来源没有裁剪时不会上传。默认关，关着时该模式退回字幕条带。' },
+                h(Toggle, {
+                  label: '允许整帧上云（DeepSeek Flash）',
+                  checked: ocrFrameCloudConsent,
+                  disabled,
+                  onChange: (on) => update('ocrFrameCloudConsent', on),
+                }))
+              : null,
+
+            flashOcr && ocrFrameMode === 'full' && ocrFrameCloudConsent
+              ? h(Row, { label: '每 10 分钟整帧上云次数', hint: '防止画面频繁变化时连续上传；0 = 不限。默认 6。' },
+                h('input', {
+                  type: 'number',
+                  min: 0,
+                  max: 60,
+                  step: 1,
+                  value: String(draft.values.ocrFrameCloudMaxPer10Min ?? 6),
+                  disabled,
+                  onChange: (event) => update('ocrFrameCloudMaxPer10Min', Number(event.target.value)),
+                  style: inputStyle(disabled),
+                }))
+              : null,
+
             xiaomiOcr ? h(Row, {
               fieldId: 'ocrXiaomiPort', label: t('ocrXiaomiPort'), hint: t('ocrXiaomiHint'), inlineHint: ocrXiaomiHintId,
               hintContent: [t('ocrXiaomiHint'), h('br', { key: 'setup' }),
@@ -2858,7 +3241,7 @@ window.__ModuleLoader__.load({
                 h('option', { value: 'high' }, t('ocrQualityHigh'))))
               : null,
 
-            !xiaomiOcr && !flashOcr && h(Row, { label: '一次读几帧', hint: '把几个时刻竖拼成一张一起识别：越多覆盖越全，但单次更慢。默认 3，范围 1–6。' },
+            ocrFrameMode === 'band' && !xiaomiOcr && !flashOcr && h(Row, { label: '一次读几帧', hint: '把几个时刻竖拼成一张一起识别：越多覆盖越全，但单次更慢。默认 3，范围 1–6。' },
               h('input', {
                 type: 'number',
                 min: 1,
@@ -2870,7 +3253,7 @@ window.__ModuleLoader__.load({
                 style: inputStyle(disabled),
               })),
 
-            !xiaomiOcr && !flashOcr && h(Row, { label: '对话带缓冲', hint: '攒着等拼图的底部对话带张数，防止 OCR 落后时无限堆积。默认 6，范围 2–12。' },
+            ocrFrameMode === 'band' && !xiaomiOcr && !flashOcr && h(Row, { label: '对话带缓冲', hint: '攒着等拼图的底部对话带张数，防止 OCR 落后时无限堆积。默认 6，范围 2–12。' },
               h('input', {
                 type: 'number',
                 min: 2,
@@ -2949,7 +3332,7 @@ window.__ModuleLoader__.load({
 
         h(Row, {
           fieldId: 'memoryConsolidate',
-          label: '记忆整理（实验）',
+          label: t('memoryConsolidateTitle'),
           hint: '在有结尾卡、攒够约 6 条新剧情、或离开这个游戏时，后台调用一次模型，把新内容并进一段前情，并更新全局游戏卡。不发言、不抢当前回合；连续失败会自动退避并在本局停用。默认关，打开后可能增加少量模型用量。',
         },
           h(Toggle, {
@@ -2962,53 +3345,45 @@ window.__ModuleLoader__.load({
         draft.values.autoNotify === true && draft.values.textWakeEnabled !== false
           ? h(Row, {
             label: '文本唤醒的节奏',
-            hint: '分数 20–100：线索数字、告别、死亡这类词得分高，普通寒暄不到线。间隔默认 30 秒（15–600）；每 10 分钟条数填 0 表示不限；静默指画面唤醒后先让位多少秒。',
+            hint: '分数 20–100：线索数字、告别、死亡这类词得分高，普通寒暄不到线，默认 45。间隔是两次文本唤醒之间至少隔多久（15–600 秒，默认 30）；条数填 0 表示不限；静默指画面唤醒之后先让位多少秒。',
           },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', maxWidth: '560px' } },
-              h('input', {
-                type: 'number',
+            h('div', { style: { display: 'flex', alignItems: 'flex-start', gap: '10px', flexWrap: 'wrap', maxWidth: '620px' } },
+              NumberField({
+                label: '最低分（20–100）',
                 min: 20,
                 max: 100,
                 step: 5,
-                value: String(draft.values.textWakeMinScore ?? 45),
+                value: draft.values.textWakeMinScore ?? 45,
                 disabled,
-                onChange: (event) => update('textWakeMinScore', Number(event.target.value)),
-                style: inputStyle(disabled),
+                onChange: (value) => update('textWakeMinScore', value),
               }),
-              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '分；间隔'),
-              h('input', {
-                type: 'number',
+              NumberField({
+                label: '间隔（秒）',
                 min: 15,
                 max: 600,
                 step: 5,
-                value: String(draft.values.textWakeGapSec ?? 30),
+                value: draft.values.textWakeGapSec ?? 30,
                 disabled,
-                onChange: (event) => update('textWakeGapSec', Number(event.target.value)),
-                style: inputStyle(disabled),
+                onChange: (value) => update('textWakeGapSec', value),
               }),
-              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '秒；每 10 分钟最多'),
-              h('input', {
-                type: 'number',
+              NumberField({
+                label: '每 10 分钟（条）',
                 min: 0,
                 max: 30,
                 step: 1,
-                value: String(draft.values.textWakeMaxPer10Min ?? 6),
+                value: draft.values.textWakeMaxPer10Min ?? 6,
                 disabled,
-                onChange: (event) => update('textWakeMaxPer10Min', Number(event.target.value)),
-                style: inputStyle(disabled),
+                onChange: (value) => update('textWakeMaxPer10Min', value),
               }),
-              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '条；画面唤醒后静默'),
-              h('input', {
-                type: 'number',
+              NumberField({
+                label: '画面唤醒后静默（秒）',
                 min: 0,
                 max: 120,
                 step: 5,
-                value: String(draft.values.textWakeStaticSec ?? 20),
+                value: draft.values.textWakeStaticSec ?? 20,
                 disabled,
-                onChange: (event) => update('textWakeStaticSec', Number(event.target.value)),
-                style: inputStyle(disabled),
-              }),
-              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '秒')))
+                onChange: (value) => update('textWakeStaticSec', value),
+              })))
           : null,
 
         draft.values.autoNotify === true && draft.values.textWakeEnabled !== false
@@ -3016,41 +3391,34 @@ window.__ModuleLoader__.load({
             label: '疑问 / 惊讶 / 自问自答的权重',
             hint: '主播反问、被吓到、或者自己问自己答的时候，是最该接话的三刻。旧版三项都只算 10 分，对着 45 分门槛永远唤不醒。建议 25 / 20 / 30；设 0 就退回旧行为。',
           },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', maxWidth: '620px' } },
-              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '疑问'),
-              h('input', {
-                type: 'number',
+            h('div', { style: { display: 'flex', alignItems: 'flex-start', gap: '10px', flexWrap: 'wrap', maxWidth: '620px' } },
+              NumberField({
+                label: '疑问（分）',
                 min: 0,
                 max: 80,
                 step: 5,
-                value: String(draft.values.textWakeQuestionScore ?? 25),
+                value: draft.values.textWakeQuestionScore ?? 25,
                 disabled,
-                onChange: (event) => update('textWakeQuestionScore', Number(event.target.value)),
-                style: inputStyle(disabled),
+                onChange: (value) => update('textWakeQuestionScore', value),
               }),
-              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '分；惊恐'),
-              h('input', {
-                type: 'number',
+              NumberField({
+                label: '惊恐（分）',
                 min: 0,
                 max: 80,
                 step: 5,
-                value: String(draft.values.textWakeSurpriseScore ?? 20),
+                value: draft.values.textWakeSurpriseScore ?? 20,
                 disabled,
-                onChange: (event) => update('textWakeSurpriseScore', Number(event.target.value)),
-                style: inputStyle(disabled),
+                onChange: (value) => update('textWakeSurpriseScore', value),
               }),
-              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '分；自问自答'),
-              h('input', {
-                type: 'number',
+              NumberField({
+                label: '自问自答（分）',
                 min: 0,
                 max: 80,
                 step: 5,
-                value: String(draft.values.textWakeSelfAskScore ?? 30),
+                value: draft.values.textWakeSelfAskScore ?? 30,
                 disabled,
-                onChange: (event) => update('textWakeSelfAskScore', Number(event.target.value)),
-                style: inputStyle(disabled),
-              }),
-              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '分')))
+                onChange: (value) => update('textWakeSelfAskScore', value),
+              })))
           : null,
 
         draft.values.autoNotify === true && draft.values.textWakeEnabled !== false
@@ -3058,71 +3426,64 @@ window.__ModuleLoader__.load({
             label: '这类事件可插队',
             hint: '被反问、被吓到是瞬时事件，等满 30 秒再答就不是迟答而是答错。开启后它们跳过画面唤醒后的静默期与共用间隔，只受自己的最小间隔约束；每 10 分钟条数上限仍然有效。',
           },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', maxWidth: '580px' } },
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: '620px' } },
               h(Toggle, {
                 label: '允许插队',
                 checked: draft.values.textWakeUrgentBypass !== false,
                 disabled,
                 onChange: (on) => update('textWakeUrgentBypass', on),
               }),
-              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '最小间隔'),
-              h('input', {
-                type: 'number',
-                min: 0,
-                max: 120,
-                step: 2,
-                value: String(draft.values.textWakeUrgentMinGapSec ?? 8),
-                disabled,
-                onChange: (event) => update('textWakeUrgentMinGapSec', Number(event.target.value)),
-                style: inputStyle(disabled),
-              }),
-              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '秒；这类事件的门槛'),
-              h('input', {
-                type: 'number',
-                min: 0,
-                max: 100,
-                step: 5,
-                value: String(draft.values.textWakeUrgentMinScore ?? 25),
-                disabled,
-                onChange: (event) => update('textWakeUrgentMinScore', Number(event.target.value)),
-                style: inputStyle(disabled),
-              }),
-              h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '分')))
+              h('div', { style: { display: 'flex', alignItems: 'flex-start', gap: '10px', flexWrap: 'wrap' } },
+                NumberField({
+                  label: '最小间隔（秒）',
+                  min: 0,
+                  max: 120,
+                  step: 2,
+                  value: draft.values.textWakeUrgentMinGapSec ?? 8,
+                  disabled,
+                  onChange: (value) => update('textWakeUrgentMinGapSec', value),
+                }),
+                NumberField({
+                  label: '这类事件的门槛（分）',
+                  min: 0,
+                  max: 100,
+                  step: 5,
+                  value: draft.values.textWakeUrgentMinScore ?? 25,
+                  disabled,
+                  onChange: (value) => update('textWakeUrgentMinScore', value),
+                }))))
           : null,
 
         h(Row, {
           label: '回声过滤（自己的声音）',
           hint: '桌宠会朗读，系统回环把这句话又录回来。开启分句比对后，一段被 ASR 拼成长句的转写也能认出里面属于自己的一句。最短片段与相似度是核心参考：太松会误吞游戏台词，太紧会漏。',
         },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', maxWidth: '640px' } },
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: '640px' } },
             h(Toggle, {
               label: '先分句再比对',
               checked: draft.values.echoSplitSentences !== false,
               disabled,
               onChange: (on) => update('echoSplitSentences', on),
             }),
-            h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '最短片段'),
-            h('input', {
-              type: 'number',
-              min: 3,
-              max: 20,
-              step: 1,
-              value: String(draft.values.echoMinClauseLength ?? 6),
-              disabled,
-              onChange: (event) => update('echoMinClauseLength', Number(event.target.value)),
-              style: inputStyle(disabled),
-            }),
-            h('span', { style: { fontSize: '12px', color: text.secondary, whiteSpace: 'nowrap' } }, '字；相似度'),
-            h('input', {
-              type: 'number',
-              min: 0.5,
-              max: 1,
-              step: 0.05,
-              value: String(draft.values.echoMinClauseSimilarity ?? 0.85),
-              disabled,
-              onChange: (event) => update('echoMinClauseSimilarity', Number(event.target.value)),
-              style: inputStyle(disabled),
-            }))),
+            h('div', { style: { display: 'flex', alignItems: 'flex-start', gap: '10px', flexWrap: 'wrap' } },
+              NumberField({
+                label: '最短片段（字）',
+                min: 3,
+                max: 20,
+                step: 1,
+                value: draft.values.echoMinClauseLength ?? 6,
+                disabled,
+                onChange: (value) => update('echoMinClauseLength', value),
+              }),
+              NumberField({
+                label: '相似度（0.5–1）',
+                min: 0.5,
+                max: 1,
+                step: 0.05,
+                value: draft.values.echoMinClauseSimilarity ?? 0.85,
+                disabled,
+                onChange: (value) => update('echoMinClauseSimilarity', value),
+              })))),
 
         draft.values.gameMode === 'horror-puzzle'
           ? h(Row, {
@@ -3394,18 +3755,24 @@ window.__ModuleLoader__.load({
           ? fieldList(
             h(Row, {
               label: '转写引擎',
-              inlineHint: asrEngine === 'deepseek-asr' ? asrDeepSeekHintId : undefined,
-              hintContent: asrEngine === 'deepseek-asr' ? [t('asrDeepSeekNote'), ' ', h('button', { key: 'check', type: 'button', className: 'fgc-link', onClick: goToEnvironmentCheck }, t('cloudRecognitionCheck'))] : undefined,
-              hint: asrEngine === 'deepseek-asr' ? t('asrDeepSeekNote') : '换引擎后要重新开关一次「盯屏」。'
-                + ASR_ENGINE_OPTIONS.filter(option => option.value !== 'deepseek-asr').map((option) => {
-                  const notes = ASR_ENGINE_NOTES[option.value]
-                  const detail = option.noteKey ? t(option.noteKey) : (notes ? notes.need + notes.advice : '')
-                  return asrEngineLabel(option) + '：' + detail
-                }).join('　'),
+              inlineHint: asrEngine === 'deepseek-asr' ? asrDeepSeekHintId : asrEngine === 'qwen-cloud' ? asrQwenCloudHintId : undefined,
+              hintContent: asrEngine === 'deepseek-asr'
+                ? [t('asrDeepSeekNote'), ' ', h('button', { key: 'check', type: 'button', className: 'fgc-link', onClick: goToEnvironmentCheck }, t('cloudRecognitionCheck'))]
+                : asrEngine === 'qwen-cloud'
+                  ? ['千问云 ASR：把已授权通道的短语音上传到千问AI平台（platform.qianwenai.com）；热词作为即时热词（vocabulary）随请求发送，命中同名专名。换引擎后要重新开关一次「盯屏」。', ' ', h('button', { key: 'check', type: 'button', className: 'fgc-link', onClick: goToEnvironmentCheck }, t('cloudRecognitionCheck'))]
+                  : undefined,
+              hint: asrEngine === 'deepseek-asr' ? t('asrDeepSeekNote') : asrEngine === 'qwen-cloud'
+                ? '千问云 ASR：已授权通道的短语音上传到千问AI平台；热词作为即时热词发送。换引擎后要重新开关一次「盯屏」。'
+                : '换引擎后要重新开关一次「盯屏」。'
+                  + ASR_ENGINE_OPTIONS.filter(option => option.value !== 'deepseek-asr' && option.value !== 'qwen-cloud').map((option) => {
+                    const notes = ASR_ENGINE_NOTES[option.value]
+                    const detail = option.noteKey ? t(option.noteKey) : (notes ? notes.need + notes.advice : '')
+                    return asrEngineLabel(option) + '：' + detail
+                  }).join('　'),
             },
               h('select', {
                 value: asrEngine,
-                'aria-describedby': asrEngine === 'deepseek-asr' ? asrDeepSeekHintId : undefined,
+                'aria-describedby': asrEngine === 'deepseek-asr' ? asrDeepSeekHintId : asrEngine === 'qwen-cloud' ? asrQwenCloudHintId : undefined,
                 disabled,
                 onChange: (event) => update('asrEngine', event.target.value),
                 style: inputStyle(disabled),
@@ -3505,7 +3872,71 @@ window.__ModuleLoader__.load({
                 }))
               : null,
 
-            asrEngine !== 'deepseek-asr' ? h(Row, {
+            qwenCloudAsr
+              ? h(Row, { label: 'API 地址（千问云）', hint: '千问AI平台（platform.qianwenai.com）的 MaaS 接口地址，必须 https；默认 https://maas.qianwenaiapi.com/api/v1。平台控制台给出不同的 base_url 时按平台的填。只有你在「声音与转写」里勾选了某通道的远端 ASR 授权，该通道的短语音才会上传。' },
+                h('input', {
+                  type: 'text',
+                  value: String(draft.values.asrQwenCloudBaseUrl || ''),
+                  placeholder: 'https://maas.qianwenaiapi.com/api/v1',
+                  disabled,
+                  onChange: (event) => update('asrQwenCloudBaseUrl', event.target.value),
+                  style: inputStyle(disabled),
+                }))
+              : null,
+
+            qwenCloudAsr
+              ? h(Row, { label: 'API Key（千问云）', hint: '千问AI平台 API Key（platform.qianwenai.com → 控制台 → API Key）保存在 DSH 凭据库里（引用名 ' + qwenKeyRef + '），不写插件配置、不写日志、不传给 Python 侧车。留空表示尚未配置；环境变量 DASHSCOPE_API_KEY / .env 仍作为兜底。旧版本写在插件配置里的明文 Key 会在插件启动迁移或下一次保存/清除时被清掉。' },
+                h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+                    h('input', {
+                      type: 'password',
+                      autoComplete: 'off',
+                      value: String(qwenKeyInput || ''),
+                      placeholder: qwenKeyStatus.stored
+                        ? '已保存在 DSH 凭据库；粘贴新 Key 可替换'
+                        : '粘贴平台 API Key（保存后写入 DSH 凭据库）',
+                      disabled: disabled || qwenKeyBusy,
+                      onChange: (event) => setQwenKeyInput(event.target.value),
+                      style: inputStyle(disabled || qwenKeyBusy),
+                    }),
+                    h('button', {
+                      type: 'button',
+                      className: 'fgc-link',
+                      disabled: disabled || qwenKeyBusy,
+                      onClick: saveQwenCloudKey,
+                    }, '保存到 DSH 凭据库'),
+                    qwenKeyStatus.stored
+                      ? h('button', {
+                        type: 'button',
+                        className: 'fgc-link',
+                        disabled: disabled || qwenKeyBusy,
+                        onClick: clearQwenCloudKey,
+                      }, '清除已保存 Key')
+                      : null),
+                  h('p', { className: 'fgc-note' }, qwenKeyBusy
+                    ? '正在写入 DSH 凭据库…'
+                    : qwenKeyStatus.stored
+                      ? '当前来源：DSH 凭据库（' + qwenKeyRef + '）'
+                      : qwenKeyStatus.source === 'environment'
+                        ? '当前来源：环境变量 / .env（尚未写入凭据库）'
+                        : qwenKeyStatus.configured
+                          ? '当前来源：旧版插件配置中的明文 Key（建议重新保存到凭据库）'
+                          : '当前未配置 Key')))
+              : null,
+
+            qwenCloudAsr
+              ? h(Row, { label: '模型（千问云）', hint: '默认 qwen-audio-3.1-asr-flash；同系列 qwen-audio-3.0-asr-flash 也支持即时热词。filetrans/streaming/message、Fun-ASR、Paraformer 用异步任务或不同协议，本引擎未接入。改动下一次识别即生效。' },
+                h('input', {
+                  type: 'text',
+                  value: String(draft.values.asrQwenCloudModel || ''),
+                  placeholder: 'qwen-audio-3.1-asr-flash',
+                  disabled,
+                  onChange: (event) => update('asrQwenCloudModel', event.target.value),
+                  style: inputStyle(disabled),
+                }))
+              : null,
+
+            asrEngine !== 'deepseek-asr' && !qwenCloudAsr ? h(Row, {
               label: '语言',
               hint: qwenAsr ? t('asrQwenLanguageHint') : asrEngine === 'dsh-speech'
                 ? 'dsh-speech 只认 auto / zh / en / yue / ja / ko，其他值会退回 auto；它不做翻译，日语台词请填 ja。'
@@ -3531,7 +3962,9 @@ window.__ModuleLoader__.load({
         asrEnabled
           ? fieldList(
             hotwordAsr
-              ? h(Row, { label: '热词', hint: qwenAsr ? t('asrQwenHotwordsHint') : '角色名和专有名词，逗号分隔。填了会被当成转写的初始提示，人名最不容易听错；也是自动记人物的线索。最多 20 个，每个至少 2 个字。（dsh-speech 不支持热词）' },
+              ? h(Row, { label: '热词', hint: qwenCloudAsr
+                ? '热词会作为千问云 ASR 的即时热词（vocabulary，权重 4）随每次识别请求发送，专名同音字最容易在这类场景里被纠正；也是自动记人物的线索。最多 20 个，每个至少 2 个字。'
+                : qwenAsr ? t('asrQwenHotwordsHint') : '角色名和专有名词，逗号分隔。填了会被当成转写的初始提示，人名最不容易听错；也是自动记人物的线索。最多 20 个，每个至少 2 个字。（dsh-speech 不支持热词）' },
                 h('input', {
                   type: 'text',
                   value: String(draft.values.asrHotwords || ''),
@@ -3549,6 +3982,16 @@ window.__ModuleLoader__.load({
                   checked: draft.values.asrHotwordsByVideo === true,
                   disabled,
                   onChange: (on) => update('asrHotwordsByVideo', on),
+                }))
+              : null,
+
+            hotwordAsr
+              ? h(Row, { label: '动态热词', hint: '开启后，模型每确认一个名字（屏幕上有名牌、原文或反复的称呼）就能把它追加到本局的热词表，并记下「听错→正确」的写法；下一句转写立即用新提示词。关着时热词表只能读、不能由模型写。' },
+                h(Toggle, {
+                  label: '允许模型自动追加本局热词',
+                  checked: draft.values.dynamicHotwords === true,
+                  disabled,
+                  onChange: (on) => update('dynamicHotwords', on),
                 }))
               : null,
 
@@ -3608,8 +4051,8 @@ window.__ModuleLoader__.load({
                 onChange: (on) => update('asrSounds', on),
               })),
 
-            asrEngine !== 'dsh-speech' && asrEngine !== 'deepseek-asr'
-              ? h(Row, { label: '编造过滤', hint: '转写引擎遇到音乐和噪声时可能凭空生成文字（水印、循环音节等）。打开后会过滤可疑转写；DSH 内置 SenseVoice 不经过此处过滤。' },
+            asrEngine !== 'dsh-speech' && asrEngine !== 'deepseek-asr' && !qwenCloudAsr
+              ? h(Row, { label: '编造过滤', hint: '转写引擎遇到音乐和噪声时可能凭空生成文字（水印、循环音节等）。打开后会过滤可疑转写；DSH 内置 SenseVoice 与云端引擎不经过此处过滤。' },
                 h(Toggle, {
                   label: '丢掉像是编出来的转写',
                   checked: draft.values.asrArtifactFilter !== false,
@@ -4046,7 +4489,15 @@ window.__ModuleLoader__.load({
                 style: inputStyle(disabled),
               })),
 
-            h(Row, { label: '显示时长（毫秒）', hint: '这句话在宠物头顶停留多久，默认 8000。' },
+            h(Row, { label: '裁切与排队交给桌宠（鱼你一起）', hint: '仅对「鱼你一起」有效。开启后由桌宠按自己的每段字数拆条并排队，关闭后恢复本地气泡设置。HUD 读数仍使用本地设置。' },
+              h(Toggle, {
+                label: '把拆条和排队都交给桌宠',
+                checked: draft.values.petDelegateToPet === true,
+                disabled,
+                onChange: (on) => update('petDelegateToPet', on),
+              })),
+
+            showLocalBubbles && h(Row, { label: '显示时长（毫秒）', hint: isFishWithU ? '本地队列发送气泡的最短间隔，至少 3000 毫秒；实际显示时长由鱼你一起决定。' : '这句话在宠物头顶停留多久，默认 8000。' },
               h('input', {
                 type: 'number',
                 min: 1000,
@@ -4058,7 +4509,7 @@ window.__ModuleLoader__.load({
                 style: inputStyle(disabled),
               })),
 
-            h(Row, { label: '气泡字数上限', hint: '一句话最多显示多少可见字符（16–28），超出按句子断点裁掉；陪看硬上限 28，解谜硬上限 32。' },
+            showLocalBubbles && h(Row, { label: '气泡字数上限', hint: '一句话最多显示多少可见字符（16–28），超出按句子断点裁掉；陪看硬上限 28，解谜硬上限 32。' },
               h('input', {
                 type: 'number',
                 min: 16,
@@ -4070,7 +4521,7 @@ window.__ModuleLoader__.load({
                 style: inputStyle(disabled),
               })),
 
-            h(Row, { label: '长回复拆条', hint: '只有一句话超过气泡上限时才按句拆成最多几条完整气泡；没到上限就一句话说完，逗号、引号都不算拆分点。0 = 退回旧行为（按句子断点裁掉）。' },
+            showLocalBubbles && h(Row, { label: '长回复拆条', hint: '只有一句话超过气泡上限时才按句拆成最多几条完整气泡；没到上限就一句话说完，逗号、引号都不算拆分点。0 = 退回旧行为（按句子断点裁掉）。' },
               h('input', {
                 type: 'number',
                 min: 0,
@@ -4082,20 +4533,19 @@ window.__ModuleLoader__.load({
                 style: inputStyle(disabled),
               })),
 
-            h(Row, { label: '裁切与排队交给桌宠（鱼你一起）', hint: '打开后整段回复原样交给鱼你一起：由她按自己的「每段字数」拆条、用自己的气泡队列排队，肥鱼实况这边不再裁字、也不再排本地队列。提示词/角色泄漏仍然会被拦掉（那不是裁切，是这句话不该出现）。只对「鱼你一起」有效；dsh-pet / webhook 没有拆条能力，仍按本地预算处理。' },
-              h(Toggle, {
-                label: '把拆条和排队都交给桌宠',
-                checked: draft.values.petDelegateToPet === true,
-                disabled,
-                onChange: (on) => update('petDelegateToPet', on),
-              })),
+            h(Row, { fieldId: 'petDeliveryMode', label: t('petDeliveryMode'), hint: t('petDeliveryHint') },
+              h('div', { role: 'radiogroup', 'aria-label': t('petDeliveryMode'), style: { display: 'inline-flex', gap: '6px', flexWrap: 'wrap' } },
+                renderModeButtons([
+                  { value: false, label: t('petDeliveryAll') },
+                  { value: true, label: t('petDeliveryMarked') },
+                ], { value: markedOnly, disabled, onChange: selectPetDelivery }))),
 
-            h(Row, { label: '只发有料的', hint: '打开后，只有模型以 🐟 开头标记的回复才会进气泡；「无」和普通闲聊都不发。' },
+            h(Row, { fieldId: 'petActionTags', label: t('petActionTags'), hint: t('petActionTagsHint') },
               h(Toggle, {
-                label: '只播报值得说的',
-                checked: draft.values.petOnlyMarked !== false,
+                label: t('petActionTagsToggle'),
+                checked: draft.values.petAnimations !== false,
                 disabled,
-                onChange: (on) => update('petOnlyMarked', on),
+                onChange: (on) => update('petAnimations', on),
               })),
 
             h(Row, { label: '念出来', hint: '让桌宠用自己的语音通道把这句话读出来（dsh-pet / 独立桌宠支持，会占用一点音色合成时间）；鱼你一起按它自己的「声音」设置念，这里的开关不影响它。' },
@@ -4106,13 +4556,13 @@ window.__ModuleLoader__.load({
                 onChange: (on) => update('petSpeak', on),
               })),
 
-            h(Row, { label: '聊天回复也上桌宠', hint: '你在陪看时直接打字问的问题，回复也会显示在桌宠气泡里（长回复取前一两句完整的话，Markdown 会去掉；「念出来」开着就一起读）。默认开。' },
+            markedOnly ? h(Row, { label: '聊天回复也上桌宠', hint: t('petChatHint') },
               h(Toggle, {
                 label: '把聊天回复也放到桌宠',
                 checked: draft.values.petChatReplyEnabled !== false,
                 disabled,
                 onChange: (on) => update('petChatReplyEnabled', on),
-              })),
+              })) : null,
 
             h(Row, { label: '人味（实验）', hint: '给 🐟 气泡的正文加一个没用的语气字（啊 / 啦 / 嘛 / 的），像真人说话那样松一点。只加字，不改内容、不碰数字与引号；谜题句、事实句和恐怖/告别场景一律不动；加上去会超字数就整句放弃。同一个节拍永远得到同一句。默认关。' },
               h(Toggle, {
@@ -4154,6 +4604,7 @@ window.__ModuleLoader__.load({
 
             h(Row, { label: '吐槽模式', hint: '按台词：有对白才吐槽；按玩法事实：只对 HUD 中确认的事件开口，替代普通画面唤醒；关闭只停独立吐槽。' },
               h('select', {
+                'aria-label': '吐槽模式',
                 value: ['lines', 'facts'].includes(draft.values.banterMode) ? draft.values.banterMode : 'off',
                 disabled,
                 onChange: (event) => update('banterMode', event.target.value),
@@ -4162,7 +4613,11 @@ window.__ModuleLoader__.load({
                 { value: 'off', label: '关闭' },
                 { value: 'lines', label: '按台词吐槽' },
                 { value: 'facts', label: '按玩法事实（试验）' },
-              ].map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
+              ].map((option) => h('option', { key: option.value, value: option.value }, option.label))),
+              draft.values.shadowMode === true ? h('button', {
+                type: 'button', className: 'fgc-link',
+                onClick: () => setLocation({ page: '提醒', query: '', target: '全局影子运行' }),
+              }, t('banterShadowNotice')) : null),
 
             draft.values.banterMode === 'facts' ? fieldList(
               h(Row, { label: 'HUD 区域', hint: '框住波次、目标或结算文字。玩法事实识别需要窗口采集、文字识别和主动提醒。' },
@@ -4266,14 +4721,6 @@ window.__ModuleLoader__.load({
                   : null)
               : null,
 
-            h(Row, { label: '配合动作', hint: '让我在句尾加（吓）（困）（吃）（乐）（尬）（疑）：dsh-pet 播对应动作，独立桌宠转成对应表情；鱼你一起的情绪及身体指令由「脚本」单独控制。回「无」时 dsh-pet 偶尔也会自己思考或张望。' },
-              h(Toggle, {
-                label: '让桌宠配合动作',
-                checked: draft.values.petAnimations !== false,
-                disabled,
-                onChange: (on) => update('petAnimations', on),
-              })),
-
             h(Row, { label: '附带画面', hint: '默认关：你本来就看着那一帧，气泡再贴一张只是重复。想让它带图时再打开。' },
               h(Toggle, {
                 label: '气泡里带上当前画面',
@@ -4320,13 +4767,6 @@ window.__ModuleLoader__.load({
                       checked: draft.values.fishWithUTone === true,
                       disabled: disabled || draft.values.fishWithUScript === false,
                       onChange: (on) => update('fishWithUTone', on),
-                    })),
-                  h(Row, { label: '严格动作标签', hint: '开启后，自动陪看回复须以 🐟 开头才上桌宠；句尾的动作标签只决定她配哪个动作，缺标签照样播报（2026-12-10 起不再因为缺标签留在聊天）。不影响解谜提示、聊天镜像和固定惊吓台词。独立于「只发有料的」和「脚本」。' },
-                    h(Toggle, {
-                      label: '自动播报只收 🐟 开头的句子',
-                      checked: draft.values.fishWithURequireTag === true,
-                      disabled,
-                      onChange: (on) => update('fishWithURequireTag', on),
                     })),
                   h(Row, { label: '连接与测试', hint: '鱼你一起和本插件跑在同一个 DSH 进程里，不用填端口或令牌；这里只看它有没有加载、窗口有没有就绪，也可以发一条测试气泡。没加载时先去「插件」里启用 dsh-fish-withu。' },
                     h(FishWithUPanel, null)))
@@ -4457,8 +4897,11 @@ window.__ModuleLoader__.load({
       if (next.asrComputeType === undefined) next.asrComputeType = 'int8_float16'
       if (next.asrLanguage === undefined) next.asrLanguage = 'zh'
       if (next.asrApiUrl === undefined) next.asrApiUrl = ''
+      if (next.asrQwenCloudBaseUrl === undefined) next.asrQwenCloudBaseUrl = 'https://maas.qianwenaiapi.com/api/v1'
+      if (next.asrQwenCloudModel === undefined) next.asrQwenCloudModel = 'qwen-audio-3.1-asr-flash'
       if (next.asrHotwords === undefined) next.asrHotwords = ''
       if (next.asrHotwordsByVideo === undefined) next.asrHotwordsByVideo = false
+      if (next.dynamicHotwords === undefined) next.dynamicHotwords = false
       if (!Number.isFinite(next.asrMinConfidence)) next.asrMinConfidence = 0.55
       if (!['silero', 'energy'].includes(next.asrVad)) next.asrVad = 'auto'
       if (!Number.isFinite(next.asrVadThreshold)) next.asrVadThreshold = -42
@@ -4521,6 +4964,21 @@ window.__ModuleLoader__.load({
       if (!Number.isFinite(next.actionWindowMs)) next.actionWindowMs = 3000
       if (!Number.isFinite(next.actionStrideMs)) next.actionStrideMs = 1000
       if (next.actionRetainDebugFrames === undefined) next.actionRetainDebugFrames = false
+      // 动作描述：默认全关，未改动的页面存回去等于没开。
+      if (next.actionCaption === undefined) next.actionCaption = 'off'
+      if (typeof next.actionCaptionModel !== 'string' || next.actionCaptionModel === '') next.actionCaptionModel = 'qwen3-vl:2b-instruct'
+      if (!Number.isFinite(next.actionCaptionMaxPer10Min)) next.actionCaptionMaxPer10Min = 6
+      if (!Number.isFinite(next.actionCaptionTimeoutMs)) next.actionCaptionTimeoutMs = 12000
+      if (!Number.isFinite(next.actionCaptionStripFrames)) next.actionCaptionStripFrames = 8
+      if (next.actionCaptionBackend === undefined) next.actionCaptionBackend = 'local'
+      if (typeof next.actionCaptionCloudUrl !== 'string') next.actionCaptionCloudUrl = ''
+      if (typeof next.actionCaptionCloudModel !== 'string') next.actionCaptionCloudModel = ''
+      if (typeof next.actionCaptionCloudKeyEnv !== 'string') next.actionCaptionCloudKeyEnv = ''
+      if (!Number.isFinite(next.actionCaptionCloudTimeoutMs)) next.actionCaptionCloudTimeoutMs = 15000
+      if (!Number.isFinite(next.actionCaptionCloudMaxPer10Min)) next.actionCaptionCloudMaxPer10Min = 6
+      if (next.actionCaptionCloudConsent === undefined) next.actionCaptionCloudConsent = false
+      if (next.actionCaptionCloudAllowUncropped === undefined) next.actionCaptionCloudAllowUncropped = false
+      if (next.actionCaptionLogText === undefined) next.actionCaptionLogText = false
       if (next.musicMode === undefined) next.musicMode = 'off'
       if (next.musicModel === undefined) next.musicModel = 'mert_v1_95m'
       if (!Number.isFinite(next.musicWindowMs)) next.musicWindowMs = 5000
@@ -4559,6 +5017,13 @@ window.__ModuleLoader__.load({
       if (!['15m', '30m', '60m'].includes(next.retentionPreset)) next.retentionPreset = 'custom'
       if (!Number.isFinite(next.keepOcrBands)) next.keepOcrBands = 6
       if (!Number.isFinite(next.ocrBatchSize)) next.ocrBatchSize = 3
+      // 读取范围：旧配置没有这三个键，默认仍是字幕条带 + 20 秒补扫 + 开启去重。
+      next.ocrFrameMode = ocrFrameModeValue(next.ocrFrameMode)
+      if (!Number.isFinite(next.ocrFrameSweepSec)) next.ocrFrameSweepSec = 20
+      if (next.ocrFrameDedupe === undefined) next.ocrFrameDedupe = true
+      // 整帧上云默认关；旧的页面没有这两个键，存回去也等于没开。
+      if (next.ocrFrameCloudConsent === undefined) next.ocrFrameCloudConsent = false
+      if (!Number.isFinite(next.ocrFrameCloudMaxPer10Min)) next.ocrFrameCloudMaxPer10Min = 6
       if (!Number.isFinite(next.muteAfter)) next.muteAfter = 3
       if (next.showMemorySettings === undefined) next.showMemorySettings = false
       if (next.wakeWithImage === undefined) next.wakeWithImage = true
@@ -4738,10 +5203,12 @@ window.__ModuleLoader__.load({
         if (key === 'asrQwenDevice') value = asrQwenDevice(value)
         if (key === 'asrQwenModelPath' || key === 'asrQwenPython') value = asrQwenPath(value)
         if (key === 'asrModel' || key === 'asrLanguage' || key === 'asrApiUrl') value = String(value ?? '')
+        if (key === 'asrQwenCloudBaseUrl' || key === 'asrQwenCloudModel') value = String(value ?? '').trim().slice(0, 256)
         if (key === 'asrDevice') value = value === 'cpu' ? 'cpu' : 'cuda'
         if (key === 'asrComputeType') value = String(value ?? 'int8_float16')
         if (key === 'asrHotwords') value = String(value ?? '').trim().slice(0, 400)
         if (key === 'asrHotwordsByVideo') value = value === true
+        if (key === 'dynamicHotwords') value = value === true
         if (key === 'asrMinConfidence') value = clamp(Number(value), 0, 1, 0.55)
         if (key === 'asrVad') value = ['silero', 'energy'].includes(value) ? value : 'auto'
         if (key === 'asrVadThreshold') value = clamp(Number(value), -80, 0, -42)
@@ -4780,6 +5247,11 @@ window.__ModuleLoader__.load({
         if (key === 'retentionPreset') value = retentionPresetValue(value)
         if (key === 'keepOcrBands') value = clamp(Number(value), 2, 12, 6)
         if (key === 'ocrBatchSize') value = clamp(Number(value), 1, 6, 3)
+        if (key === 'ocrFrameMode') value = ocrFrameModeValue(value)
+        if (key === 'ocrFrameSweepSec') value = clamp(Number(value), 0, 300, 20)
+        if (key === 'ocrFrameDedupe') value = value !== false
+        if (key === 'ocrFrameCloudConsent') value = value === true
+        if (key === 'ocrFrameCloudMaxPer10Min') value = clamp(Number(value), 0, 60, 6)
         if (key === 'muteAfter') value = clamp(Number(value), 2, 20, 3)
         if (key === 'showMemorySettings') value = value === true
         if (key === 'wakeWithImage') value = value !== false

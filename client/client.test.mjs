@@ -159,6 +159,7 @@ let audioDeviceFixture = {
   routing: { line: '游戏=关闭 · 桌面=loopback' },
 }
 let audioLevelFixture = { running: false }
+const qwenKeyCalls = []
 globalThis.fetch = async (url, options) => {
   const target = String(url)
   if (target.includes('/dsh-game-companion/audio-devices')) {
@@ -181,6 +182,20 @@ globalThis.fetch = async (url, options) => {
         { title: 'Rusty Lake: Roots', process: 'RustyLake.exe', width: 1280, height: 720 },
         { title: 'The Room (2020)', process: 'TheRoom.exe', width: 1280, height: 720 },
       ], wgc: wgcFixture }),
+    }
+  }
+  if (String(url).includes('/dsh-game-companion/qwen-key')) {
+    const body = JSON.parse(String(options && options.body ? options.body : '{}'))
+    qwenKeyCalls.push(body)
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        action: body.action,
+        configured: body.action === 'save',
+        source: body.action === 'save' ? 'file' : '',
+        plaintextCleared: body.action === 'save',
+      }),
     }
   }
   if (String(url).includes('/dsh-game-companion/wake-prompt')) {
@@ -231,7 +246,7 @@ console.log('registrations:', registrations.map(r => r.options.name + '#' + (r.o
 
 // ---------- mount the Plugins tab page ----------
 const tab = registrations.find(r => r.options.name === 'plugins.tab')
-const categories = ['常用设置', '画面与字幕', '声音与转写', '提醒与桌宠', '记忆与回看', '恐怖解谜', '环境自检']
+const categories = ['常用设置', '画面与字幕', '动作描述（实验）', '声音与转写', '提醒', '桌宠', '记忆与回看', '恐怖解谜', '环境自检']
 const tabTree = () => render(() => tab.component(), false)
 
 function button(page, label) {
@@ -373,7 +388,8 @@ if (!customShowsNumbers || !tierHidesNumbers || !tierShowsSummary || !backToCust
 
 // Use a field from each panel to distinguish mounted controls from persistent navigation.
 const panelFields = {
-  '画面与字幕': '采样间隔（毫秒）', '声音与转写': '把语音转成文字', '提醒与桌宠': '显示在哪',
+  '画面与字幕': '采样间隔（毫秒）', '声音与转写': '把语音转成文字', '动作描述（实验）': '动作描述总开关',
+  '提醒': '复用专用盯屏对话', '桌宠': '显示在哪',
   '记忆与回看': '启用语义去重与召回', '恐怖解谜': '开启恐怖解谜扩展', '环境自检': '开始检测',
 }
 for (const category of categories) {
@@ -391,7 +407,8 @@ accepted = {
   useCustomWakePrompt: false,
 }
 for (const listener of listeners) listener()
-openCategory('提醒与桌宠')
+button(openCategory('常用设置'), '全部提醒设置 →').props.onClick()
+assert.equal(button(tabTree(), '提醒').props['aria-current'], 'page')
 await new Promise((resolve) => setTimeout(resolve, 10))
 const wakeTree = tabTree()
 const buddyButton = find(wakeTree, 'button', '搭子')
@@ -431,7 +448,7 @@ accepted = { ...accepted, wakePromptPreset: undefined, useCustomWakePrompt: true
 for (const listener of listeners) listener()
 // Mount a fresh legacy profile: pending unsaved narrator edits from the
 // preceding check intentionally survive host revisions on the same mount.
-const legacyWakeTree = openCategory('提醒与桌宠', render(() => tab.component()))
+const legacyWakeTree = openCategory('提醒', render(() => tab.component()))
 const legacyEditor = findAll(legacyWakeTree, 'textarea').find(node => node.props && node.props.readOnly !== true)
 if (!legacyEditor) throw new Error('legacy custom wake prompt migration failed')
 
@@ -472,10 +489,148 @@ if (!collectText(asrOnTree).includes('转写引擎')) throw new Error('ASR card 
 const asrQualityText = collectText(asrOnTree).join('')
 if (!asrQualityText.includes('当前视频独立热词') || !asrQualityText.includes('转写置信度')) throw new Error('ASR quality controls missing')
 
+// 读取范围开关组：默认字幕条带；全域/变化区域才显示去重，变化区域才有补扫间隔。
+accepted = { ...accepted, ocrEngine: 'rapidocr' }
+for (const listener of listeners) listener()
+const rangeTree = openCategory('画面与字幕', render(() => tab.component()))
+checkbox(rangeTree, '读取画面文字').props.onChange({ target: { checked: true } })
+const frameBandTree = render(() => tab.component(), false)
+const readRange = findAll(frameBandTree, 'select').find(node => node.props && node.props['aria-label'] === '读取范围')
+if (!readRange) throw new Error('OCR read-range select missing')
+if (readRange.props.value !== 'band') throw new Error('read range must default to the subtitle band')
+if (!textIncludes(frameBandTree, '游戏画面全域') || !textIncludes(frameBandTree, '变化区域（省算力）')) throw new Error('read-range options missing')
+if (!textIncludes(frameBandTree, '一次读几帧')) throw new Error('band mode keeps the batch rows')
+readRange.props.onChange({ target: { value: 'change' } })
+const frameChangeTree = render(() => tab.component(), false)
+if (!textIncludes(frameChangeTree, '补扫间隔（秒）')) throw new Error('change mode must offer the sweep interval')
+if (!textIncludes(frameChangeTree, '按文字和位置去重')) throw new Error('frame modes must offer position de-duplication')
+if (textIncludes(frameChangeTree, '一次读几帧') || textIncludes(frameChangeTree, '对话带缓冲')) throw new Error('band batch rows must hide in frame modes')
+const changeRange = findAll(frameChangeTree, 'select').find(node => node.props && node.props['aria-label'] === '读取范围')
+changeRange.props.onChange({ target: { value: 'full' } })
+const frameFullTree = render(() => tab.component(), false)
+if (textIncludes(frameFullTree, '补扫间隔（秒）')) throw new Error('sweep interval is change-only')
+if (!textIncludes(frameFullTree, '按文字和位置去重')) throw new Error('full mode must offer position de-duplication')
+const fullRange = findAll(frameFullTree, 'select').find(node => node.props && node.props['aria-label'] === '读取范围')
+fullRange.props.onChange({ target: { value: 'band' } })
+render(() => tab.component(), false)
+console.log('CLIENT OCR READ RANGE OK')
+
+// 整帧上云：只有「游戏画面全域 + DeepSeek Flash」才出现同意开关，默认关；
+// 变化区域走云端会提示退回；撤销同意后回到字幕条带。
+accepted = { ...accepted, ocrEngine: 'deepseek-flash' }
+for (const listener of listeners) listener()
+const cloudRangeTree = openCategory('画面与字幕', render(() => tab.component()))
+const cloudRange = findAll(cloudRangeTree, 'select').find(node => node.props && node.props['aria-label'] === '读取范围')
+cloudRange.props.onChange({ target: { value: 'full' } })
+const cloudFullTree = render(() => tab.component(), false)
+if (!textIncludes(cloudFullTree, '允许整帧上云')) throw new Error('cloud full mode must offer the whole-frame consent switch')
+const consentBox = checkbox(cloudFullTree, '允许整帧上云（DeepSeek Flash）')
+if (consentBox.props.checked !== false) throw new Error('whole-frame upload must be opt-in')
+if (!textIncludes(cloudFullTree, '需要先勾选下方的「允许整帧上云」')) throw new Error('a consent reminder is shown while the switch is off')
+consentBox.props.onChange({ target: { checked: true } })
+const cloudConsentTree = render(() => tab.component(), false)
+if (!textIncludes(cloudConsentTree, '每 10 分钟整帧上云次数')) throw new Error('the cloud budget row appears once consent is on')
+const quotaInput = findAll(cloudConsentTree, 'input').find(node => node.props && node.props.type === 'number' && node.props.max === 60 && node.props.value === '6')
+if (!quotaInput) throw new Error('the cloud budget defaults to 6')
+const consentOff = checkbox(cloudConsentTree, '允许整帧上云（DeepSeek Flash）')
+consentOff.props.onChange({ target: { checked: false } })
+const cloudChangeTree = (() => {
+  const tree = openCategory('画面与字幕', render(() => tab.component()))
+  const select = findAll(tree, 'select').find(node => node.props && node.props['aria-label'] === '读取范围')
+  select.props.onChange({ target: { value: 'change' } })
+  return render(() => tab.component(), false)
+})()
+if (!textIncludes(cloudChangeTree, '变化区域需要本地 RapidOCR')) throw new Error('change mode must explain the cloud engine is unsupported')
+const backRange = findAll(cloudChangeTree, 'select').find(node => node.props && node.props['aria-label'] === '读取范围')
+backRange.props.onChange({ target: { value: 'band' } })
+accepted = { ...accepted, ocrEngine: 'rapidocr' }
+for (const listener of listeners) listener()
+openCategory('画面与字幕', render(() => tab.component()))
+console.log('CLIENT OCR CLOUD CONSENT OK')
+
+// 本地小米 OCR：游戏画面全域可用（画面不出本机，无需上云同意），但慢且只作上下文；
+// 变化区域仍提示需要本地 RapidOCR。
+accepted = { ...accepted, ocrEngine: 'xiaomi-ocr' }
+for (const listener of listeners) listener()
+const xiaomiRangeTree = openCategory('画面与字幕', render(() => tab.component()))
+const xiaomiRange = findAll(xiaomiRangeTree, 'select').find(node => node.props && node.props['aria-label'] === '读取范围')
+xiaomiRange.props.onChange({ target: { value: 'full' } })
+const xiaomiFullTree = render(() => tab.component(), false)
+if (!textIncludes(xiaomiFullTree, '本地小米 OCR 整帧：画面不出本机')) throw new Error('Xiaomi full mode must explain the local/slow trade-off')
+if (textIncludes(xiaomiFullTree, '该模式需要本地 RapidOCR')) throw new Error('Xiaomi full mode must not be presented as unsupported')
+const xiaomiRangeAgain = findAll(xiaomiFullTree, 'select').find(node => node.props && node.props['aria-label'] === '读取范围')
+xiaomiRangeAgain.props.onChange({ target: { value: 'change' } })
+const xiaomiChangeTree = render(() => tab.component(), false)
+if (!textIncludes(xiaomiChangeTree, '变化区域需要本地 RapidOCR')) throw new Error('Xiaomi change mode must explain the fallback')
+const xiaomiBack = findAll(xiaomiChangeTree, 'select').find(node => node.props && node.props['aria-label'] === '读取范围')
+xiaomiBack.props.onChange({ target: { value: 'band' } })
+accepted = { ...accepted, ocrEngine: 'rapidocr' }
+for (const listener of listeners) listener()
+openCategory('画面与字幕', render(() => tab.component()))
+console.log('CLIENT OCR XIAOMI FULL OK')
+
+// 千问云 ASR：地址/模型走插件配置；API Key 直接 POST 给 Host 存进 DSH 凭据库，
+// 不进入普通保存的草稿；热词以即时热词发送；语言交给云端自动检测。
+accepted = {
+  ...accepted,
+  asrEngine: 'qwen-cloud',
+  asrQwenCloudKeySet: true,
+  asrQwenCloudKeyStored: true,
+  asrQwenCloudKeySource: 'credential',
+  asrQwenCloudKeyRef: 'DASHSCOPE_API_KEY',
+}
+for (const listener of listeners) listener()
+const qwenCloudTree = openCategory('声音与转写', render(() => tab.component()))
+if (!textIncludes(qwenCloudTree, '千问云 ASR')) throw new Error('Qwen cloud ASR option missing')
+if (!textIncludes(qwenCloudTree, 'API 地址（千问云）')) throw new Error('Qwen cloud base URL row missing')
+if (!textIncludes(qwenCloudTree, 'API Key（千问云）')) throw new Error('Qwen cloud API-key row missing')
+if (!textIncludes(qwenCloudTree, '模型（千问云）')) throw new Error('Qwen cloud model row missing')
+if (!textIncludes(qwenCloudTree, '热词')) throw new Error('the hotword row must stay available for the cloud engine')
+if (textIncludes(qwenCloudTree, 'dsh-speech 只认 auto')) throw new Error('the language row must be hidden for the cloud engine')
+if (!textIncludes(qwenCloudTree, '当前来源：DSH 凭据库')) throw new Error('a stored key must say where it lives')
+const qwenKeyInput = findAll(qwenCloudTree, 'input').find(node => node.props && node.props.type === 'password')
+if (!qwenKeyInput) throw new Error('the Qwen API key must be a password field')
+if (qwenKeyInput.props.placeholder !== '已保存在 DSH 凭据库；粘贴新 Key 可替换') throw new Error('a stored key must show the replace hint')
+const qwenBase = findAll(qwenCloudTree, 'input').find(node => node.props && node.props.value === 'https://maas.qianwenaiapi.com/api/v1')
+if (!qwenBase) throw new Error('Qwen cloud base URL must default to the 千问AI平台 MaaS host')
+
+// 保存到凭据库：只发 POST，不产生普通配置写入。
+qwenKeyInput.props.onChange({ target: { value: 'sk-new-test-key' } })
+const qwenTypedTree = render(() => tab.component(), false)
+const saveKeyButton = find(qwenTypedTree, 'button', '保存到 DSH 凭据库')
+if (!saveKeyButton) throw new Error('the API-key row must offer a credential-store save button')
+await saveKeyButton.props.onClick()
+if (qwenKeyCalls.at(-1).action !== 'save' || qwenKeyCalls.at(-1).key !== 'sk-new-test-key') throw new Error('the key must be posted to the credential route')
+if (!textIncludes(render(() => tab.component(), false), '当前来源：DSH 凭据库')) throw new Error('the saved key must report the credential store')
+if (writes.some(ops => JSON.stringify(ops).includes('sk-new-test-key'))) throw new Error('the key must never enter a normal config write')
+
+// 清除已保存 Key：走同一个凭据路由的 clear 动作。
+const qwenStoredTree = render(() => tab.component(), false)
+const clearKeyButton = find(qwenStoredTree, 'button', '清除已保存 Key')
+if (!clearKeyButton) throw new Error('a stored key must offer a clear button')
+await clearKeyButton.props.onClick()
+if (qwenKeyCalls.at(-1).action !== 'clear') throw new Error('clear must call the credential route')
+if (!textIncludes(render(() => tab.component(), false), '当前未配置 Key')) throw new Error('cleared key must say it is unconfigured')
+
+accepted = { ...accepted, asrEngine: '', asrQwenCloudKeySet: false, asrQwenCloudKeyStored: false, asrQwenCloudKeySource: '' }
+for (const listener of listeners) listener()
+openCategory('常用设置', render(() => tab.component()))
+console.log('CLIENT QWEN CLOUD ASR OK')
+
 // 吐槽指令：宠物后端起用后才有这一组；开吐槽模式、再开自定义，指令框才出现。
 accepted = { ...accepted, petBackend: 'dsh-pet', banterMode: 'lines', useCustomBanterPrompt: false }
 for (const listener of listeners) listener()
-const banterTree = openCategory('提醒与桌宠')
+const banterTree = openCategory('桌宠')
+const shadowLink = '全局影子运行已开启，吐槽只记录、不播报。前往提醒设置 →'
+assert.ok(!textIncludes(banterTree, shadowLink))
+const beforeShadow = writes.length
+checkbox(openCategory('提醒'), '只记录，不发送').props.onChange({ target: { checked: true } })
+button(openCategory('桌宠'), shadowLink).props.onClick()
+assert.equal(button(tabTree(), '提醒').props['aria-current'], 'page')
+assert.equal(checkbox(tabTree(), '只记录，不发送').props.checked, true)
+assert.equal(writes.length, beforeShadow)
+checkbox(tabTree(), '只记录，不发送').props.onChange({ target: { checked: false } })
+openCategory('桌宠')
 const hasBanterToggle = collectText(banterTree).includes('使用自定义指令')
 const isBanterEditor = (node) => node.props.readOnly !== true
 const banterBoxHidden = findAll(banterTree, 'textarea').filter(isBanterEditor).length === 0
@@ -516,7 +671,7 @@ if (!openButton) throw new Error('open-memory button missing')
 if (openButtonOff) throw new Error('open-memory button should hide with memory off')
 
 accepted = { ...accepted, petBackend: 'dsh-pet', banterMode: 'facts', hudRect: '17,29,811,183', banterShadow: true, trustAudioSource: false }
-const factsTree = openCategory('提醒与桌宠', render(() => tab.component()))
+const factsTree = openCategory('桌宠', render(() => tab.component()))
 const factsLabels = collectText(factsTree)
 assert.ok(factsLabels.includes('影子验证'))
 const hudSummary = collectText(regionGroup(factsTree, 'HUD 区域')).join(' ')
@@ -532,13 +687,16 @@ assert.ok(collectText(routeTree).includes('音频通道'))
 assert.ok(!collectText(routeTree).includes('使用此音源作为素材'))
 // 2026-12-07 新增的可调项必须真的出现在页面上，并且保存时写回 Host。
 // 「节奏」只在按台词吐槽时出现，先切回该模式再断言。
-accepted = { ...accepted, banterMode: 'lines', memoryEnabled: true }
+accepted = { ...accepted, banterMode: 'lines', memoryEnabled: true, autoNotify: true, textWakeEnabled: true }
 for (const listener of listeners) listener()
 render(() => tab.component())
 for (const [category, labels] of Object.entries({
-  '提醒与桌宠': ['长回复拆条', '节奏'],
-  '记忆与回看': ['人物事实条数'],
-  '声音与转写': ['音频通道', '游戏音频', '桌面音频', '玩家麦克风'],
+  // 唤醒密度的主旋钮（分数/间隔/条数/静默）必须能直接看到，不能只藏在高级项里。
+  '桌宠': ['长回复拆条', '节奏'],
+  '提醒': ['文本唤醒的节奏', '最低分（20–100）', '间隔（秒）', '每 10 分钟（条）', '画面唤醒后静默（秒）',
+    '疑问（分）', '惊恐（分）', '自问自答（分）', '允许插队', '最小间隔（秒）', '这类事件的门槛（分）'],
+  '记忆与回看': ['人物事实条数', '静默整理（实验）', '记忆整理（实验）'],
+  '声音与转写': ['音频通道', '游戏音频', '桌面音频', '玩家麦克风', '音乐描述支路（实验）', '最短片段（字）', '相似度（0.5–1）'],
   '画面与字幕': ['局部突变也唤醒', '面积变化也唤醒', '小 VLM 描述'],
 })) {
   const tuningTree = openCategory(category)
@@ -557,6 +715,26 @@ const visionOps = writes[beforeVisionSave] || []
 console.log('tuning save ops:', JSON.stringify(visionOps.map((op) => [op.path[0], op.value])))
 if (!visionOps.some((op) => op.path[0] === 'visionVlm' && op.value === true)) {
   throw new Error('vision toggle did not persist')
+}
+// 动态热词：只在支持热词的转写引擎下出现，且保存时真的写回 Host。
+accepted = { ...accepted, asrEngine: 'faster-whisper', dynamicHotwords: false }
+for (const listener of listeners) listener()
+render(() => tab.component())
+const hotwordTree = openCategory('声音与转写')
+assert.ok(textIncludes(hotwordTree, '动态热词'), 'dynamic hotword row missing with faster-whisper')
+const dynamicToggle = findAll(tabTree(), 'label').find((node) => collectText(node).includes('允许模型自动追加本局热词'))
+if (!dynamicToggle) throw new Error('dynamic hotword toggle missing')
+findAll(dynamicToggle, 'input')[0].props.onChange({ target: { checked: true } })
+const dynamicTree = render(() => tab.component(), false)
+const dynamicSave = find(dynamicTree, 'button', '保存')
+if (!dynamicSave || dynamicSave.props.disabled) throw new Error('enabling dynamic hotwords must count as a change')
+const beforeDynamicSave = writes.length
+await dynamicSave.props.onClick()
+await new Promise((resolve) => setTimeout(resolve, 10))
+const dynamicOps = writes[beforeDynamicSave] || []
+console.log('dynamic hotword save ops:', JSON.stringify(dynamicOps.map((op) => [op.path[0], op.value])))
+if (!dynamicOps.some((op) => op.path[0] === 'dynamicHotwords' && op.value === true)) {
+  throw new Error('dynamic hotword toggle did not persist')
 }
 console.log('CLIENT TUNING OK')
 
@@ -668,7 +846,7 @@ wgcFixture = { backend: 'wgc', available: false, code: 'helper_missing', reason:
 accepted = { captureMode: 'screen', windowTitle: '', processName: 'msedge', petBackend: 'off' }
 for (const listener of listeners) listener()
 render(() => tab.component())
-const petTree = openCategory('提醒与桌宠')
+const petTree = openCategory('桌宠')
 const petSelect = findAll(petTree, 'select').find((node) => collectText(node).includes('独立桌宠（standalone-pet）'))
 if (!petSelect) throw new Error('standalone pet backend option missing')
 const petOptionValues = (petSelect.children || [])
@@ -727,36 +905,28 @@ function searchFor(query) {
 }
 assert.equal(button(tabTree(), '保存').props.disabled, true, 'legacy profile starts with a clean draft')
 const writesBeforeSearch = writes.length
+assert.ok(textIncludes(button(searchFor('记忆整理'), '记忆整理（实验）'), '记忆与回看 / 后台整理'))
+assert.ok(textIncludes(button(searchFor('实际发送的提示词'), '实际发送的提示词'), '提醒 / 回复风格 / 提示词预览'))
+const petOff = openCategory('桌宠')
+assert.deepEqual(findAll(petOff, 'h4').flatMap(node => collectText(node)), ['桌宠连接'])
 const hotwordResults = searchFor('热词')
 assert.notEqual(button(hotwordResults, '热词'), button(hotwordResults, '按视频保存热词'))
 const tokenResults = searchFor('配对令牌')
 const tokenResult = button(tokenResults, '配对令牌')
-assert.ok(textIncludes(tokenResult, '提醒与桌宠') && textIncludes(tokenResult, '独立桌宠'))
+assert.ok(textIncludes(tokenResult, '桌宠') && textIncludes(tokenResult, '独立桌宠'))
 tokenResult.props.onClick()
 const tokenDestination = tabTree()
-assert.equal(button(tokenDestination, '提醒与桌宠').props['aria-current'], 'page')
+assert.equal(button(tokenDestination, '桌宠').props['aria-current'], 'page')
 assert.ok(textIncludes(tokenDestination, '配对令牌'))
 assert.ok(textIncludes(tokenDestination, '独立桌宠'))
 assert.ok(findAll(tokenDestination, 'input').every((item) => item.props.type !== 'password'))
-const strictResult = button(searchFor('严格动作标签'), '严格动作标签')
-assert.ok(textIncludes(strictResult, '提醒与桌宠') && textIncludes(strictResult, '鱼你一起'))
-strictResult.props.onClick()
-const strictDestination = tabTree()
-assert.ok(textIncludes(strictDestination, '严格动作标签'))
-accepted = { ...accepted, petBackend: 'fish-withu' }
-render(() => tab.component())
-const fishPage = openCategory('提醒与桌宠')
-const fishSelect = findAll(fishPage, 'select').find((node) => (node.children || []).some((option) => option?.props?.value === 'fish-withu'))
-assert.ok(fishSelect)
-fishSelect.props.onChange({ target: { value: 'fish-withu' } })
-const fishSettings = tabTree()
-assert.ok(textIncludes(fishSettings, '严格动作标签'))
-const strictToggle = checkbox(fishSettings, '自动播报只收 🐟 开头的句子')
-assert.equal(strictToggle.props.checked, false)
-strictToggle.props.onChange({ target: { checked: true } })
-assert.equal(checkbox(tabTree(), '自动播报只收 🐟 开头的句子').props.checked, true)
-accepted = { ...accepted, petBackend: 'off' }
-render(() => tab.component())
+for (const query of ['无话不谈', '只播有料', '只发有料的', '严格动作标签', '加动作标签', '配合动作']) {
+  const target = ['加动作标签', '配合动作'].includes(query) ? '加动作标签' : '自动播报模式'
+  const result = button(searchFor(query), target)
+  assert.ok(textIncludes(result, '桌宠 / 播报内容') && textIncludes(result, '选择一个桌宠后端。'))
+  result.props.onClick()
+  assert.ok(textIncludes(tabTree(), `${target} · 选择一个桌宠后端。`))
+}
 const samplingResults = searchFor('采样间隔')
 button(samplingResults, '采样间隔（毫秒）').props.onClick()
 assert.equal(button(tabTree(), '画面与字幕').props['aria-current'], 'page')
@@ -780,7 +950,7 @@ function editAcrossCategories() {
   checkbox(common, '读取画面文字').props.onChange({ target: { checked: false } })
   gapSeconds(tabTree()).props.onChange({ target: { value: '12' } })
   assert.equal(checkbox(openCategory('画面与字幕'), '读取画面文字').props.checked, false)
-  assert.equal(gapSeconds(openCategory('提醒与桌宠')).props.value, '12')
+  assert.equal(gapSeconds(openCategory('提醒')).props.value, '12')
   checkbox(openCategory('声音与转写'), '把语音转成文字').props.onChange({ target: { checked: true } })
   asrEngineSelect(tabTree()).props.onChange({ target: { value: 'dsh-speech' } })
   const other = openCategory('记忆与回看')
@@ -811,12 +981,100 @@ assert.equal(asrEngineSelect(openCategory('声音与转写')).props.value, 'dsh-
 assert.equal(button(tabTree(), '保存').props.disabled, true)
 console.log('CLIENT FIELD SEARCH AND SHARED DRAFT OK')
 
+function checkDelivery(page, marked) {
+  assert.equal(collectText(page).includes('聊天回复也上桌宠'), marked)
+  assert.equal(collectText(page).includes('把聊天回复也放到桌宠'), marked)
+  const group = namedElement(page, 'div', '自动播报模式')
+  assert.equal(group.props.role, 'radiogroup')
+  assert.deepEqual(findAll(group, 'button').map(item => [collectText(item)[0], item.props.role, item.props['aria-checked']]), [
+    ['无话不谈', 'radio', !marked], ['只播有料', 'radio', marked],
+  ])
+}
+for (const [petBackend, petDelegateToPet, banterMode, visible] of [
+  ['fish-withu', true, 'lines', false],
+  ['fish-withu', false, 'lines', true],
+  ['fish-withu', true, 'facts', true],
+  ['dsh-pet', true, 'lines', true],
+  ['webhook', true, 'lines', true],
+  ['standalone', true, 'lines', true],
+]) {
+  accepted = { petBackend, petDelegateToPet, banterMode }
+  render(() => tab.component())
+  const text = collectText(openCategory('桌宠'))
+  for (const label of ['显示时长（毫秒）', '气泡字数上限', '长回复拆条']) {
+    assert.equal(text.includes(label), visible, `${petBackend}/${petDelegateToPet}/${banterMode}: ${label}`)
+  }
+  if (petBackend === 'fish-withu') assert.ok(text.includes('裁切与排队交给桌宠（鱼你一起）'))
+}
+const legacyFish = { petBackend: 'fish-withu', petOnlyMarked: false, fishWithURequireTag: true }
+for (const [profile, marked] of [
+  [{ petBackend: 'fish-withu' }, true],
+  [{ ...legacyFish, fishWithURequireTag: false }, false],
+  [{ ...legacyFish, petOnlyMarked: true, fishWithURequireTag: false }, true],
+  [{ ...legacyFish, petOnlyMarked: true }, true],
+  [{ ...legacyFish, petBackend: 'dsh-pet' }, false],
+  [legacyFish, true],
+]) {
+  accepted = profile
+  render(() => tab.component())
+  const page = openCategory('桌宠')
+  checkDelivery(page, marked)
+  assert.equal(button(page, '保存').props.disabled, true)
+  for (const old of ['严格动作标签', '只发有料的', '配合动作']) assert.ok(!collectText(page).includes(old))
+}
+const actionLabel = '让模型在句尾加动作标签'
+const beforePetEdits = writes.length
+button(tabTree(), '无话不谈').props.onClick()
+checkDelivery(tabTree(), false)
+assert.equal(checkbox(tabTree(), actionLabel).props.checked, true)
+checkbox(tabTree(), actionLabel).props.onChange({ target: { checked: false } })
+button(openCategory('提醒'), '撤销修改').props.onClick()
+checkDelivery(openCategory('桌宠'), true)
+assert.equal(checkbox(tabTree(), actionLabel).props.checked, true)
+assert.equal(writes.length, beforePetEdits)
+
+// Only an explicit mode choice retires a true legacy flag, even on reselect.
+checkbox(tabTree(), actionLabel).props.onChange({ target: { checked: false } })
+checkDelivery(tabTree(), true)
+assert.equal(checkbox(tabTree(), '让鱼你一起按脚本演').props.checked, true)
+assert.equal(checkbox(tabTree(), '把聊天回复也放到桌宠').props.checked, true)
+await button(openCategory('提醒'), '保存').props.onClick()
+assert.deepEqual(writes.slice(beforePetEdits), [[{ op: 'set', path: ['petAnimations'], value: false }]])
+button(openCategory('桌宠'), '只播有料').props.onClick()
+await button(openCategory('常用设置'), '保存').props.onClick()
+assert.deepEqual(writes.slice(beforePetEdits + 1), [[
+  { op: 'set', path: ['petOnlyMarked'], value: true },
+  { op: 'set', path: ['fishWithURequireTag'], value: false },
+]])
+assert.equal(checkbox(openCategory('桌宠'), actionLabel).props.checked, false)
+button(tabTree(), '无话不谈').props.onClick()
+await button(openCategory('提醒'), '保存').props.onClick()
+assert.deepEqual(writes.slice(beforePetEdits + 2), [[{ op: 'set', path: ['petOnlyMarked'], value: false }]])
+render(() => tab.component())
+checkDelivery(openCategory('桌宠'), false)
+const chatToggle = '把聊天回复也放到桌宠'
+const chatResult = button(searchFor('聊天回复也上桌宠'), '聊天回复也上桌宠')
+assert.ok(textIncludes(chatResult, '「无话不谈」已包含聊天回复'))
+chatResult.props.onClick()
+assert.ok(textIncludes(tabTree(), '「无话不谈」已包含聊天回复'))
+button(tabTree(), '只播有料').props.onClick()
+checkbox(tabTree(), chatToggle).props.onChange({ target: { checked: false } })
+await button(tabTree(), '保存').props.onClick()
+button(tabTree(), '无话不谈').props.onClick()
+checkDelivery(tabTree(), false)
+await button(tabTree(), '保存').props.onClick()
+assert.deepEqual(writes.at(-1), [{ op: 'set', path: ['petOnlyMarked'], value: false }])
+openCategory('桌宠', render(() => tab.component()))
+button(tabTree(), '只播有料').props.onClick()
+assert.equal(checkbox(tabTree(), chatToggle).props.checked, false)
+console.log('CLIENT PET DELIVERY AND LEGACY DRAFT OK')
+
 accepted = { captureMode: 'screen', changeThreshold: 0.03, petBackend: 'dsh-pet', banterMode: 'lines' }
 render(() => tab.component())
 const sensitivity = findAll(openCategory('画面与字幕'), 'input').find(node => node.props.min === 0.1 && node.props.max === 100)
 assert.equal(sensitivity.props.value, '3')
 sensitivity.props.onChange({ target: { value: '4.5' } })
-checkbox(openCategory('提醒与桌宠'), '使用自定义指令').props.onChange({ target: { checked: true } })
+checkbox(openCategory('桌宠'), '使用自定义指令').props.onChange({ target: { checked: true } })
 assert.ok(collectText(tabTree()).includes('吐槽指令'))
 await button(tabTree(), '保存').props.onClick()
 assert.deepEqual(writes.at(-1), [
@@ -898,7 +1156,7 @@ writable = false
 render(() => tab.component())
 for (const [category, labels] of [
   ['画面与字幕', ['手动裁剪区域']],
-  ['提醒与桌宠', ['HUD 区域']], ['恐怖解谜', [clueLabel]],
+  ['桌宠', ['HUD 区域']], ['恐怖解谜', [clueLabel]],
 ]) {
   const readOnly = openCategory(category)
   for (const label of labels) {
@@ -1276,8 +1534,8 @@ assert.ok(textIncludes(tabTree(), '音频配置有未保存的修改'))
 await saveAudio()
 assert.deepEqual(writes.at(-1).map(op => op.path), [['audioChannels']])
 const savedRoutes = () => JSON.parse(accepted.audioChannels)
-assert.deepEqual(savedRoutes()[0], { channel: 'game', source: '7', deviceName: 'Game Cable', enabled: true, confirmed: true, allowCloud: true })
-assert.deepEqual(savedRoutes()[1], { channel: 'desktop', source: 'loopback', enabled: true, allowCloud: false })
+assert.deepEqual(savedRoutes()[0], { channel: 'game', source: '7', deviceName: 'Game Cable', enabled: true, confirmed: true, allowCloud: true, story: true })
+assert.deepEqual(savedRoutes()[1], { channel: 'desktop', source: 'loopback', enabled: true, allowCloud: false, story: false })
 assert.equal(savedRoutes()[2].enabled, false)
 tabTree() // Run the post-save device refresh effect before awaiting its response.
 await new Promise(resolve => setImmediate(resolve))
@@ -1347,11 +1605,11 @@ const consentNote = find(tabTree(), 'span', '确认和远端授权随盯屏目�
 assert.deepEqual(windowConfirm().props['aria-describedby'].split(' '), [scopeNote.props.id, consentNote.props.id])
 assert.equal(gameAudioConsent().props['aria-describedby'], consentNote.props.id)
 await saveAudio()
-assert.deepEqual(savedRoutes()[0], { channel: 'game', source: 'window', enabled: true, confirmed: false, allowCloud: false })
+assert.deepEqual(savedRoutes()[0], { channel: 'game', source: 'window', enabled: true, confirmed: false, allowCloud: false, story: true })
 tickBox(windowConfirm(), true)
 tickBox(gameAudioConsent(), true)
 await saveAudio()
-assert.deepEqual(savedRoutes()[0], { channel: 'game', source: 'window', enabled: true, confirmed: true, allowCloud: true })
+assert.deepEqual(savedRoutes()[0], { channel: 'game', source: 'window', enabled: true, confirmed: true, allowCloud: true, story: true })
 
 // A failed endpoint/device enumeration cannot hide the saved native source or
 // make it look like a virtual-device route. The warnings do not mutate config.
@@ -1408,7 +1666,7 @@ choose(gameAudioPick(), '7')
 assert.equal(gameConfirm().props.checked, false, 'a process-tree confirmation does not apply to a hardware input')
 assert.equal(gameAudioConsent().props.checked, false)
 await saveAudio()
-assert.deepEqual(savedRoutes()[0], { channel: 'game', source: '7', deviceName: 'Game Cable', enabled: true, confirmed: false, allowCloud: false })
+assert.deepEqual(savedRoutes()[0], { channel: 'game', source: '7', deviceName: 'Game Cable', enabled: true, confirmed: false, allowCloud: false, story: true })
 choose(gameAudioPick(), 'window')
 tickBox(windowConfirm(), true)
 tickBox(gameAudioConsent(), true)
@@ -1418,6 +1676,6 @@ tickBox(windowConfirm(), true)
 tickBox(gameAudioConsent(), true)
 tickBox(gameAudioEnable(), false)
 await saveAudio()
-assert.deepEqual(savedRoutes()[0], { channel: 'game', source: 'window', enabled: false, confirmed: false, allowCloud: false })
+assert.deepEqual(savedRoutes()[0], { channel: 'game', source: 'window', enabled: false, confirmed: false, allowCloud: false, story: true })
 render(() => null)
 console.log('CLIENT WINDOW AUDIO ROUTING OK')

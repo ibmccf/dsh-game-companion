@@ -86,7 +86,7 @@ test('开关在配置 schema、game_config 工具和设置页三处都有', () =
 test('托管时不进本地队列，直接交给桌宠自己的队列', () => {
   const petSay = source.slice(source.indexOf('async function petSay('), source.indexOf('/** Wake instruction preset, with the legacy custom flag'))
   assert.match(petSay, /const delegate = petDelegatesNative\(\) && marker !== 'fact'/)
-  assert.match(petSay, /const shaped = delegate\n\s+\? \{ \.\.\.preparePetText\(text\)/)
+  assert.match(petSay, /const shaped = delegate\n\s+\? \{ \.\.\.preparePetText\(text, \{ allowInternalState \}\)/)
   assert.match(petSay, /if \(delegate\) \{/)
   assert.match(petSay, /return deliverPetLine\(entry\)/)
   // 队列仍然只服务非托管路径。
@@ -102,4 +102,27 @@ test('托管时按句拆条让位给桌宠', () => {
 test('事实句（HUD 读数）不托管，仍然按预算裁', () => {
   assert.match(source, /const delegate = petDelegatesNative\(\) && marker !== 'fact'/)
   assert.match(source, /const delegate = petDelegatesNative\(\) && receipt\.kind !== 'fact'/)
+})
+
+/**
+ * 2026-12-12 复盘：玩家问到 OCR / 线索本这类内部状态词的自答，聊天镜像先按
+ * 「玩家主动问答」放行，进了 petSay 又被默认的泄漏过滤拦掉。日志却写 accepted，
+ * 于是现场看到的现象是「回复没有交给桌宠，气泡里也没有」。
+ */
+test('玩家问答的内部状态许可要一路带进 petSay，且镜像不谎报 accepted', () => {
+  const petSay = source.slice(source.indexOf('async function petSay('), source.indexOf('/** Wake instruction preset, with the legacy custom flag'))
+  assert.match(petSay, /const allowInternalState = options\.allowInternalState === true/)
+  assert.match(petSay, /preparePetText\(text, \{ allowInternalState \}\)/)
+  assert.match(petSay, /shapeForPet\(text, shapedLimit, allowInternalState\)/)
+
+  const mirror = source.slice(source.indexOf('async function mirrorChatReplyToPet('), source.indexOf('async function petSay('))
+  assert.match(mirror, /allowInternalState: true \}/)
+  assert.match(mirror, /status: delivered \? 'accepted' : 'dropped'/)
+  assert.match(mirror, /return delivered === true/)
+})
+
+/** 去重丢弃曾经完全不留痕：气泡没出现，日志里也查不到为什么。 */
+test('重复句和空句被丢掉时留下可查的 outcome', () => {
+  assert.match(source, /status: 'duplicate'/)
+  assert.match(source, /reason: clean === '' \? 'empty' : 'same-as-last'/)
 })
